@@ -294,8 +294,11 @@ pub unsafe fn run(elf: &[u8], args: &[&[u8]]) -> i64 {
         Err(code) => code,
     };
 
-    // Child frames are intentionally left mapped: freeing them here has been observed to
-    // corrupt later runs (see case study). The leak is bounded by the child's image size.
+    paging::unmap_free(LOAD_BASE, LOAD_PAGES);
+    paging::unmap_free(INTERP_BASE, INTERP_PAGES);
+    paging::unmap_free(BRK_BASE, (BRK_MAPPED - BRK_BASE) / 4096);
+    paging::unmap_free(MMAP_BASE, (MMAP_NEXT - MMAP_BASE) / 4096);
+    paging::unmap_free(STACK_TOP - STACK_PAGES * 4096, STACK_PAGES);
     wrmsr(0xC000_0100, 0);
     result
 }
@@ -350,8 +353,10 @@ pub unsafe fn sys_mmap(address: u64, length: u64, prot: u64, flags: u64, fd: u64
     base as i64
 }
 
-pub unsafe fn sys_munmap(_address: u64, _length: u64) -> i64 {
-    // Freeing frames here has been observed to corrupt later runs, so unmapping is a no-op.
+pub unsafe fn sys_munmap(address: u64, length: u64) -> i64 {
+    if address >= MMAP_BASE && address < STACK_TOP && address & 0xFFF == 0 {
+        paging::unmap_free(address, (length + 0xFFF) / 4096);
+    }
     0
 }
 

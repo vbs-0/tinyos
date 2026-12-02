@@ -129,6 +129,12 @@ unsafe fn parse(base: *const u8, size: usize) -> Option<UserImage> {
         index += 1;
     }
 
+    // The entry can sit in the read-only header segment; make sure it can execute.
+    if let Some(entry_pte) = paging::leaf_pte(entry & !0xFFF) {
+        paging::allow(entry_pte, false, true);
+    }
+    paging::flush();
+
     let mut page = 0u64;
     while page < USER_STACK_PAGES {
         let frame = memory::alloc_frame()?;
@@ -139,6 +145,7 @@ unsafe fn parse(base: *const u8, size: usize) -> Option<UserImage> {
         page += 1;
     }
 
+    paging::flush();
     Some(UserImage {
         entry,
         stack_top: USER_STACK_BASE + USER_STACK_PAGES * 4096,
@@ -160,49 +167,37 @@ unsafe fn map_segment(
 
     let mut page = start;
     while page < end {
-        // Reuse an existing mapping (identity page or an earlier overlapping segment).
-        let existing = paging::translate(page);
-        let (frame, existing_writable, existing_executable) = match existing {
-            Some((physical, writable, executable)) => (physical, writable, executable),
-            None => {
-                let frame = match memory::alloc_frame() {
-                    Some(frame) => frame,
-                    None => return false,
-                };
-                core::ptr::write_bytes(frame as *mut u8, 0, 4096);
-                (frame, false, false)
+        let mut frame = 0u64;
+        let (mut w, mut x) = (writable, executable);
+        if let Some(entry) = paging::leaf_pte(page) {
+            let value = *entry;
+            if value & 1 != 0 {
+                frame = value & 0x000F_FFFF_FFFF_F000;
+                w |= value & 2 != 0;
+                x |= value & (1 << 63) == 0;
             }
-        };
-
-        // Segment data can start mid-page (vaddr is not always page-aligned).
-        let in_page = if page == start {
-            (vaddr - start) as usize
-        } else {
-            0
-        };
-        let segment_offset = page + in_page as u64 - vaddr;
-        if segment_offset < filesz {
-            let copy_len = core::cmp::min(
-                4096 - in_page,
-                (filesz - segment_offset) as usize,
-            );
-            let source = base.add(file_offset as usize + segment_offset as usize);
-            core::ptr::copy_nonoverlapping(
-                source,
-                (frame as *mut u8).add(in_page),
-                copy_len,
-            );
+        }
+        if frame == 0 {
+            frame = match memory::alloc_frame() {
+                Some(frame) => frame,
+                None => return false,
+            };
+            core::ptr::write_bytes(frame as *mut u8, 0, 4096);
         }
 
-        if !paging::map_page(
-            page,
-            frame,
-            writable || existing_writable,
-            executable || existing_executable,
-        ) {
+        let in_page = if page == start { (vaddr - start) as usize } else { 0 };
+        let segment_offset = page + in_page as u64 - vaddr;
+        if segment_offset < filesz {
+            let copy_len = core::cmp::min(4096 - in_page, (filesz - segment_offset) as usize);
+            let source = base.add(file_offset as usize + segment_offset as usize);
+            core::ptr::copy_nonoverlapping(source, (frame as *mut u8).add(in_page), copy_len);
+        }
+
+        if !paging::map_4k(page, frame, w, x, true) {
             return false;
         }
         page += 4096;
     }
+    paging::flush();
     true
 }

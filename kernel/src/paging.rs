@@ -126,6 +126,18 @@ unsafe fn next_table(entry: *mut u64, user: bool) -> Option<*mut PageTable> {
         let frame = crate::memory::alloc_frame()?;
         core::ptr::write_bytes(frame as *mut u8, 0, 4096);
         value = frame | PRESENT | WRITABLE;
+    } else if value & HUGE != 0 {
+        // Split a 2 MiB page into 512 4 KiB entries before descending.
+        let frame = crate::memory::alloc_frame()?;
+        let table = frame as *mut PageTable;
+        let base = value & 0x000F_FFFF_FFE0_0000u64;
+        let flags = (value & (0xFFF | NX | USER)) | PRESENT | WRITABLE;
+        let mut slot = 0usize;
+        while slot < 512 {
+            (*table).entries[slot] = (base + slot as u64 * 4096) | flags;
+            slot += 1;
+        }
+        value = frame | PRESENT | WRITABLE;
     }
     if user {
         value |= USER;
