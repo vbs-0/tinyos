@@ -80,6 +80,10 @@ Updated: 2026-12-02
 5. **M2 complete.** Next: M3 package client (local repo snapshot first, then network).
 6. **M3 complete (local repo):** `pkg list`, `pkg install <name>`, `pkg remove <name>`
    with a writable overlay and installed markers. Network mirror still pending.
+7. **M4 partial:** framebuffer desktop with four panels and a live console mirror
+   (`docs/evidence/gui.png`). Input devices and per-app windows pending.
+8. **M6 done:** `make image` produces `release/tinyos.zip` with kernel, disk and run script.
+9. **M5 next:** emulator WHPX probe, then memory/vCPU and devices.
 
 ## Verified Commands
 

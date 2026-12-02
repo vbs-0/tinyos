@@ -352,6 +352,24 @@ tinyos> ls /bin
 The overlay is the same copy-up model the real package client uses; only the transport is
 local. A network mirror (virtio-net + smoltcp) replaces the local repo next.
 
+## M4 — GUI
+
+### M4 step 1 — framebuffer desktop (2026-12-02)
+
+Added a 5x7 bitmap font and a display-only desktop: top bar, file manager, task manager,
+resource monitor (live free memory) and network panel, plus a console strip that mirrors
+user `write` output. Screenshot: `docs/evidence/gui.png`.
+
+Input devices and per-app windows are the next GUI step; the shell remains driven over
+serial until then.
+
+## M6 — image
+
+### M6 step 1 — release packaging (2026-12-02)
+
+`make image` builds the kernel and user ELF, packs `kernel.efi`, `disk.img`, a one-click
+`run.ps1` and the README into `release/tinyos.zip` (about 20 KB).
+
 ## Verification commands
 
 ```
