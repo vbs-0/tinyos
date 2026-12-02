@@ -778,6 +778,7 @@ static mut LINKS: [[u8; 96]; 16] = [[0; 96]; 16];
 static mut LINK_LENGTHS: [usize; 16] = [0; 16];
 static mut LINK_COUNT: usize = 0;
 static mut LINK_SELECTED: usize = 0;
+static mut URL_FRESH: bool = true;
 static mut CURRENT_LINK: usize = 16;
 
 unsafe fn browse_status(args: core::fmt::Arguments) {
@@ -813,6 +814,7 @@ unsafe fn browser_load() {
             browse_status(format_args!("Failed: {}", reason));
         }
     }
+    URL_FRESH = true;
     DIRTY = true;
 }
 
@@ -945,9 +947,15 @@ unsafe fn key_browser(byte: u8) {
         }
         0x12 => BROWSE_SCROLL = (BROWSE_SCROLL + 1).min(BROWSE_LINES.saturating_sub(1)),
         0x11 => BROWSE_SCROLL = BROWSE_SCROLL.saturating_sub(1),
-        32..=126 if URL_LEN < 95 => {
-            core::ptr::write((&raw mut URL as *mut u8).add(URL_LEN), byte);
-            URL_LEN += 1;
+        32..=126 => {
+            if URL_FRESH {
+                URL_LEN = 0;
+                URL_FRESH = false;
+            }
+            if URL_LEN < 95 {
+                core::ptr::write((&raw mut URL as *mut u8).add(URL_LEN), byte);
+                URL_LEN += 1;
+            }
         }
         _ => return,
     }
@@ -977,7 +985,7 @@ static mut HITS: [Hit; 12] = [NO_HIT; 12];
 static mut HIT_COUNT: usize = 0;
 
 const SOFT_ROW: i32 = 42;
-const SOFT_LIST_Y: i32 = 70;
+const SOFT_LIST_Y: i32 = 142;
 
 unsafe fn soft_collect() {
     HIT_COUNT = 0;
@@ -1021,6 +1029,13 @@ unsafe fn draw_software(cx: i32, cy: i32, cw: i32, ch: i32) {
     }
     let status = core::slice::from_raw_parts((&raw const STATUS) as *const u8, STATUS_LEN);
     text(cx + 12, cy + 46, status, GREEN);
+    // TinyOS apps: the store can launch GUI software it ships.
+    say(cx + 10, cy + 68, ACCENT, format_args!("TINYOS APPS"));
+    button(cx + 10, cy + 84, 92, 26, "Terminal", 0x0022_9B5A);
+    button(cx + 110, cy + 84, 92, 26, "Files", 0x0022_9B5A);
+    button(cx + 210, cy + 84, 92, 26, "Editor", 0x0022_9B5A);
+    button(cx + 310, cy + 84, 92, 26, "Browser", 0x0022_9B5A);
+    say(cx + 10, cy + 118, MUTED, format_args!("Alpine packages below: install, then run them from the Terminal."));
     if apk::package_count() == 0 {
         say(cx + 24, cy + 130, MUTED, format_args!("Click 'Update index' to download the Alpine package list."));
         say(cx + 24, cy + 152, MUTED, format_args!("Then type a name above, e.g. busybox, curl, nano."));
@@ -1054,6 +1069,12 @@ unsafe fn draw_software(cx: i32, cy: i32, cw: i32, ch: i32) {
 }
 
 unsafe fn click_software(cx: i32, cy: i32, cw: i32, ch: i32) {
+    for (index, app) in [App::Terminal, App::Files, App::Editor, App::Browser].iter().enumerate() {
+        if hover(cx + 10 + index as i32 * 100, cy + 84, 92, 26) {
+            open_app(*app);
+            return;
+        }
+    }
     if hover(cx + 10, cy + 10, 120, 28) {
         set_status(format_args!("Downloading the Alpine index..."));
         tick(true);
