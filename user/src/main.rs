@@ -294,6 +294,86 @@ fn external(command: &[u8], argument: &[u8]) -> bool {
     true
 }
 
+fn split_words(argument: &[u8]) -> (&[u8], &[u8]) {
+    match argument.iter().position(|byte| *byte == b' ') {
+        Some(at) => (&argument[..at], &argument[at + 1..]),
+        None => (argument, &[]),
+    }
+}
+
+fn path_call(number: u64, path: &[u8]) -> i64 {
+    let mut buffer = [0u8; 128];
+    let length = path.len().min(127);
+    buffer[..length].copy_from_slice(&path[..length]);
+    syscall3(number, buffer.as_ptr() as u64, 0, 0) as i64
+}
+
+fn make_dir(path: &[u8]) {
+    if path.is_empty() {
+        write(b"mkdir: usage: mkdir <path>\n");
+        return;
+    }
+    match path_call(510, path) {
+        0 => {}
+        -17 => write(b"mkdir: already exists\n"),
+        _ => write(b"mkdir: failed\n"),
+    }
+}
+
+fn remove_file(path: &[u8]) {
+    if path.is_empty() {
+        write(b"rm: usage: rm <path>\n");
+        return;
+    }
+    match path_call(509, path) {
+        0 => {}
+        -30 => write(b"rm: no such file (base files are read-only)\n"),
+        _ => write(b"rm: failed\n"),
+    }
+}
+
+fn copy_file(source: &[u8], target: &[u8]) {
+    if source.is_empty() || target.is_empty() {
+        write(b"cp: usage: cp <source> <target>\n");
+        return;
+    }
+    let fd = open(source);
+    if fd < 0 {
+        write(b"cp: no such file\n");
+        return;
+    }
+    let mut buffer = [0u8; 4096];
+    let mut length = 0usize;
+    loop {
+        let count = syscall3(0, fd as u64, buffer[length..].as_mut_ptr() as u64, (buffer.len() - length) as u64) as i64;
+        if count <= 0 || length >= buffer.len() {
+            break;
+        }
+        length += count as usize;
+    }
+    close(fd as u64);
+    let mut name = [0u8; 128];
+    let n = target.len().min(127);
+    name[..n].copy_from_slice(&target[..n]);
+    let result = syscall3(508, name.as_ptr() as u64, buffer.as_ptr() as u64, length as u64) as i64;
+    if result == 0 {
+        write(b"cp: copied ");
+        write_dec(length as u64);
+        write(b" bytes\n");
+    } else {
+        write(b"cp: write failed\n");
+    }
+}
+
+fn move_file(source: &[u8], target: &[u8]) {
+    if source.is_empty() || target.is_empty() {
+        write(b"mv: usage: mv <source> <target>\n");
+        return;
+    }
+    copy_file(source, target);
+    let _ = path_call(509, source);
+}
+
 fn pkg_call(number: u64, name: &[u8]) -> i64 {
     let mut buffer = [0u8; 64];
     let length = name.len().min(63);
@@ -330,7 +410,7 @@ pub extern "C" fn _start() -> ! {
             break;
         }
         if command == b"help" {
-            write(b"[help] ls, cat <file>, ps, fetch <host>/<path>, pkg list|update|search|install|remove, help, exit\n");
+            write(b"[help] ls, cat <file>, ps, fetch <host>/<path>, mkdir, rm, cp, mv, pkg list|update|search|install|remove, help, exit\n");
             continue;
         }
         if command == b"ls" {
@@ -347,6 +427,24 @@ pub extern "C" fn _start() -> ! {
         }
         if command == b"fetch" {
             fetch(argument);
+            continue;
+        }
+        if command == b"mkdir" {
+            make_dir(argument);
+            continue;
+        }
+        if command == b"rm" {
+            remove_file(argument);
+            continue;
+        }
+        if command == b"cp" {
+            let (source, target) = split_words(argument);
+            copy_file(source, target);
+            continue;
+        }
+        if command == b"mv" {
+            let (source, target) = split_words(argument);
+            move_file(source, target);
             continue;
         }
         if command == b"pkg" {

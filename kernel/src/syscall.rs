@@ -392,6 +392,14 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
                 count as u64
             }
         }
+        509 => match read_path(arg1 as *const u8) {
+            Some(path) => fs::remove_path(path) as u64,
+            None => (-2i64) as u64,
+        },
+        510 => match read_path(arg1 as *const u8) {
+            Some(path) => fs::make_dir(path) as u64,
+            None => (-2i64) as u64,
+        },
         508 => match read_path(arg1 as *const u8) {
             Some(path) => {
                 let data = core::slice::from_raw_parts(arg2 as *const u8, arg3 as usize);
