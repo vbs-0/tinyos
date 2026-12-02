@@ -382,7 +382,11 @@ pub unsafe fn install(name: &str) -> i64 {
         return -2;
     }
     let mut visiting = [false; 32];
-    install_tree(index, name, 0, &mut visiting)
+    let code = install_tree(index, name, 0, &mut visiting);
+    if code == 0 {
+        crate::persist::snapshot();
+    }
+    code
 }
 
 unsafe fn install_tree(index: &[u8], name: &str, depth: usize, visiting: &mut [bool; 32]) -> i64 {

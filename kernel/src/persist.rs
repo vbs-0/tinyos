@@ -23,7 +23,7 @@ const OP_REMOVE: u32 = 4;
 static mut USED: u64 = 0;
 static mut READY: bool = false;
 static mut HEADER: [u8; 512] = [0; 512];
-static mut DATA: [u8; 64 * 1024] = [0; 64 * 1024];
+static mut DATA: [u8; 4 * 1024 * 1024] = [0; 4 * 1024 * 1024];
 
 unsafe fn read_sector(sector: u64, out: *mut u8) -> bool {
     if pv::present() {
@@ -126,6 +126,9 @@ pub unsafe fn replay() -> usize {
     }
     USED = u64::from_le_bytes(superblock[4..12].try_into().unwrap()).min(MAX_SECTORS);
     READY = true;
+    serial::write_str("persist: used=");
+    serial::write_dec(USED);
+    serial::write_str("\n");
     let mut applied = 0usize;
     let mut offset = 0u64;
     while offset < USED {
@@ -133,7 +136,13 @@ pub unsafe fn replay() -> usize {
         if !read_sector(FS_SECTOR + 1 + offset, header.as_mut_ptr()) {
             break;
         }
-        if u32::from_le_bytes(header[0..4].try_into().unwrap()) != RECORD_MAGIC {
+        let magic = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        if magic != RECORD_MAGIC {
+            serial::write_str("persist: bad record magic ");
+            serial::write_hex(magic as u64);
+            serial::write_str(" at ");
+            serial::write_dec(FS_SECTOR + 1 + offset);
+            serial::write_str("\n");
             break;
         }
         let op = u32::from_le_bytes(header[4..8].try_into().unwrap());
@@ -141,6 +150,9 @@ pub unsafe fn replay() -> usize {
         let owner_len = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
         let data_len = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
         if path_len > 200 || owner_len > 200 || data_len > DATA.len() {
+            serial::write_str("persist: record too large ");
+            serial::write_dec(data_len as u64);
+            serial::write_str("\n");
             break;
         }
         let path = core::str::from_utf8(&header[32..32 + path_len]).unwrap_or("");
