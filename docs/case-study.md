@@ -376,6 +376,7 @@ entry, or move to a virtio-input device, which avoids the legacy PIC entirely.
 Follow-up: the `#DB` was IRQ1 arriving on vector 1 because firmware left the PIC unmapped.
 Remapping the PIC to 0x20/0x28 fixes the boot fault, but IRQ1 still delivers no keys, both
 through the PIC and through an IOAPIC GSI1 redirection entry (0xFEC00000, vector 0x21).
+Enabling the i8042 interface (command 0xAE) and draining the output buffer changed nothing.
 The init call remains disabled; virtio-input is the more reliable path.
 
 ## M6 — image

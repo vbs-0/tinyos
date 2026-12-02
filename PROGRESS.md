@@ -114,9 +114,9 @@ Commits: 12 on `master`, working tree clean.
 7. **M4 partial:** framebuffer desktop with four panels and a live console mirror
    (`docs/evidence/gui.png`). Input devices and per-app windows pending.
    PS/2 keyboard driver added (i8042, scancode set 1, IDT 33, ring buffer). PIC remap
-   (0x20/0x28) removes the boot `#DB`, but IRQ1 still delivers no keys through the PIC or
-   an IOAPIC GSI1 redirection entry, so the init call is disabled and the shell stays
-   serial-driven. Next: verify the q35 IOAPIC base/routing or switch to virtio-input.
+   (0x20/0x28) removes the boot `#DB`; IRQ1 still delivers no keys through the PIC, an
+   IOAPIC GSI1 entry, or after enabling the i8042 interface (0xAE) and draining the buffer.
+   Init is disabled; the shell stays serial-driven. Next: virtio-input.
 8. **M6 done:** `make image` produces `release/tinyos.zip` with kernel, disk and run script.
 9. **M5 step 1 done:** `emu --whpx` loads `WinHvPlatform.dll`, confirms the hypervisor,
    creates a partition, sets `ProcessorCount` (property code `0x1FFF`), sets it up and

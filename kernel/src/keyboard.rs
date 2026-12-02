@@ -24,6 +24,12 @@ fn outb(port: u16, value: u8) {
 
 /// Remaps the legacy PIC to 0x20/0x28 and unmasks IRQ1 (keyboard) plus the cascade.
 pub unsafe fn init() {
+    // Enable the keyboard interface and drain any bytes left by firmware.
+    outb(0x64, 0xAE);
+    while inb(0x64) & 1 != 0 {
+        let _ = inb(0x60);
+    }
+
     // ICW1: begin initialization, cascade mode.
     outb(0x20, 0x11);
     outb(0xA0, 0x11);
