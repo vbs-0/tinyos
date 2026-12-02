@@ -579,6 +579,37 @@ fn run_segment(line: &[u8]) {
         ps();
         return;
     }
+    if command == b"echo" {
+        write(argument);
+        write(b"\n");
+        return;
+    }
+    if command == b"free" {
+        free_command();
+        return;
+    }
+    if command == b"df" {
+        df_command();
+        return;
+    }
+    if command == b"mkdir" {
+        make_dir(argument);
+        return;
+    }
+    if command == b"rm" {
+        remove_file(argument, false);
+        return;
+    }
+    if command == b"cp" {
+        let (source, target) = split_words(argument);
+        copy_file(source, target);
+        return;
+    }
+    if command == b"mv" {
+        let (source, target) = split_words(argument);
+        move_file(source, target);
+        return;
+    }
     if command == b"help" {
         write(b"[help] ls, cat <file>, ps, fetch <host>/<path>, mkdir, rm, cp, mv, pkg, help, exit\n");
         return;
@@ -586,6 +617,40 @@ fn run_segment(line: &[u8]) {
     if !external(command, argument) {
         write(command);
         write(b": command not found\n");
+    }
+}
+
+fn run_script(path: &[u8]) {
+    let fd = open(path);
+    if fd < 0 {
+        write(b"sh: no such script\n");
+        return;
+    }
+    let mut text = [0u8; 1024];
+    let mut length = 0usize;
+    loop {
+        let read = syscall3(0, fd as u64, text[length..].as_mut_ptr() as u64, (text.len() - length) as u64) as i64;
+        if read <= 0 || length >= text.len() {
+            break;
+        }
+        length += read as usize;
+    }
+    close(fd as u64);
+    let mut start = 0usize;
+    while start < length {
+        let mut end = start;
+        while end < length && text[end] != b'\n' {
+            end += 1;
+        }
+        let line = trim_spaces(&text[start..end]);
+        if !line.is_empty() && !line.starts_with(b"#") {
+            if line.starts_with(b"cd ") {
+                change_dir(&line[3..]);
+            } else {
+                run_segment(line);
+            }
+        }
+        start = end + 1;
     }
 }
 
@@ -874,6 +939,19 @@ pub extern "C" fn _start() -> ! {
         }
         if command == b"cd" {
             change_dir(argument);
+            continue;
+        }
+        if command == b"sh" {
+            if argument.is_empty() {
+                write(b"sh: usage: sh <script>\n");
+            } else {
+                let mut resolved = [0u8; 128];
+                let target = resolve_path(argument, &mut resolved);
+                let mut path_buffer = [0u8; 128];
+                let n = target.len().min(127);
+                path_buffer[..n].copy_from_slice(&target[..n]);
+                run_script(&path_buffer[..n]);
+            }
             continue;
         }
         if command == b"pwd" {
