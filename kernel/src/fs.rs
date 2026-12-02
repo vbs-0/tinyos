@@ -616,6 +616,37 @@ pub unsafe fn remove_path(path: &str) -> i64 {
 }
 
 /// Creates a directory (and its parents), owned by "files" so it persists.
+/// Removes `path` and, when `recursive`, every overlay entry beneath it.
+pub unsafe fn remove_tree(path: &str, recursive: bool) -> i64 {
+    if !recursive {
+        return remove_path(path);
+    }
+    let mut removed = 0usize;
+    let mut prefix = [0u8; 96];
+    let n = path.len().min(94);
+    prefix[..n].copy_from_slice(path.as_bytes());
+    prefix[n] = b'/';
+    let prefix_len = n + 1;
+    let mut slot = 0usize;
+    while slot < OVERLAY_SLOTS {
+        let entry = OVERLAY[slot];
+        if entry.used && entry.path.as_bytes().len() > prefix_len && entry.path.as_bytes().starts_with(&prefix[..prefix_len]) {
+            OVERLAY[slot] = EMPTY_OVERLAY;
+            removed += 1;
+        }
+        slot += 1;
+    }
+    if remove_path(path) == 0 {
+        removed += 1;
+    }
+    if removed > 0 {
+        crate::persist::snapshot();
+        0
+    } else {
+        -30
+    }
+}
+
 pub unsafe fn make_dir(path: &str) -> i64 {
     if let Err(code) = overlay_mkdirs(path) {
         return code;

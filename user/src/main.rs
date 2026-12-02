@@ -608,12 +608,17 @@ fn make_dir(path: &[u8]) {
     }
 }
 
-fn remove_file(path: &[u8]) {
+fn remove_file(path: &[u8], recursive: bool) {
     if path.is_empty() {
-        write(b"rm: usage: rm <path>\n");
+        write(b"rm: usage: rm [-r] <path>\n");
         return;
     }
-    match path_call(509, path) {
+    let mut resolved = [0u8; 128];
+    let target = resolve_path(path, &mut resolved);
+    let mut buffer = [0u8; 128];
+    let length = target.len().min(127);
+    buffer[..length].copy_from_slice(&target[..length]);
+    match syscall3(509, buffer.as_ptr() as u64, recursive as u64, 0) as i64 {
         0 => {}
         -30 => write(b"rm: no such file (base files are read-only)\n"),
         _ => write(b"rm: failed\n"),
@@ -754,7 +759,9 @@ pub extern "C" fn _start() -> ! {
             continue;
         }
         if command == b"rm" {
-            remove_file(argument);
+            let recursive = argument.starts_with(b"-r ") || argument.starts_with(b"-rf ");
+            let target = if recursive { &argument[argument.iter().position(|b| *b == b' ').unwrap_or(0) + 1..] } else { argument };
+            remove_file(target, recursive);
             continue;
         }
         if command == b"cp" {
