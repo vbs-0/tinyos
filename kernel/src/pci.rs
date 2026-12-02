@@ -1,4 +1,4 @@
-﻿//! Minimal PCI configuration-space access for virtio-pci on q35.
+//! Minimal PCI configuration-space access for virtio-pci on q35.
 
 use core::arch::asm;
 
@@ -109,6 +109,19 @@ pub fn bar_address(device: u8, bar: u8) -> Option<u64> {
         return None;
     }
     Some(address)
+}
+
+/// Calls isit(slot, vendor, device) for every PCI function on bus 0.
+pub fn for_each(mut visit: impl FnMut(u8, u16, u16)) {
+    let mut device = 0u8;
+    while device < 32 {
+        let id = config_read32(0, device, 0, 0x00);
+        let vendor = (id & 0xFFFF) as u16;
+        if vendor != 0xFFFF {
+            visit(device, vendor, (id >> 16) as u16);
+        }
+        device += 1;
+    }
 }
 
 pub fn dump_devices() {

@@ -1140,6 +1140,16 @@ unsafe fn draw_monitor(cx: i32, cy: i32, cw: i32, ch: i32) {
     say(cx + 16, cy + 148, MUTED, format_args!("Uptime {}:{:02}:{:02}   Index {} packages", up / 3600, up / 60 % 60, up % 60, apk::package_count()));
     say(cx + 16, cy + 168, MUTED, format_args!("System calls {}", SYSCALLS));
 
+    let mut devices = 0u32;
+    let mut listed = 0u32;
+    crate::pci::for_each(|slot, vendor, device| {
+        devices += 1;
+        if listed < 3 {
+            say(cx + 16, cy + 182 + listed as i32 * 14, MUTED, format_args!("PCI {} {:04X}:{:04X}", slot, vendor, device));
+            listed += 1;
+        }
+    });
+    say(cx + 16, cy + 168, ACCENT, format_args!("{} PCI DEVICES", devices));
     say(cx + 16, cy + 198, TEXT, format_args!("Memory use, last minute"));
     let base = cy + ch - 20;
     let mut i = 0;
