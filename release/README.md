@@ -128,6 +128,17 @@ tinyos> cat /bin/hello
 echo hello from a TinyOS package
 tinyos> pkg remove hello
 [pkg] removed
+
+# M4: framebuffer desktop
+Four panels (file manager, task manager, monitor, network) plus a console strip.
+Screenshot: docs/evidence/gui.png
+
+# M6: release image
+make image   -> release/tinyos.zip (kernel.efi + disk.img + run.ps1)
+
+# M5: emulator
+emu --whpx   -> whpx: hypervisor present, partition created and set up
+emu --guest  -> HI   (real 16-bit guest under WHPX, serial via port 0x3F8)
 ```
 
 ## Case study
