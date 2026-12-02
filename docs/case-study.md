@@ -463,3 +463,40 @@ cargo +stable-x86_64-pc-windows-gnu run -p emu --release -- --check <kernel.efi>
 Task 3: higher-half page tables with W^X, then IDT/timer, console abstraction, virtio-mmio
 and virtio-blk block 0 read.
 
+
+## Keyboard: PS/2 dead end, virtio-input works
+
+The PS/2 path never delivered a key. Remapping the PIC to 0x20/0x28 removed a boot `#DB`,
+and the i8042 interface was enabled with IRQ1 unmasked, then via an IOAPIC GSI1 entry,
+then with IRQ1 enabled in the controller command byte. No scancodes arrived through any
+route, so the driver stayed disabled.
+
+virtio-input replaced it. The first attempt used the legacy virtio-pci layout (I/O BAR,
+PFN queue). QEMU exposes `virtio-keyboard-pci` as **modern-only** (`0x1AF4:0x1052`) and
+ignores `disable-modern=on`, so the device has no I/O BAR and the legacy driver could not
+bind. A PCI dump confirmed the device and its BARs:
+
+```
+pci 3: 0x1af4:0x1052
+BAR4: 64 bit prefetchable memory at 0xc000000000 [0xc000003fff]
+```
+
+Two bugs surfaced after switching to modern virtio-pci. `bar_address` rejected the device
+because a 64-bit BAR stores only flag bits in the low dword, so the zero check ran before
+the high dword was folded in. And `map_page` was hardcoded to the 4 GiB identity map
+(`PML4[0]`, `PD[gib]`), so mapping `0xC000000000` indexed out of bounds and panicked.
+The fix was a generic four-level walk (`map_high`) that allocates PML4/PDPT/PD/PT levels
+on demand, plus correct 64-bit BAR assembly.
+
+With the BAR mapped, the event queue delivers 8-byte events. `sendkey l`, `sendkey s`,
+`sendkey ret` through the QEMU monitor now runs `ls` in the shell:
+
+```
+virtio-input: modern ready
+tinyos> ls
+README
+etc
+bin
+```
+
+The keyboard is wired into `run-disk`, `make-image`, the release runner and the smoke test.

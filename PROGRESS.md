@@ -113,11 +113,12 @@ Commits: 12 on `master`, working tree clean.
    with a writable overlay and installed markers. Network mirror still pending.
 7. **M4 partial:** framebuffer desktop with four panels and a live console mirror
    (`docs/evidence/gui.png`). Input devices and per-app windows pending.
-   PS/2 keyboard driver added (i8042, scancode set 1, IDT 33, ring buffer). PIC remap
-   (0x20/0x28) removes the boot `#DB`; IRQ1 still delivers no keys through the PIC, an
-   IOAPIC GSI1 entry, the i8042 enable command (0xAE), or after enabling IRQ1 in the
-   controller command byte. Init is disabled; the shell stays serial-driven.
-   Next: virtio-input. Driver written (legacy event queue, key translation); QEMU exposes it as modern-only device 0x1AF4:0x1052 (memory BAR) even with disable-modern=on, so the legacy driver cannot bind. Modern virtio-pci parsing works: common cap found in BAR4 at 0xC000000000 (64-bit, above the 4 GiB identity map). Mapping that region needs high-address page tables; the driver guards on it so boot stays stable. Next: high MMIO mapping.
+   PS/2 keyboard never delivered IRQ1 (PIC remap fixed the boot `#DB`; IOAPIC GSI1,
+   i8042 enable 0xAE, and the controller command byte all failed). Replaced by a
+   virtio-input driver: QEMU's virtio-keyboard-pci is modern-only (0x1AF4:0x1052) with
+   its common config in BAR4 at 0xC000000000. Added a 4-level page-table walk for high
+   MMIO and correct 64-bit BAR assembly; key events now reach the shell
+   (`sendkey l s ret` runs `ls`). PS/2 code remains disabled.
 8. **M6 done:** `make image` produces `release/tinyos.zip` with kernel, disk and run script.
 9. **M5 step 1 done:** `emu --whpx` loads `WinHvPlatform.dll`, confirms the hypervisor,
    creates a partition, sets `ProcessorCount` (property code `0x1FFF`), sets it up and

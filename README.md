@@ -62,7 +62,7 @@ boot ok
 | M1 — memory, paging, IDT, timer, framebuffer, virtio-blk | done — block 0 reads `TINYOS` |
 | M2 — GDT/TSS, syscalls, ring 3, ELF loader, shell | done — `ls`, `cat`, `ps` |
 | M3 — package repo | done — `pkg install` / `remove` with overlay |
-| M4 — GUI desktop | partial — four panels + console, display only |
+| M4 — GUI desktop | partial — four panels + console; virtio-input keyboard drives the shell |
 | M5 — emulator | partial — WHPX partition and a real 16-bit guest (`HI`) |
 | M6 — release image | done — `release/tinyos.zip` (17 KB) |
 | Verification | `make test` — 10 boot checks + WHPX probe, all pass |

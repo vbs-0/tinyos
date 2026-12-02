@@ -18,7 +18,7 @@ if (Test-Path 'smoke.log') { Remove-Item 'smoke.log' -Force }
 $qemu = 'C:\Program Files\qemu\qemu-system-x86_64.exe'
 $firmware = Join-Path $root 'edk2-code.fd'
 if (-not (Test-Path $firmware)) { Copy-Item 'C:\Program Files\qemu\share\edk2-x86_64-code.fd' $firmware }
-$argLine = "-machine q35 -m 256 -drive if=pflash,format=raw,readonly=on,file=$firmware -drive if=pflash,format=raw,file=$root\edk2-vars.fd -drive format=raw,file=fat:rw:$root\esp -drive file=$root\disk.img,format=raw,if=none,id=disk0 -device virtio-blk-pci,drive=disk0,disable-modern=on -serial file:$root\smoke.log -display none -net none"
+$argLine = "-machine q35 -m 256 -drive if=pflash,format=raw,readonly=on,file=$firmware -drive if=pflash,format=raw,file=$root\edk2-vars.fd -drive format=raw,file=fat:rw:$root\esp -drive file=$root\disk.img,format=raw,if=none,id=disk0 -device virtio-blk-pci,drive=disk0,disable-modern=on -device virtio-keyboard-pci -serial file:$root\smoke.log -display none -net none"
 Start-Process -FilePath $qemu -ArgumentList $argLine -WindowStyle Hidden
 Start-Sleep -Seconds 12
 Get-Process qemu-system-x86_64 -ErrorAction SilentlyContinue | Stop-Process -Force

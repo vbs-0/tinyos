@@ -21,4 +21,5 @@ if (-not (Test-Path 'disk.img')) {
     -drive "format=raw,file=fat:rw:$root\esp" `
     -drive "file=$root\disk.img,format=raw,if=none,id=disk0" `
     -device "virtio-blk-pci,drive=disk0,disable-modern=on" `
+    -device "virtio-keyboard-pci" `
     -serial stdio -display gtk -net none

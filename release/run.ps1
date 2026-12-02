@@ -10,4 +10,5 @@ if (-not (Test-Path "$here\edk2-vars.fd")) { Copy-Item 'C:\Program Files\qemu\sh
     -drive "format=raw,file=fat:rw:$here\esp" `
     -drive "file=$here\disk.img,format=raw,if=none,id=disk0" `
     -device "virtio-blk-pci,drive=disk0,disable-modern=on" `
+    -device "virtio-keyboard-pci" `
     -serial stdio -display gtk -net none
