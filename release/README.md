@@ -107,3 +107,4 @@ Details, evidence and the failures that shaped each step: `docs/case-study.md`,
 ## License
 
 Apache License 2.0. See `LICENSE`.
+- `cat` takes several files; `cd` with no argument returns to `/`; `rm`/`cp`/`mv` handle directories with `-r`.

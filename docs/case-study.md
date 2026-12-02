@@ -924,3 +924,6 @@ reports that TLS is missing instead of pretending to resolve it.
 `cat /nope /README` reported the missing file twice: the argument tokenizer built tokens with a
 fixed 96-byte length, so bytes left over from earlier commands were appended to paths. Tokens now
 carry their real length.
+
+The browser gained a Back button with an eight-page history (PAGE_HISTORY, separate from the terminal
+command history after a name collision), plus the Reload button it already had.
