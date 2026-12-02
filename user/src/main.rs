@@ -426,6 +426,13 @@ fn resolve_path<'a>(path: &'a [u8], buffer: &'a mut [u8; 128]) -> &'a [u8] {
 }
 
 fn change_dir(path: &[u8]) {
+    if path.is_empty() {
+        unsafe {
+            (&raw mut CWD as *mut u8).write(b'/');
+            CWD_LEN = 1;
+        }
+        return;
+    }
     let mut buffer = [0u8; 128];
     let resolved = resolve_path(path, &mut buffer);
     // Normalize "." and ".." segments.
