@@ -44,6 +44,78 @@ fn close(fd: u64) {
     syscall3(3, fd, 0, 0);
 }
 
+fn print_mode(mode: u32, is_dir: bool) {
+    write(if is_dir { b"d" } else { b"-" });
+    for shift in [6u32, 3, 0] {
+        let bits = (mode >> shift) & 7;
+        write(if bits & 4 != 0 { b"r" } else { b"-" });
+        write(if bits & 2 != 0 { b"w" } else { b"-" });
+        write(if bits & 1 != 0 { b"x" } else { b"-" });
+    }
+}
+
+fn list_dir_long(path: &[u8]) {
+    let fd = open(path);
+    if fd < 0 {
+        write(b"ls: no such directory\n");
+        return;
+    }
+    let mut buffer = [0u8; 512];
+    loop {
+        let count = syscall3(217, fd as u64, buffer.as_mut_ptr() as u64, buffer.len() as u64) as i64;
+        if count <= 0 {
+            break;
+        }
+        let mut at = 0usize;
+        while at + 19 <= count as usize {
+            let record = &buffer[at..count as usize];
+            let name_len = u16::from_le_bytes([record[16], record[17]]) as usize;
+            let kind = record[18];
+            let name_at = 19;
+            let mut end = name_at;
+            while end < record.len() && record[end] != 0 {
+                end += 1;
+            }
+            let name = &record[name_at..end];
+            let is_dir = kind == 4;
+            let mut full = [0u8; 128];
+            let base = if path == b"/" { 0 } else { path.len() };
+            if base == 0 {
+                full[0] = b'/';
+            } else {
+                full[..base].copy_from_slice(&path[..base]);
+                full[base] = b'/';
+            }
+            let start = if base > 0 { base + 1 } else { 1 };
+            let n = name.len().min(128 - start);
+            full[start..start + n].copy_from_slice(&name[..n]);
+            let mut info = [0u8; 144];
+            let stat_result = syscall3(4, full.as_ptr() as u64, info.as_mut_ptr() as u64, 0) as i64;
+            let mode = if stat_result >= 0 { u32::from_le_bytes(info[24..28].try_into().unwrap()) } else { 0 };
+            let size = if stat_result >= 0 { u64::from_le_bytes(info[48..56].try_into().unwrap()) } else { 0 };
+            print_mode(mode, is_dir);
+            write(b" ");
+            let mut digits = [b' '; 10];
+            let mut value = size;
+            let mut index = digits.len();
+            loop {
+                index -= 1;
+                digits[index] = b'0' + (value % 10) as u8;
+                value /= 10;
+                if value == 0 || index == 0 {
+                    break;
+                }
+            }
+            write(&digits[index..]);
+            write(b" ");
+            write(name);
+            write(b"\n");
+            at += name_len.max(1);
+        }
+    }
+    close(fd as u64);
+}
+
 fn list_dir(path: &[u8]) {
     let fd = open(path);
     if fd < 0 {
@@ -739,7 +811,15 @@ pub extern "C" fn _start() -> ! {
             continue;
         }
         if command == b"ls" {
-            list_dir(if argument.is_empty() { cwd() } else { argument });
+            if let Some(rest) = argument.strip_prefix(b"-l ") {
+                let mut resolved = [0u8; 128];
+                let target = resolve_path(rest, &mut resolved);
+                list_dir_long(target);
+            } else if argument == b"-l" {
+                list_dir_long(cwd());
+            } else {
+                list_dir(if argument.is_empty() { cwd() } else { argument });
+            }
             continue;
         }
         if command == b"cat" {
