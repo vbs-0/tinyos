@@ -320,6 +320,38 @@ Failure on the way: `ps` jumped to RIP 0. Cause: the user ELF was `ET_DYN` (PIE)
 user program with `-C relocation-model=static -C link-arg=-no-pie`; it is now `ET_EXEC`
 with zero relocation sections.
 
+## M3 — packages
+
+### M3 step 1 — local repo and install/remove (2026-12-02)
+
+Added a writable overlay over the read-only ramfs and a local package repo (`hello`,
+`motd2`). `pkg install` copies a package's file into the overlay; `pkg remove` deletes it;
+`pkg list` marks installed packages. Syscalls 501/502/503 back the applet.
+
+Verified:
+
+```
+tinyos> pkg list
+hello
+motd2
+tinyos> pkg install hello
+[pkg] installed
+tinyos> ls /bin
+hello
+tinyos> cat /bin/hello
+#!/bin/sh
+echo hello from a TinyOS package
+tinyos> pkg list
+hello [installed]
+motd2
+tinyos> pkg remove hello
+[pkg] removed
+tinyos> ls /bin
+```
+
+The overlay is the same copy-up model the real package client uses; only the transport is
+local. A network mirror (virtio-net + smoltcp) replaces the local repo next.
+
 ## Verification commands
 
 ```

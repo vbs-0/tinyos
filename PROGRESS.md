@@ -78,6 +78,8 @@ Updated: 2026-12-02
 3. ~~ELF64 loader + user mappings~~ done.
 4. ~~Interactive shell + ramfs applets~~ done: `ls`, `cat`, `ps`, `help`, `exit`.
 5. **M2 complete.** Next: M3 package client (local repo snapshot first, then network).
+6. **M3 complete (local repo):** `pkg list`, `pkg install <name>`, `pkg remove <name>`
+   with a writable overlay and installed markers. Network mirror still pending.
 
 ## Verified Commands
 

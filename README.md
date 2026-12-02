@@ -117,6 +117,17 @@ tinyos> ps
 tinyos> exit
 [bye]
 ring3: exit syscall
+
+# M3: packages (local repo)
+tinyos> pkg install hello
+[pkg] installed
+tinyos> ls /bin
+hello
+tinyos> cat /bin/hello
+#!/bin/sh
+echo hello from a TinyOS package
+tinyos> pkg remove hello
+[pkg] removed
 ```
 
 ## Case study

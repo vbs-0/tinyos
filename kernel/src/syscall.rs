@@ -126,6 +126,15 @@ pub extern "sysv64" fn syscall_dispatch(number: u64, arg1: u64, arg2: u64, arg3:
             }
         }
         500 => unsafe { fs::processes(arg1 as *mut u8, arg2 as usize) as u64 },
+        501 => unsafe { fs::package_list(arg1 as *mut u8, arg2 as usize) as u64 },
+        502 => match unsafe { read_path(arg1 as *const u8) } {
+            Some(name) => unsafe { fs::package_install(name) as u64 },
+            None => (-2i64) as u64,
+        },
+        503 => match unsafe { read_path(arg1 as *const u8) } {
+            Some(name) => unsafe { fs::package_remove(name) as u64 },
+            None => (-2i64) as u64,
+        },
         _ => (-38i64) as u64, // ENOSYS
     }
 }

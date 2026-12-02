@@ -96,6 +96,43 @@ fn ps() {
     }
 }
 
+fn pkg(argument: &[u8]) {
+    if argument == b"list" || argument.is_empty() {
+        let mut buffer = [0u8; 256];
+        let count = syscall3(501, buffer.as_mut_ptr() as u64, buffer.len() as u64, 0) as i64;
+        if count > 0 {
+            write(&buffer[..count as usize]);
+        }
+        return;
+    }
+    if let Some(name) = argument.strip_prefix(b"install ") {
+        let result = pkg_call(502, name);
+        if result == 0 {
+            write(b"[pkg] installed\n");
+        } else {
+            write(b"[pkg] install failed\n");
+        }
+        return;
+    }
+    if let Some(name) = argument.strip_prefix(b"remove ") {
+        let result = pkg_call(503, name);
+        if result == 0 {
+            write(b"[pkg] removed\n");
+        } else {
+            write(b"[pkg] remove failed\n");
+        }
+        return;
+    }
+    write(b"pkg: list | install <name> | remove <name>\n");
+}
+
+fn pkg_call(number: u64, name: &[u8]) -> i64 {
+    let mut buffer = [0u8; 64];
+    let length = name.len().min(63);
+    buffer[..length].copy_from_slice(&name[..length]);
+    syscall3(number, buffer.as_ptr() as u64, 0, 0) as i64
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut buffer = [0u8; 128];
@@ -125,7 +162,7 @@ pub extern "C" fn _start() -> ! {
             break;
         }
         if command == b"help" {
-            write(b"[help] ls, cat <file>, ps, help, exit\n");
+            write(b"[help] ls, cat <file>, ps, pkg list|install|remove, help, exit\n");
             continue;
         }
         if command == b"ls" {
@@ -138,6 +175,10 @@ pub extern "C" fn _start() -> ! {
         }
         if command == b"ps" {
             ps();
+            continue;
+        }
+        if command == b"pkg" {
+            pkg(argument);
             continue;
         }
 
