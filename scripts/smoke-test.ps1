@@ -96,6 +96,8 @@ $emuChecks = [ordered]@{
     'emu pkg update'       = '[pkg] index loaded: '
     'emu apk sha1'         = 'apk: control sha1 verified'
     'emu busybox exec'     = 'hello from the emulator'
+    'emu proc meminfo'     = 'MemTotal: '
+    'emu proc version'     = 'Linux version 6.0.0-tinyos'
 }
 foreach ($name in $emuChecks.Keys) {
     if ($emuLog.Contains($emuChecks[$name])) {

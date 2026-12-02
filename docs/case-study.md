@@ -741,3 +741,18 @@ controller command byte keeps IRQ bits clear but must keep the **clock** bits (4
 the auxiliary device stops sending. Under QEMU the keyboard/mouse still produce no bytes; under the
 TinyOS emulator the mouse arrives through the paravirtual op instead, so this path is unverified and
 documented as such.
+
+## /proc and sysinfo
+
+`fs::find` gained a virtual layer: `/proc/meminfo`, `/proc/uptime`, `/proc/version` and `/proc/mounts`
+are generated on read from live kernel state (free frames, APIC ticks, image size) and listed by
+`getdents`. Syscall 99 fills `struct sysinfo`, which is what busybox actually uses for totals:
+
+```
+tinyos> free
+              total        used        free      shared  buff/cache   available
+Mem:         259496       54176      205320           0           0      205288
+```
+
+`uptime` still reports 0 minutes because it uses a different call, and `df` needs `statvfs`; both are
+noted as open.

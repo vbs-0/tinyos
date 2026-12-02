@@ -23,6 +23,7 @@ static ENTRIES: &[Entry] = &[
         data: b"Welcome to TinyOS.\n",
     },
     Entry { path: "/bin", is_dir: true, data: b"" },
+    Entry { path: "/proc", is_dir: true, data: b"" },
 ];
 
 pub struct Package {
@@ -157,7 +158,63 @@ const EMPTY_FD: FileDescriptor = FileDescriptor {
 
 static mut FDS: [FileDescriptor; 16] = [EMPTY_FD; 16];
 
+static PROC: [&str; 4] = ["/proc/meminfo", "/proc/uptime", "/proc/version", "/proc/mounts"];
+static mut PROC_BUFFER: [u8; 512] = [0; 512];
+
+fn put(buffer: &mut [u8], at: &mut usize, bytes: &[u8]) {
+    for byte in bytes {
+        if *at < buffer.len() {
+            buffer[*at] = *byte;
+            *at += 1;
+        }
+    }
+}
+
+fn put_dec(buffer: &mut [u8], at: &mut usize, mut value: u64) {
+    let mut digits = [0u8; 20];
+    let mut index = digits.len();
+    loop {
+        index -= 1;
+        digits[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    put(buffer, at, &digits[index..]);
+}
+
+unsafe fn proc_text(index: usize) -> &'static [u8] {
+    let buffer = &mut *(&raw mut PROC_BUFFER);
+    let mut at = 0usize;
+    match index {
+        0 => {
+            let free = crate::memory::free_frames() * 4;
+            let total = free + crate::memory::image_bytes() / 1024;
+            put(buffer, &mut at, b"MemTotal: ");
+            put_dec(buffer, &mut at, total);
+            put(buffer, &mut at, b" kB\nMemFree: ");
+            put_dec(buffer, &mut at, free);
+            put(buffer, &mut at, b" kB\nMemAvailable: ");
+            put_dec(buffer, &mut at, free);
+            put(buffer, &mut at, b" kB\nBuffers: 0 kB\nCached: 0 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n");
+        }
+        1 => {
+            let up = crate::apic::ticks() / 100;
+            put_dec(buffer, &mut at, up);
+            put(buffer, &mut at, b".00 ");
+            put_dec(buffer, &mut at, up);
+            put(buffer, &mut at, b".00\n");
+        }
+        2 => put(buffer, &mut at, b"Linux version 6.0.0-tinyos (kernel@tinyos) #1 x86_64\n"),
+        _ => put(buffer, &mut at, b"ramfs / ramfs rw 0 0\n"),
+    }
+    &buffer[..at]
+}
 unsafe fn find(path: &str) -> Option<(u8, usize, bool)> {
+    if let Some(index) = PROC.iter().position(|candidate| *candidate == path) {
+        return Some((2, index, false));
+    }
     if let Some(index) = ENTRIES.iter().position(|entry| entry.path == path) {
         return Some((0, index, ENTRIES[index].is_dir));
     }
@@ -172,10 +229,10 @@ unsafe fn find(path: &str) -> Option<(u8, usize, bool)> {
 }
 
 unsafe fn data_of(kind: u8, index: usize) -> &'static [u8] {
-    if kind == 0 {
-        ENTRIES[index].data
-    } else {
-        OVERLAY[index].data
+    match kind {
+        0 => ENTRIES[index].data,
+        2 => proc_text(index),
+        _ => OVERLAY[index].data,
     }
 }
 
@@ -247,11 +304,42 @@ pub unsafe fn getdents(fd: usize, buffer: *mut u8, length: usize) -> i64 {
     if fd < 3 || fd >= FDS.len() || !FDS[fd].used || !FDS[fd].is_dir {
         return -9;
     }
-    let directory = if FDS[fd].kind == 0 { ENTRIES[FDS[fd].index].path } else { OVERLAY[FDS[fd].index].path };
+    let directory = match FDS[fd].kind {
+        0 => ENTRIES[FDS[fd].index].path,
+        2 => "/proc",
+        _ => OVERLAY[FDS[fd].index].path,
+    };
     let mut written = 0usize;
     let mut cursor = FDS[fd].offset;
-    let total = ENTRIES.len() + OVERLAY.len();
+    let total = ENTRIES.len() + OVERLAY.len() + PROC.len();
     while cursor < total {
+        if cursor >= ENTRIES.len() + OVERLAY.len() {
+            let path = PROC[cursor - ENTRIES.len() - OVERLAY.len()];
+            let name = path.rsplit('/').next().unwrap_or("");
+            if !parent_matches(directory, path) {
+                cursor += 1;
+                continue;
+            }
+            let record_length = (19 + name.len() + 1 + 7) & !7;
+            if written + record_length > length {
+                break;
+            }
+            let record = buffer.add(written);
+            core::ptr::write_volatile(record as *mut u64, (cursor + 1) as u64);
+            core::ptr::write_volatile(record.add(8) as *mut u64, 0);
+            core::ptr::write_volatile(record.add(16) as *mut u16, record_length as u16);
+            core::ptr::write_volatile(record.add(18), 8u8);
+            let mut byte = 0usize;
+            while byte < name.len() {
+                core::ptr::write_volatile(record.add(19 + byte), name.as_bytes()[byte]);
+                byte += 1;
+            }
+            core::ptr::write_volatile(record.add(19 + name.len()), 0u8);
+            written += record_length;
+            FDS[fd].offset = cursor + 1;
+            cursor += 1;
+            continue;
+        }
         let (name, is_dir) = if cursor < ENTRIES.len() {
             let entry = &ENTRIES[cursor];
             if !parent_matches(directory, entry.path) {

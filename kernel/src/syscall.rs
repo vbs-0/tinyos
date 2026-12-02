@@ -273,6 +273,18 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> u
         }
         89 => (-22i64) as u64,
         102 | 104 | 107 | 108 => 0,
+        99 => {
+            let base = arg1 as *mut u8;
+            core::ptr::write_bytes(base, 0, 112);
+            let free = crate::memory::free_frames() * 4;
+            let total = free + crate::memory::image_bytes() / 1024;
+            core::ptr::write_unaligned(base as *mut u64, crate::apic::ticks() / 100);
+            core::ptr::write_unaligned(base.add(32) as *mut u64, total);
+            core::ptr::write_unaligned(base.add(40) as *mut u64, free);
+            core::ptr::write_unaligned(base.add(80) as *mut u16, 1);
+            core::ptr::write_unaligned(base.add(104) as *mut u32, 1024);
+            0
+        }
         110 => 1,
         158 => crate::exec::sys_arch_prctl(arg1, arg2) as u64,
         201 => crate::apic::ticks() / 100,
