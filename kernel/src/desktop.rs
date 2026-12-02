@@ -847,7 +847,7 @@ unsafe fn draw_browser(cx: i32, cy: i32, cw: i32, ch: i32, focused: bool) {
     button(cx + cw - 172, cy + 8, 72, 24, "Back", 0x0040_4D66);
     button(cx + cw - 92, cy + 8, 76, 24, "Reload", ACCENT);
     let status = core::slice::from_raw_parts((&raw const BROWSE_STATUS) as *const u8, BROWSE_STATUS_LEN);
-    say_right(cx + cw - 14, cy + 12, GREEN, format_args!("{}", core::str::from_utf8_unchecked(status)));
+    say(cx + 8, cy + ch - 18, GREEN, format_args!("{}", core::str::from_utf8_unchecked(status)));
     rect(cx, cy + 38, cw, 1, 0x0030_3A4D);
 
     let cols = ((cw - 16) / 8).max(8) as usize;
