@@ -4,6 +4,8 @@
 use core::ffi::c_void;
 use core::panic::PanicInfo;
 
+mod apic;
+mod interrupts;
 mod memory;
 mod paging;
 mod serial;
@@ -14,7 +16,7 @@ mod uefi;
 #[export_name = "efi_main"]
 pub extern "efiapi" fn efi_main(image: EfiHandle, system_table: *mut uefi::SystemTable) -> usize {
     serial::init();
-    serial::write_str("TinyOS v2 kernel (UEFI)\n");
+    serial::write_str("TinyOS kernel (UEFI)\n");
     let range = unsafe { uefi::image_range(image, system_table) };
     let map_key = unsafe { uefi::report_memory(system_table) };
     match map_key {
@@ -25,6 +27,11 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system_table: *mut uefi::Syste
                 unsafe {
                     memory::init(&map, range.0, range.1);
                     paging::init(range.0, range.1);
+                    interrupts::init();
+                    apic::init();
+                    core::arch::asm!("int3");
+                    serial::write_str("int3 returned\n");
+                    apic::start(100);
                     memory::self_test();
                 }
             }

@@ -1,6 +1,6 @@
-# Drift Report — M0 (2026-12-02)
+?# Drift Report — M0 (2026-12-02)
 
-Compares `docs/designs/0001-tinyos-v2-architecture.md` against the code now in the tree.
+Compares `docs/designs/0001-tinyos-architecture.md` against the code now in the tree.
 
 ## Drift found
 
@@ -16,7 +16,7 @@ Compares `docs/designs/0001-tinyos-v2-architecture.md` against the code now in t
 ## Verified
 
 * `cargo build -p kernel --release --target x86_64-unknown-uefi` succeeds.
-* OVMF boot prints `TinyOS v2 kernel (UEFI)` / `boot ok` on COM1.
+* OVMF boot prints `TinyOS kernel (UEFI)` / `boot ok` on COM1.
 * `cargo +stable-x86_64-pc-windows-gnu run -p emu -- --check <kernel.efi>` reports
   `PE/COFF EFI application`, entry `0x1000`, 2048 bytes.
 
@@ -26,3 +26,4 @@ Compares `docs/designs/0001-tinyos-v2-architecture.md` against the code now in t
 2. `emu` prints "loadable by QEMU -kernel" — wording is wrong; change to UEFI/OVMF.
 3. No memory map, IDT, timer or drivers yet (M1).
 4. No `userland/`, `pkg/`, `gui/` crates yet despite being in the design.
+

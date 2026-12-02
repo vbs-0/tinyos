@@ -1,4 +1,4 @@
-# TinyOS v2 — Working State
+?# TinyOS — Working State
 
 Updated: 2026-12-02
 
@@ -17,6 +17,10 @@ Updated: 2026-12-02
 * **M1 task 3 done (identity W^X):** own page tables, 4 GiB identity map with 2 MiB pages,
   NX by default, kernel region executable. `paging: enabled, cr3=0xde23000`. Higher-half
   relocation deferred to M2 (needs a relink for the small code model).
+* **M1 task 4 done:** IDT with 256 vectors and 32 exception stubs. `int3` round-trip:
+  `exception 3 err=0 rip=0xddf8c4b` → `int3 returned`.
+* **M1 task 5 done:** local APIC enabled and calibrated against PIT channel 2.
+  `apic: 62695120 ticks/s, initial=626951`, 100 Hz on vector 32, ticks at 1 s intervals.
 * M1 plan: design doc §9 (8 tasks with files and acceptance).
 
 ## EGM Pipeline
@@ -53,9 +57,9 @@ Updated: 2026-12-02
 1. ~~Task 1: `ExitBootServices` after capturing the memory map.~~ done
 2. ~~Task 2: frame allocator from the memory descriptors.~~ done
 3. ~~Task 3: higher-half page tables, W^X (identity-mapped W^X done; higher-half deferred).~~
-4. Task 4: IDT + exception handlers (next).
-5. Task 5: APIC timer at 100 Hz.
-6. Task 6: console abstraction (serial + GOP).
+4. ~~Task 4: IDT + exception handlers.~~ done
+5. ~~Task 5: APIC timer at 100 Hz.~~ done
+6. Task 6: console abstraction (serial + GOP) (next).
 7. Task 7: virtio-mmio probe + virtio-blk, read block 0.
 8. Task 8: `make run-microvm` target.
 
@@ -67,3 +71,4 @@ cargo build -p kernel --release --target x86_64-unknown-uefi
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-ovmf.ps1
 cargo +stable-x86_64-pc-windows-gnu build -p emu --release
 ```
+

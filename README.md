@@ -1,4 +1,4 @@
-# TinyOS v2
+?# TinyOS
 
 A from-scratch tiny x86_64 operating system and its own emulator, written in Rust and
 assembly. Keeps the two useful properties of TinyOS v1 — a tiny image and Alpine package
@@ -49,7 +49,7 @@ store is architecture-neutral.
 Expected serial output:
 
 ```
-TinyOS v2 kernel (UEFI)
+TinyOS kernel (UEFI)
 memory map: 98 entries, 12803 MiB
 boot ok
 ```
@@ -63,24 +63,32 @@ M0 done (UEFI boot, serial). M1 in progress:
 | 1. ExitBootServices | done — `ExitBootServices: 0x0` |
 | 2. Frame allocator | done — 52,656 free frames (205 MiB), 1000-frame self-test |
 | 3. Page tables, W^X | done — `paging: enabled, cr3=0xde23000` (identity W^X) |
-| 4. IDT + exceptions | next |
-| 5. APIC timer | pending |
-| 6. Console (serial + GOP) | pending |
+| 4. IDT + exceptions | done — `exception 3` → `int3 returned` |
+| 5. APIC timer | done — 100 Hz, `timer: 100/200/300 ticks` |
+| 6. Console (serial + GOP) | next |
 | 7. virtio-mmio + virtio-blk | pending |
 | 8. `make run-microvm` | pending |
 
 Latest verified serial output:
 
 ```
-TinyOS v2 kernel (UEFI)
+TinyOS kernel (UEFI)
 image: 0xde00000 + 155648 bytes
 memory map: 99 entries, 12803 MiB
 ExitBootServices: 0x0
 boot services exited
 frames free: 52656 (205 MiB)
-paging: enabled, cr3=0xde23000, 4 GiB identity, NX default
-self-test: allocated 1000 frames, distinct=yes, free before/alloc/free: 52656/51656/52656
+paging: enabled, cr3=0xde22000, 4 GiB identity, NX default
+idt: loaded 256 vectors
+apic: 62695120 ticks/s, initial=626951
+timer: 100 Hz on vector 32
+exception 3 err=0 rip=0xddf8cf4
+int3 returned
+self-test: allocated 1000 frames, distinct=yes, free before/alloc/free: 52647/51647/52647
 boot ok
+timer: 100 ticks
+timer: 200 ticks
+timer: 300 ticks
 ```
 
 ## Case study
@@ -93,3 +101,4 @@ The full build log — decisions, failures, fixes and evidence — is in
 Local git repository. Build artifacts (`target/`, `esp/`, `*.efi`, `edk2-vars.fd`) are
 ignored. See `PROGRESS.md` for the current state and `docs/designs/` for the EGM artifacts
 and review reports.
+

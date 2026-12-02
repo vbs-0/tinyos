@@ -5,7 +5,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        println!("tinyos-emu — TinyOS v2 emulator (M0)");
+        println!("tinyos-emu — TinyOS emulator (M0)");
         println!("usage: emu [--check] <kernel.efi|kernel.elf>");
         return ExitCode::SUCCESS;
     }

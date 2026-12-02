@@ -1,6 +1,6 @@
-# Stage 5 — Initial Zoom Out Review
+?# Stage 5 — Initial Zoom Out Review
 
-Target: `docs/designs/0001-tinyos-v2-architecture.md` (full file, 208 lines)
+Target: `docs/designs/0001-tinyos-architecture.md` (full file, 208 lines)
 Lenses: egm-zoom-out, egm-inventive-catalyst
 
 ## Findings
@@ -51,3 +51,4 @@ measurement tool in the table before it exists at M4.
 
 The design is directionally coherent, but the image budget, the emulator boot model and
 the syscall scope are unresolved contradictions, not implementation details.
+

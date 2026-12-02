@@ -1,6 +1,6 @@
-# Consolidated Review Report
+?# Consolidated Review Report
 
-Target: `docs/designs/0001-tinyos-v2-architecture.md`
+Target: `docs/designs/0001-tinyos-architecture.md`
 Pipeline: Stages 5 → 6 → 7 → 8 → 9 (uninterrupted)
 Reports: `zoom_out_report.md`, `comprehension_report.md`, `critic_report.md`,
 `intermediate_zoom_out_report.md`, `implementation_readiness_report.md`
@@ -38,7 +38,7 @@ Reports: `zoom_out_report.md`, `comprehension_report.md`, `critic_report.md`,
 |---|---|
 | N1 | §0 diagram stale (virtio-mmio, "installs apk", missing ESP/data disk) |
 | N2 | §7 has no Status column; M0 status inside Acceptance cell |
-| N3 | Naming inconsistency ("TinyOS v2", "v2", "the OS") |
+| N3 | Naming inconsistency ("TinyOS" vs "the OS") |
 | N4 | Passive constructions hide component ownership |
 | N5 | Budgets measured by a `monitor` app that ships at M4 |
 
@@ -69,3 +69,4 @@ Reports: `zoom_out_report.md`, `comprehension_report.md`, `critic_report.md`,
 The design is a credible component contract but not implementation-ready. B1–B3 must be
 resolved before M1 driver work: a detailed M1 plan, an app/image budget, and the emulator
 boot model. B4–B6 are design gaps to close before M5.
+

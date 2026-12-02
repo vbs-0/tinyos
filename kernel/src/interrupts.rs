@@ -1,0 +1,116 @@
+//! Interrupt descriptor table and exception stubs.
+//!
+//! All 256 vectors point at a default stub; vectors 0-31 use dedicated stubs that know
+//! whether the CPU pushed an error code. `int3` prints and resumes; every other exception
+//! prints and halts.
+
+use core::arch::{asm, global_asm};
+
+use crate::serial;
+
+global_asm!(include_str!("interrupts.s"));
+
+#[repr(C, packed)]
+struct IdtPointer {
+    limit: u16,
+    base: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IdtEntry {
+    offset_low: u16,
+    selector: u16,
+    ist: u8,
+    type_attr: u8,
+    offset_mid: u16,
+    offset_high: u32,
+    reserved: u32,
+}
+
+const EMPTY_ENTRY: IdtEntry = IdtEntry {
+    offset_low: 0,
+    selector: 0,
+    ist: 0,
+    type_attr: 0,
+    offset_mid: 0,
+    offset_high: 0,
+    reserved: 0,
+};
+
+static mut IDT: [IdtEntry; 256] = [EMPTY_ENTRY; 256];
+
+extern "C" {
+    static isr_table: [u64; 34];
+}
+
+fn gate(handler: u64, selector: u16) -> IdtEntry {
+    IdtEntry {
+        offset_low: handler as u16,
+        selector,
+        ist: 0,
+        type_attr: 0x8E, // present, DPL 0, 64-bit interrupt gate
+        offset_mid: (handler >> 16) as u16,
+        offset_high: (handler >> 32) as u32,
+        reserved: 0,
+    }
+}
+
+pub unsafe fn init() {
+    let code_selector: u16;
+    asm!("mov {0:x}, cs", out(reg) code_selector, options(nomem, nostack));
+
+    let handlers = &isr_table as *const [u64; 34] as *const u64;
+    let default_handler = *handlers.add(33);
+
+    let mut vector = 0usize;
+    while vector < 33 {
+        IDT[vector] = gate(*handlers.add(vector), code_selector);
+        vector += 1;
+    }
+    while vector < 256 {
+        IDT[vector] = gate(default_handler, code_selector);
+        vector += 1;
+    }
+
+    let pointer = IdtPointer {
+        limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
+        base: &IDT as *const [IdtEntry; 256] as u64,
+    };
+    // Keep interrupts masked until the APIC timer is configured; a spurious IRQ would
+    // otherwise land on the default stub and halt.
+    asm!("cli", options(nomem, nostack));
+    asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack));
+
+    serial::write_str("idt: loaded 256 vectors\n");
+}
+
+#[no_mangle]
+pub extern "sysv64" fn isr_dispatch(frame: *mut u64) {
+    let vector = unsafe { *frame.add(15) };
+    let error = unsafe { *frame.add(16) };
+    let rip = unsafe { *frame.add(17) };
+
+    if vector == 32 {
+        unsafe {
+            crate::apic::tick();
+            crate::apic::eoi();
+        }
+        return;
+    }
+
+    serial::write_str("exception ");
+    serial::write_dec(vector);
+    serial::write_str(" err=");
+    serial::write_dec(error);
+    serial::write_str(" rip=");
+    serial::write_hex(rip);
+    serial::write_str("\n");
+
+    if vector == 3 {
+        return;
+    }
+    loop {
+        unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) }
+    }
+}

@@ -1,6 +1,6 @@
-# Stage 9 — Implementation Readiness Test
+?# Stage 9 — Implementation Readiness Test
 
-Target: `docs/designs/0001-tinyos-v2-architecture.md` (DetailedRange = full document; no
+Target: `docs/designs/0001-tinyos-architecture.md` (DetailedRange = full document; no
 detailed plan exists)
 Lenses: egm-implementation-readiness, egm-codebase-details, egm-style
 Standard: implementation-readiness-standard
@@ -60,3 +60,4 @@ transaction boundary are named but not defined. "Topological sort" is the only a
 Not implementation-ready. The design is a component contract, not a plan. The next
 artifact must be a detailed implementation plan for M1 only (page tables, allocator, IDT,
 timer, virtio-mmio, serial console), with tasks small enough to verify individually.
+

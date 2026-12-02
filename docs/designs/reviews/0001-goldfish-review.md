@@ -1,6 +1,6 @@
-# Goldfish Review Report
+?# Goldfish Review Report
 
-**Target:** `docs/designs/0001-tinyos-v2-architecture.md` (`L1-151`)
+**Target:** `docs/designs/0001-tinyos-architecture.md` (`L1-151`)
 
 ## Reviewer Status
 
@@ -175,3 +175,4 @@ against the document and the live `kernel/`, `emu/`, `userland/`, `pkg/`,
 * **Rationale & Recommendation**: Small edits: fix README target name, split a
   Status column into the staging table, label the apk *format* in the diagram,
   and correct or justify the vars-fd pairing.
+

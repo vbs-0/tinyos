@@ -1,12 +1,12 @@
-# TinyOS v2 — From-Scratch Tiny OS with Own Emulator
+?# TinyOS — From-Scratch Tiny OS with Own Emulator
 
 * **Author:** vbs-0
 * **Date:** 2026-12-02
 
 ## Overview
 
-TinyOS v2 is a from-scratch operating system plus a companion emulator. The current
-TinyOS (12 MB) boots a Linux 6.12 kernel with an Alpine/BusyBox userland. v2 removes the
+TinyOS is a from-scratch operating system plus a companion emulator. The current
+TinyOS (12 MB) boots a Linux 6.12 kernel with an Alpine/BusyBox userland. This build removes the
 distro dependency: own kernel (Rust + assembly), own init and userland (Rust/C), own
 package client that still installs Alpine-compatible musl packages, own framebuffer GUI
 (file manager, task manager, resource monitor, network panel), and own emulator in Rust
@@ -60,3 +60,4 @@ base, one config file, no daemons beyond init.
 * Packages: apk v2 archives from Alpine repos, signature-checked, installed by our client.
 * Staging: M0 skeleton/boot → M1 kernel drivers → M2 init/userland → M3 pkg → M4 GUI →
   M5 emulator backends → M6 desktop image.
+

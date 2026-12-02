@@ -1,4 +1,4 @@
-# TinyOS v2 — Architecture and Implementation Plan
+?# TinyOS — Architecture and Implementation Plan
 
 * **Author:** vbs-0
 * **Status:** Draft
@@ -27,7 +27,7 @@ flowchart TD
 
 ## 1. Overview
 
-TinyOS v2 is a small x86_64 operating system built from scratch in Rust, assembly and a
+TinyOS is a small x86_64 operating system built from scratch in Rust, assembly and a
 small amount of C for third-party ports. It keeps the two properties that made v1 useful —
 a tiny image and the ability to install Alpine musl packages — while removing the
 dependency on a prebuilt distro userland. It ships with its own emulator so Windows,
@@ -205,7 +205,7 @@ counter is readable through a syscall before the M4 `monitor` app exists.
 
 | Stage | Deliverable | Acceptance |
 |---|---|---|
-| M0 | UEFI kernel + serial | OVMF/QEMU prints `TinyOS v2 kernel (UEFI)` and `boot ok` (done 2026-12-02) |
+| M0 | UEFI kernel + serial | OVMF/QEMU prints `TinyOS kernel (UEFI)` and `boot ok` (done 2026-12-02) |
 | M1 | memory, IDT, timer, virtio-blk | reads block 0 from the data disk |
 | M2 | init, sh, static coreutils | shell runs `ls`, `cat`, `ps` |
 | M3 | pkg client | installs `busybox` from Alpine into overlay |
@@ -253,3 +253,4 @@ make kernel
 make run-microvm     # expect: virtio-blk: block 0: 54 49 4e 59 4f 53 ...
 cargo test -p pkg --lib
 ```
+

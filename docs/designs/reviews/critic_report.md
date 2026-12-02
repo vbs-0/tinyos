@@ -1,6 +1,6 @@
-# Stage 7 — Critic Review
+?# Stage 7 — Critic Review
 
-Target: `docs/designs/0001-tinyos-v2-architecture.md` (FeatureRange 1..208)
+Target: `docs/designs/0001-tinyos-architecture.md` (FeatureRange 1..208)
 Lenses: egm-design, egm-structural, egm-style
 Standards: feature-spec-standard
 
@@ -42,10 +42,11 @@ layer from the start and drop the ext4-write fallback.
 * Undefined jargon on first use (see Stage 6). Define `PML4`, `GOP`, `copy-up`, `whiteout`,
   `W^X` in a short glossary.
 * "from scratch" is used three times with different meanings; define it once.
-* Inconsistent naming: "TinyOS v2", "v2", "the OS".
+* Inconsistent naming: "TinyOS" vs "the OS".
 * Passive constructions hide ownership ("is verified", "is started"); name the component.
 
 ## Verdict
 
 Two design-level gaps (update path, threat model) and two structural gaps (no detailed
 plan, stale diagram) block readiness. The rest is editable.
+

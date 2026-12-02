@@ -1,4 +1,4 @@
-# Case Study — Building TinyOS v2 from Scratch
+?# Case Study — Building TinyOS from Scratch
 
 This document records what was built, what broke, and how each failure was diagnosed. It is
 updated at every milestone. The goal is a tiny x86_64 OS (own kernel, userland, package
@@ -8,7 +8,7 @@ client, GUI) plus a tiny emulator, with verified evidence for each step.
 
 TinyOS v1 was a 12 MB image: a Linux 6.12 kernel plus an Alpine/BusyBox userland, launched
 on Windows through QEMU. It worked, but it depended on a prebuilt distro userland and a
-200 MB emulator. v2 keeps the useful properties (tiny image, Alpine package installs) and
+200 MB emulator. TinyOS keeps the useful properties (tiny image, Alpine package installs) and
 removes the distro dependency.
 
 ## Decisions and why
@@ -34,7 +34,7 @@ Verified output under OVMF/QEMU:
 
 ```
 BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001"
-TinyOS v2 kernel (UEFI)
+TinyOS kernel (UEFI)
 boot ok
 ```
 
@@ -117,6 +117,46 @@ its stack, the page tables themselves, and the pool memory used by the memory ma
 Deferred: higher-half relocation. The UEFI target uses the small code model and is linked
 at its load address, so a high-half alias needs a relink and a trampoline (M2).
 
+### M1 task 4 — IDT and exceptions (2026-12-02)
+
+Built a 256-entry IDT with dedicated stubs for vectors 0-31 (error-code vectors handled
+separately) and a default stub for the rest. `int3` prints and resumes; every other
+exception prints and halts.
+
+Verified output:
+
+```
+idt: loaded 256 vectors
+exception 3 err=0 rip=0xddf8c4b
+int3 returned
+```
+
+Failure on the way: the handler printed a garbage frame (vector 15253811232824, all-zero
+dump). Disassembly showed `mov rdi, rcx` in the compiled handler: on the UEFI target,
+`extern "C"` uses the Win64 ABI (first argument in `rcx`), while the assembly passes the
+frame in `rdi`. Fix: declare the handler `extern "sysv64"`. This is the kind of ABI drift
+that only shows up when assembly and Rust meet.
+
+### M1 task 5 — APIC timer (2026-12-02)
+
+Enabled the local APIC through `IA32_APIC_BASE`, calibrated the timer against PIT channel 2
+over a 50 ms window, and started it in periodic mode on vector 32 at 100 Hz.
+
+Verified output:
+
+```
+apic: base=0xfee00000
+apic: 62695120 ticks/s, initial=626951
+timer: 100 Hz on vector 32
+timer: 100 ticks
+timer: 200 ticks
+timer: 300 ticks
+```
+
+Failure on the way: every tick printed `exception 32` because the dispatcher wrote the
+exception line before checking for the timer vector. Fix: handle vector 32 first, then
+print for real exceptions. The tick counter then advanced silently at 100 Hz.
+
 ## Verification commands
 
 ```
@@ -140,3 +180,4 @@ cargo +stable-x86_64-pc-windows-gnu run -p emu --release -- --check <kernel.efi>
 
 Task 3: higher-half page tables with W^X, then IDT/timer, console abstraction, virtio-mmio
 and virtio-blk block 0 read.
+

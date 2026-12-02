@@ -1,6 +1,6 @@
-# Stage 6 — Comprehension Test
+?# Stage 6 — Comprehension Test
 
-Target: `docs/designs/0001-tinyos-v2-architecture.md`
+Target: `docs/designs/0001-tinyos-architecture.md`
 Range: FeatureRange 1..208 (no `## Detailed Implementation Plan` exists)
 Standard: none (self-containment test)
 
@@ -38,3 +38,4 @@ content stops at component contracts and milestone acceptance.
   in `init` and DNS/HTTP in `pkg`. It is unclear which process owns the socket layer.
 * **Unstated failure behavior:** what happens if no framebuffer exists, if the data disk is
   missing, or if signature verification fails is not described beyond "fallback".
+

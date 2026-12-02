@@ -1,6 +1,6 @@
-# Stage 8 — Intermediate Zoom Out Review
+?# Stage 8 — Intermediate Zoom Out Review
 
-Target: `docs/designs/0001-tinyos-v2-architecture.md` (full file)
+Target: `docs/designs/0001-tinyos-architecture.md` (full file)
 Lens: egm-zoom-out, auditing Comprehension and Critic additions
 Inputs: `zoom_out_report.md`, `comprehension_report.md`, `critic_report.md`
 
@@ -50,3 +50,4 @@ emulator architecture.
 The fixes resolved the original blockers but added three fallbacks and left two
 contradictions (image budget, emulator boot model). The design is not ready for a
 detailed implementation plan until those four decisions are made.
+
