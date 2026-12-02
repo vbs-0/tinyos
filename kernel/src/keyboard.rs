@@ -24,6 +24,21 @@ fn outb(port: u16, value: u8) {
 
 /// Remaps the legacy PIC to 0x20/0x28 and unmasks IRQ1 (keyboard) plus the cascade.
 pub unsafe fn init() {
+    // Enable IRQ1 in the i8042 command byte (firmware may leave it disabled).
+    outb(0x64, 0x20);
+    let mut spins = 0u32;
+    while inb(0x64) & 1 == 0 && spins < 100_000 {
+        spins += 1;
+    }
+    let mut command = inb(0x60);
+    command |= 0x01; // enable keyboard interrupt
+    outb(0x64, 0x60);
+    spins = 0;
+    while inb(0x64) & 2 != 0 && spins < 100_000 {
+        spins += 1;
+    }
+    outb(0x60, command);
+
     // Enable the keyboard interface and drain any bytes left by firmware.
     outb(0x64, 0xAE);
     while inb(0x64) & 1 != 0 {
