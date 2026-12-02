@@ -910,8 +910,18 @@ fn move_file(source: &[u8], target: &[u8]) {
         write(b"mv: usage: mv <source> <target>\n");
         return;
     }
-    copy_file(source, target);
-    let _ = path_call(509, source);
+    let mut info = [0u8; 144];
+    let mut resolved = [0u8; 128];
+    let from = resolve_path(source, &mut resolved);
+    let is_dir = syscall3(4, from.as_ptr() as u64, info.as_mut_ptr() as u64, 0) as i64 >= 0
+        && u32::from_le_bytes(info[24..28].try_into().unwrap()) & 0o040000 != 0;
+    if is_dir {
+        copy_tree(source, target, 0);
+        let _ = syscall3(509, from.as_ptr() as u64, 1, 0);
+    } else {
+        copy_file(source, target);
+        let _ = syscall3(509, from.as_ptr() as u64, 0, 0);
+    }
 }
 
 fn pkg_call(number: u64, name: &[u8]) -> i64 {
