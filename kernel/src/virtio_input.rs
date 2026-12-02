@@ -65,6 +65,7 @@ unsafe fn write_desc(index: usize, addr: u64, len: u32, flags: u16) {
 }
 
 static mut SHIFT: bool = false;
+static mut CTRL: bool = false;
 
 fn translate(code: u16, shift: bool) -> u8 {
     let (plain, shifted) = match code {
@@ -82,6 +83,7 @@ fn translate(code: u16, shift: bool) -> u8 {
         39 => (b';', b':'), 40 => (b'\'', b'"'), 41 => (b'`', b'~'), 43 => (b'\\', b'|'),
         51 => (b',', b'<'), 52 => (b'.', b'>'), 53 => (b'/', b'?'),
         57 => (b' ', b' '), 28 => (b'\n', b'\n'), 14 => (0x08, 0x08), 15 => (b' ', b' '),
+        103 => (0x11, 0x11), 108 => (0x12, 0x12), 105 => (0x13, 0x13), 106 => (0x14, 0x14),
         _ => (0, 0),
     };
     if shift { shifted } else { plain }

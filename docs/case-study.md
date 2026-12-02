@@ -839,3 +839,17 @@ session, and the child-page unmapping and `munmap` cleanup were restored (they h
 while the real cause was unknown).
 Diagnostics added while chasing it are kept because they are generally useful: user faults print the
 vector, error code, RIP, CR2 and the mapping of the faulting page, and kernel faults print the stack.
+
+## Editor: writing files from the GUI
+
+A seventh app, **Editor**, edits text files and writes them back. The kernel gained `fs::write_file`
+(create or replace an overlay entry owned by "files", then snapshot to disk) and syscall 508
+(`path, buffer, length`). The editor keeps a 4 KiB buffer, draws wrapped lines with a blinking cursor,
+and supports printable keys, Enter, Backspace, arrows (mapped from Linux key codes 103/108/105/106 to
+0x11-0x14), Ctrl+S (0x0B) and Ctrl+Q (0x0C), plus a clickable Save button.
+
+Verified through the GUI only: open Editor from the start menu, type two lines, Ctrl+S (the status
+shows "Saved 51 bytes"), reboot, and `cat /notes.txt` prints the text; `ls /` lists it.
+
+Also fixed while testing: the file browser started with an empty directory string instead of "/", so
+it listed nothing until a folder was entered.

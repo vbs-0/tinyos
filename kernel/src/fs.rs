@@ -603,6 +603,20 @@ pub unsafe fn stat_fd(fd: usize) -> Option<(u32, u64)> {
     Some(if file.is_dir { (0o040755, 0) } else { (0o100755, data_of(file.kind, file.index).len() as u64) })
 }
 
+/// Creates or replaces a file with `data`, owned by "files" so it persists.
+pub unsafe fn write_file(path: &str, data: &[u8]) -> i64 {
+    if let Err(code) = overlay_mkdirs(path) {
+        return code;
+    }
+    match overlay_add(path, "files", data, false) {
+        Ok(()) => {
+            crate::persist::snapshot();
+            0
+        }
+        Err(code) => code,
+    }
+}
+
 pub unsafe fn fd_data(fd: usize) -> Option<&'static [u8]> {
     if fd < 3 || fd >= FDS.len() || !FDS[fd].used || FDS[fd].is_dir {
         return None;

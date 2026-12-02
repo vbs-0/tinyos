@@ -41,9 +41,10 @@ enum App {
     Monitor,
     Tasks,
     Network,
+    Editor,
 }
 
-const APPS: [App; 6] = [App::Terminal, App::Files, App::Software, App::Monitor, App::Tasks, App::Network];
+const APPS: [App; 7] = [App::Terminal, App::Files, App::Editor, App::Software, App::Monitor, App::Tasks, App::Network];
 
 fn app_name(app: App) -> &'static str {
     match app {
@@ -53,6 +54,7 @@ fn app_name(app: App) -> &'static str {
         App::Monitor => "Monitor",
         App::Tasks => "Tasks",
         App::Network => "Network",
+        App::Editor => "Editor",
     }
 }
 
@@ -64,6 +66,7 @@ fn app_size(app: App) -> (i32, i32) {
         App::Monitor => (460, 340),
         App::Tasks => (460, 280),
         App::Network => (440, 300),
+        App::Editor => (720, 520),
     }
 }
 
@@ -259,6 +262,8 @@ pub unsafe fn init(info: GopInfo) {
     FB = info.base as *mut u32;
     STRIDE = info.stride as i32;
     BOOT_TSC = _rdtsc();
+    FILE_DIR[0] = b'/';
+    FILE_DIR_LEN = 1;
     BOOT_FRAMES = memory::free_frames();
     let (w, h) = app_size(App::Terminal);
     WINS[0] = Win { open: true, min: false, app: App::Terminal, x: 112, y: 24, w, h };
@@ -608,10 +613,150 @@ unsafe fn click_files(cx: i32, cy: i32, cw: i32, ch: i32, double: bool) {
             }
             FILE_SEL = -1;
             FILE_SCROLL = 0;
+        } else {
+            let mut path = [0u8; 96];
+            let len = join(&row.name[..row.len], &mut path);
+            if let Ok(path) = core::str::from_utf8(&path[..len]) {
+                open_editor(path);
+            }
         }
     }
 }
 
+// ---------------------------------------------------------------- editor
+
+static mut EDIT_PATH: [u8; 64] = [0; 64];
+static mut EDIT_PATH_LEN: usize = 0;
+static mut EDIT_BUF: [u8; 4096] = [0; 4096];
+static mut EDIT_LEN: usize = 0;
+static mut EDIT_CURSOR: usize = 0;
+static mut EDIT_DIRTY: bool = false;
+static mut EDIT_STATUS: [u8; 48] = [0; 48];
+static mut EDIT_STATUS_LEN: usize = 0;
+
+unsafe fn editor_path() -> &'static str {
+    core::str::from_utf8_unchecked(core::slice::from_raw_parts((&raw const EDIT_PATH) as *const u8, EDIT_PATH_LEN))
+}
+
+unsafe fn editor_status(args: core::fmt::Arguments) {
+    let text = line(args);
+    let n = text.length.min(48);
+    (&raw mut EDIT_STATUS as *mut u8).copy_from_nonoverlapping(text.data.as_ptr(), n);
+    EDIT_STATUS_LEN = n;
+}
+
+pub unsafe fn open_editor(path: &str) {
+    let n = path.len().min(63);
+    (&raw mut EDIT_PATH as *mut u8).copy_from_nonoverlapping(path.as_ptr(), n);
+    EDIT_PATH_LEN = n;
+    EDIT_LEN = 0;
+    if let Some(data) = fs::file_data(path) {
+        EDIT_LEN = data.len().min(EDIT_BUF.len());
+        (&raw mut EDIT_BUF as *mut u8).copy_from_nonoverlapping(data.as_ptr(), EDIT_LEN);
+    }
+    EDIT_CURSOR = EDIT_LEN;
+    EDIT_DIRTY = false;
+    editor_status(format_args!("{} bytes", EDIT_LEN));
+    open_app(App::Editor);
+}
+
+unsafe fn editor_save() {
+    let path = editor_path();
+    let data = core::slice::from_raw_parts((&raw const EDIT_BUF) as *const u8, EDIT_LEN);
+    match fs::write_file(path, data) {
+        0 => {
+            EDIT_DIRTY = false;
+            editor_status(format_args!("Saved {} bytes", EDIT_LEN));
+        }
+        code => editor_status(format_args!("Save failed ({})", code)),
+    }
+    DIRTY = true;
+}
+
+unsafe fn draw_editor(cx: i32, cy: i32, cw: i32, ch: i32, focused: bool) {
+    rect(cx, cy, cw, ch, 0x000D_121B);
+    let cols = ((cw - 16) / 8).max(8) as usize;
+    let rows = ((ch - 56) / 16).max(1) as usize;
+    say(cx + 8, cy + 6, TEXT, format_args!("{}{}", editor_path(), if EDIT_DIRTY { " *" } else { "" }));
+    let status = core::slice::from_raw_parts((&raw const EDIT_STATUS) as *const u8, EDIT_STATUS_LEN);
+    say_right(cx + cw - 8, cy + 6, GREEN, format_args!("{}", core::str::from_utf8_unchecked(status)));
+
+    let buffer = core::slice::from_raw_parts((&raw const EDIT_BUF) as *const u8, EDIT_LEN);
+    let mut row = 0usize;
+    let mut col = 0usize;
+    let mut cursor_row = 0usize;
+    let mut cursor_col = 0usize;
+    let mut i = 0usize;
+    while i <= buffer.len() {
+        if i == EDIT_CURSOR {
+            cursor_row = row;
+            cursor_col = col;
+        }
+        if i == buffer.len() {
+            break;
+        }
+        let byte = buffer[i];
+        if byte == b'\n' {
+            row += 1;
+            col = 0;
+        } else {
+            if col >= cols {
+                row += 1;
+                col = 0;
+            }
+            if row < rows && byte >= 32 && byte < 127 {
+                glyph(cx + 8 + col as i32 * 8, cy + 28 + row as i32 * 16, byte, TEXT);
+            }
+            col += 1;
+        }
+        i += 1;
+    }
+    if focused && (uptime_ms() / 500) % 2 == 0 && cursor_row < rows {
+        rect(cx + 8 + cursor_col as i32 * 8, cy + 28 + cursor_row as i32 * 16 + 14, 8, 2, GREEN);
+    }
+    rect(cx, cy + ch - 22, cw, 1, 0x0030_3A4D);
+    say(cx + 8, cy + ch - 18, MUTED, format_args!("Ctrl+S save    Ctrl+Q close    {} chars", EDIT_LEN));
+}
+
+unsafe fn key_editor(byte: u8) {
+    match byte {
+        0x0B => editor_save(),
+        0x0C => {
+            if let Some(index) = find_open(App::Editor) {
+                close_win(index);
+            }
+        }
+        8 | 0x7F => {
+            if EDIT_CURSOR > 0 {
+                let at = EDIT_CURSOR - 1;
+                (&raw mut EDIT_BUF as *mut u8).add(at).copy_from((&raw const EDIT_BUF as *const u8).add(at + 1), EDIT_LEN - at - 1);
+                EDIT_LEN -= 1;
+                EDIT_CURSOR -= 1;
+                EDIT_DIRTY = true;
+            }
+        }
+        b'\n' | b'\r' => editor_insert(b'\n'),
+        0x11 => EDIT_CURSOR = EDIT_CURSOR.saturating_sub(1),
+        0x12 => EDIT_CURSOR = (EDIT_CURSOR + 1).min(EDIT_LEN),
+        0x13 => EDIT_CURSOR = EDIT_CURSOR.saturating_sub(1),
+        0x14 => EDIT_CURSOR = (EDIT_CURSOR + 1).min(EDIT_LEN),
+        32..=126 => editor_insert(byte),
+        _ => return,
+    }
+    DIRTY = true;
+}
+
+unsafe fn editor_insert(byte: u8) {
+    if EDIT_LEN >= EDIT_BUF.len() {
+        editor_status(format_args!("Buffer full"));
+        return;
+    }
+    (&raw mut EDIT_BUF as *mut u8).add(EDIT_CURSOR + 1).copy_from((&raw const EDIT_BUF as *const u8).add(EDIT_CURSOR), EDIT_LEN - EDIT_CURSOR);
+    (&raw mut EDIT_BUF as *mut u8).add(EDIT_CURSOR).write(byte);
+    EDIT_LEN += 1;
+    EDIT_CURSOR += 1;
+    EDIT_DIRTY = true;
+}
 // ---------------------------------------------------------------- software
 
 struct Hit {
@@ -884,6 +1029,11 @@ unsafe fn raise(index: usize) {
 }
 
 unsafe fn open_app(app: App) {
+    if app == App::Editor && EDIT_PATH_LEN == 0 {
+        let path = b"/notes.txt";
+        (&raw mut EDIT_PATH as *mut u8).copy_from_nonoverlapping(path.as_ptr(), path.len());
+        EDIT_PATH_LEN = path.len();
+    }
     if let Some(i) = find_open(app) {
         WINS[i].min = false;
         raise(i);
@@ -943,6 +1093,7 @@ unsafe fn draw_window(index: usize, top: bool) {
         App::Monitor => draw_monitor(cx, cy, cw, ch),
         App::Tasks => draw_tasks(cx, cy, cw, ch),
         App::Network => draw_network(cx, cy, cw, ch),
+        App::Editor => draw_editor(cx, cy, cw, ch, top),
     }
 }
 
@@ -954,6 +1105,7 @@ unsafe fn draw_icon(app: App, x: i32, y: i32) {
         App::Monitor => 0x006B_4FD8,
         App::Tasks => 0x00C2_5B2A,
         App::Network => 0x001F_7AC4,
+        App::Editor => 0x008B_5CF6,
     };
     rect(x, y, 56, 56, tile);
     match app {
@@ -977,6 +1129,12 @@ unsafe fn draw_icon(app: App, x: i32, y: i32) {
             rect(x + 12, y + 14, 32, 5, 0x00FF_FFFF);
             rect(x + 12, y + 26, 32, 5, 0x00FF_FFFF);
             rect(x + 12, y + 38, 32, 5, 0x00FF_FFFF);
+        }
+        App::Editor => {
+            rect(x + 14, y + 14, 28, 28, 0x00FF_FFFF);
+            rect(x + 18, y + 20, 20, 2, 0x0040_4A5E);
+            rect(x + 18, y + 26, 20, 2, 0x0040_4A5E);
+            rect(x + 18, y + 32, 12, 2, 0x0040_4A5E);
         }
         App::Network => {
             rect(x + 12, y + 36, 7, 8, 0x00FF_FFFF);
@@ -1058,6 +1216,7 @@ unsafe fn draw_icon_small(app: App, x: i32, y: i32) {
         App::Monitor => 0x006B_4FD8,
         App::Tasks => 0x00C2_5B2A,
         App::Network => 0x001F_7AC4,
+        App::Editor => 0x008B_5CF6,
     };
     rect(x, y, 20, 20, c);
 }
@@ -1133,9 +1292,16 @@ unsafe fn on_press(double: bool) {
         } else {
             let (cx, cy, cw, ch) = content(&w);
             match w.app {
-                App::Files => click_files(cx, cy, cw, ch, double),
+                App::Files => {
+                    click_files(cx, cy, cw, ch, double)
+                }
                 App::Software => click_software(cx, cy, cw, ch),
                 App::Network => click_network(cx, cy),
+                App::Editor => {
+                    if hover(cx + cw - 88, cy + ch - 26, 80, 22) {
+                        editor_save();
+                    }
+                }
                 _ => {}
             }
         }
@@ -1216,6 +1382,10 @@ pub unsafe fn key(byte: u8) -> bool {
         App::Software => {
             key_software(byte);
             DIRTY = true;
+            true
+        }
+        App::Editor => {
+            key_editor(byte);
             true
         }
         App::Files => {
