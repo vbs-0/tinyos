@@ -105,4 +105,4 @@ Details, evidence and the failures that shaped each step: `docs/case-study.md`,
 
 ## License
 
-MIT
+Apache License 2.0. See `LICENSE`.
