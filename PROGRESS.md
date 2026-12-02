@@ -16,8 +16,10 @@ Verified on this machine, in order:
 * **M4** — framebuffer desktop (four panels + console strip), screenshot in
   `docs/evidence/gui.png`.
 * **M6** — `make image` produces `release/tinyos.zip`.
-* **M5** — `emu --whpx` proves hypervisor presence and partition setup; guest memory,
-  vCPU creation and the run loop are implemented but register setup is blocked.
+* **M5** — `emu --whpx` proves hypervisor presence and partition setup; `emu --guest` runs
+  a real 16-bit guest under WHPX and prints `HI` through trapped port I/O.
+* **Verification** — `make test` boots the image headlessly and asserts 10 milestones plus
+  the WHPX probe; all pass.
 
 Commits: 12 on `master`, working tree clean.
 

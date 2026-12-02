@@ -1,6 +1,7 @@
 target/
 esp/
 edk2-vars.fd
+edk2-code.fd
 *.efi
 *.log
 disk.img

@@ -1,7 +1,7 @@
 KERNEL := target/x86_64-unknown-uefi/release/kernel.efi
 QEMU ?= qemu-system-x86_64
 
-.PHONY: kernel emu check run run-disk image clean
+.PHONY: kernel emu check run run-disk image test clean
 
 kernel:
 	cargo build -p kernel --release --target x86_64-unknown-uefi
@@ -20,6 +20,9 @@ run-disk: kernel
 
 image:
 	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/make-image.ps1
+
+test:
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-test.ps1
 
 clean:
 	cargo clean
