@@ -1,0 +1,80 @@
+use std::env;
+use std::fs;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        println!("tinyos-emu — TinyOS v2 emulator (M0)");
+        println!("usage: emu [--check] <kernel.efi|kernel.elf>");
+        return ExitCode::SUCCESS;
+    }
+    let mut path = None;
+    for arg in &args {
+        if arg == "--check" {
+            continue;
+        }
+        path = Some(arg.clone());
+    }
+    let Some(path) = path else {
+        eprintln!("error: no kernel path");
+        return ExitCode::FAILURE;
+    };
+    let data = match fs::read(&path) {
+        Ok(data) => data,
+        Err(err) => {
+            eprintln!("error: cannot read {path}: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match classify(&data) {
+        Some(Kind::Pe { entry }) => {
+            println!("kernel: PE/COFF EFI application");
+            println!("entry:  {entry:#x}");
+            println!("size:   {} bytes", data.len());
+            println!("status: loadable by UEFI firmware (OVMF); WHPX backend is M5");
+            ExitCode::SUCCESS
+        }
+        Some(Kind::Elf { class, entry }) => {
+            println!("kernel: ELF{class}-bit");
+            println!("entry:  {entry:#x}");
+            println!("size:   {} bytes", data.len());
+            println!("status: ELF loader is M5");
+            ExitCode::SUCCESS
+        }
+        None => {
+            eprintln!("error: {path} is not a PE or ELF image");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+enum Kind {
+    Pe { entry: u64 },
+    Elf { class: u8, entry: u64 },
+}
+
+fn classify(data: &[u8]) -> Option<Kind> {
+    if data.len() >= 0x40 && &data[0..2] == b"MZ" {
+        let pe_offset = u32::from_le_bytes(data[0x3C..0x40].try_into().ok()?) as usize;
+        if pe_offset + 24 <= data.len() && &data[pe_offset..pe_offset + 4] == b"PE\0\0" {
+            let optional = pe_offset + 24;
+            let magic = u16::from_le_bytes(data.get(optional..optional + 2)?.try_into().ok()?);
+            let entry_offset = if magic == 0x20B { optional + 16 } else { optional + 16 };
+            let entry = u32::from_le_bytes(data.get(entry_offset..entry_offset + 4)?.try_into().ok()?);
+            return Some(Kind::Pe { entry: entry as u64 });
+        }
+    }
+    if data.len() >= 0x40 && &data[0..4] == b"\x7fELF" {
+        let class = data[4];
+        if class == 2 {
+            let entry = u64::from_le_bytes(data.get(0x18..0x20)?.try_into().ok()?);
+            return Some(Kind::Elf { class: 64, entry });
+        }
+        if class == 1 {
+            let entry = u32::from_le_bytes(data.get(0x18..0x1C)?.try_into().ok()?);
+            return Some(Kind::Elf { class: 32, entry: entry as u64 });
+        }
+    }
+    None
+}

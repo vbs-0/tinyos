@@ -1,0 +1,124 @@
+# Case Study — Building TinyOS v2 from Scratch
+
+This document records what was built, what broke, and how each failure was diagnosed. It is
+updated at every milestone. The goal is a tiny x86_64 OS (own kernel, userland, package
+client, GUI) plus a tiny emulator, with verified evidence for each step.
+
+## Starting point
+
+TinyOS v1 was a 12 MB image: a Linux 6.12 kernel plus an Alpine/BusyBox userland, launched
+on Windows through QEMU. It worked, but it depended on a prebuilt distro userland and a
+200 MB emulator. v2 keeps the useful properties (tiny image, Alpine package installs) and
+removes the distro dependency.
+
+## Decisions and why
+
+| Decision | Reason |
+|---|---|
+| Rust `no_std` kernel, UEFI PE | No libc, no runtime; OVMF and real firmware load it directly |
+| UEFI PE instead of multiboot2 | QEMU only loads ELF32 multiboot images; Rust x86_64 emits ELF64 |
+| OVMF + ESP for QEMU | QEMU rejects a bare PE via `-kernel` unless it carries a bzImage header |
+| Linux-compatible syscall subset | Stock static musl binaries must run; a custom libc was out of scope |
+| `-M microvm` + virtio-mmio | One transport for QEMU and the own emulator; no PCI/MSI-X in M1 |
+| Direct-boot protocol in `emu/` | A UEFI shim in three backends is not "tiny" |
+| GNU host toolchain for `emu` | MSVC `link.exe` is not installed on this machine |
+
+## Milestone log
+
+### M0 — first boot (2026-12-02)
+
+Built `kernel.efi` as an `x86_64-unknown-uefi` binary exporting `efi_main`. It writes to
+COM1 and halts. Size: **2048 bytes**.
+
+Verified output under OVMF/QEMU:
+
+```
+BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001"
+TinyOS v2 kernel (UEFI)
+boot ok
+```
+
+Failures on the way:
+
+1. **`qemu: invalid kernel header`** when booting the PE with `-kernel`. Cause: QEMU's
+   `-kernel` path expects a bzImage or multiboot ELF, not an arbitrary PE. Fix: OVMF
+   firmware plus a FAT ESP containing `EFI/BOOT/BOOTX64.EFI`.
+2. **`link.exe not found`** when building the host emulator. Cause: the default
+   `x86_64-pc-windows-msvc` toolchain has no MSVC linker installed. Fix: build host
+   binaries with `+stable-x86_64-pc-windows-gnu`.
+3. **2 KB image looked wrong.** Cause: assumption that a small kernel must be broken.
+   Reality: PE headers plus a few hundred bytes of code; the size is legitimate.
+
+### M1a — memory map (2026-12-02)
+
+Added UEFI boot-services FFI: `GetMemoryMap`, `AllocatePool`, `FreePool`. First run failed
+with `unexpected size probe status 0x8000000000000005`. Cause: EFI status codes set the
+high error bit; `EFI_BUFFER_TOO_SMALL` is `0x8000_0000_0000_0005`, not `5`.
+
+Second run failed with `get_memory_map failed 0x8000...0005`. Cause: allocating the pool
+buffer itself grows the memory map by one descriptor, so the buffer is too small again.
+Fix: retry loop that frees and reallocates with four descriptors of slack, up to four
+attempts.
+
+Verified output:
+
+```
+memory map: 98 entries, 12803 MiB
+map key: 0x473, descriptor size: 48
+```
+
+### M1 task 1 — ExitBootServices (2026-12-02)
+
+Captured the map, then handed ownership to the kernel. Verified:
+
+```
+ExitBootServices: 0x0
+boot services exited
+```
+
+After this point the kernel uses no firmware services; COM1 port I/O keeps working.
+
+### M1 task 2 — frame allocator (2026-12-02)
+
+Added a bitmap allocator over the memory map: 4 GiB of 4 KiB frames, all used initially,
+`EfiConventionalMemory` frames freed except the low 1 MiB and the loaded image range. The
+image range comes from the LoadedImage protocol (`ImageBase`, `ImageSize`), not from a
+guessed symbol address.
+
+Verified output:
+
+```
+image: 0xde00000 + 155648 bytes
+memory map: 99 entries, 12803 MiB
+ExitBootServices: 0x0
+boot services exited
+frames free: 52656 (205 MiB)
+self-test: allocated 1000 frames, distinct=yes, free before/alloc/free: 52656/51656/52656
+```
+
+The self-test proves three properties: allocation returns distinct frames, allocation
+decrements the free counter exactly, and freeing restores it exactly.
+
+## Verification commands
+
+```
+$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+cargo build -p kernel --release --target x86_64-unknown-uefi
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-ovmf.ps1
+
+cargo +stable-x86_64-pc-windows-gnu build -p emu --release
+cargo +stable-x86_64-pc-windows-gnu run -p emu --release -- --check <kernel.efi>
+```
+
+## Current risks
+
+* The frame allocator covers 4 GiB; machines with more RAM need a larger bitmap.
+* `EfiBootServicesCode`/`Data` frames are not reclaimed yet; 205 MiB free of 256 MiB is
+  expected with OVMF.
+* No page tables yet, so the allocator hands out identity-mapped physical addresses.
+* The emulator is still a classifier; WHPX work starts at M5.
+
+## Next
+
+Task 3: higher-half page tables with W^X, then IDT/timer, console abstraction, virtio-mmio
+and virtio-blk block 0 read.

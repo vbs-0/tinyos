@@ -1,0 +1,5 @@
+target/
+esp/
+edk2-vars.fd
+*.efi
+*.log

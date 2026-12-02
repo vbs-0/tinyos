@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = ["kernel", "emu", "pkg", "userland", "gui"]
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1

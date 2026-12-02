@@ -1,0 +1,48 @@
+#![no_std]
+#![no_main]
+
+use core::ffi::c_void;
+use core::panic::PanicInfo;
+
+mod memory;
+mod serial;
+mod uefi;
+
+/// UEFI application entry point. OVMF (QEMU) or real firmware loads this PE
+/// from the EFI System Partition and calls `efi_main` in long mode.
+#[export_name = "efi_main"]
+pub extern "efiapi" fn efi_main(image: EfiHandle, system_table: *mut uefi::SystemTable) -> usize {
+    serial::init();
+    serial::write_str("TinyOS v2 kernel (UEFI)\n");
+    let range = unsafe { uefi::image_range(image, system_table) };
+    let map_key = unsafe { uefi::report_memory(system_table) };
+    match map_key {
+        Some(map) => {
+            let exited = unsafe { uefi::exit_boot_services(system_table, image, map.map_key) };
+            if exited {
+                serial::write_str("boot services exited\n");
+                unsafe {
+                    memory::init(&map, range.0, range.1);
+                    memory::self_test();
+                }
+            }
+        }
+        None => serial::write_str("memory: no map key; staying under firmware\n"),
+    }
+    serial::write_str("boot ok\n");
+    halt()
+}
+
+type EfiHandle = *mut c_void;
+
+fn halt() -> ! {
+    loop {
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) }
+    }
+}
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    serial::write_str("PANIC\n");
+    halt()
+}

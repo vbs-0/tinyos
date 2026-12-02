@@ -1,0 +1,66 @@
+# TinyOS v2 — Working State
+
+Updated: 2026-12-02
+
+## Current Stage
+
+**M0 complete; M1 planned in detail, implementation starting.**
+
+* M0: from-scratch Rust UEFI kernel boots under OVMF/QEMU, prints to COM1 (2048 bytes).
+* M1a: UEFI boot services reached; memory map read:
+  `memory map: 98 entries, 12803 MiB`, `map key: 0x473`, `descriptor size: 48`.
+* **M1 task 1 done:** `ExitBootServices: 0x0` → `boot services exited`. The kernel now owns
+  the machine; no firmware services are used after this point.
+* **M1 task 2 done:** bitmap frame allocator over the memory map.
+  `frames free: 52656 (205 MiB)`; self-test `allocated 1000 frames, distinct=yes`,
+  counters `52656/51656/52656`.
+* M1 plan: design doc §9 (8 tasks with files and acceptance).
+
+## EGM Pipeline
+
+| Step | Status |
+|---|---|
+| egm-brainstorm (concepts_brief.md) | done |
+| egm-draft (docs/designs/0001) | done |
+| egm-drift-report (0002) | done for M0 |
+| egm-review (5 stages + consolidated) | done — `docs/designs/reviews/` |
+| egm-resolve | applied inline: B2, B3, B4, B5, M2 fixed in the design |
+| egm-lite / egm-review-loop | next after M1 |
+
+## Review Reports
+
+* `reviews/zoom_out_report.md` (Stage 5)
+* `reviews/comprehension_report.md` (Stage 6)
+* `reviews/critic_report.md` (Stage 7)
+* `reviews/intermediate_zoom_out_report.md` (Stage 8)
+* `reviews/implementation_readiness_report.md` (Stage 9)
+* `reviews/consolidated_review_report.md` (prioritized + traceability)
+
+## Design Changes After Review
+
+* §2: per-app size budget; no bundled browser; Firefox via `pkg install`.
+* §3.6: `emu/` uses a direct-boot protocol; QEMU uses `-M microvm` + virtio-mmio; PCI is
+  a later compatibility target.
+* §3.11: A/B image slots, signed updates, rollback invariant.
+* §5: threat model and privilege boundary.
+* §9: detailed M1 plan (8 tasks, files, acceptance, test commands).
+
+## Next Actions (M1)
+
+1. ~~Task 1: `ExitBootServices` after capturing the memory map.~~ done
+2. ~~Task 2: frame allocator from the memory descriptors.~~ done
+3. Task 3: higher-half page tables, W^X (next).
+4. Task 4: IDT + exception handlers.
+5. Task 5: APIC timer at 100 Hz.
+6. Task 6: console abstraction (serial + GOP).
+7. Task 7: virtio-mmio probe + virtio-blk, read block 0.
+8. Task 8: `make run-microvm` target.
+
+## Verified Commands
+
+```
+$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+cargo build -p kernel --release --target x86_64-unknown-uefi
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-ovmf.ps1
+cargo +stable-x86_64-pc-windows-gnu build -p emu --release
+```
