@@ -47,17 +47,98 @@ static PACKAGES: &[Package] = &[
 #[derive(Clone, Copy)]
 struct OverlayEntry {
     used: bool,
+    is_dir: bool,
     path: &'static str,
+    owner: &'static str,
     data: &'static [u8],
 }
 
 const EMPTY_OVERLAY: OverlayEntry = OverlayEntry {
     used: false,
+    is_dir: false,
     path: "",
+    owner: "",
     data: b"",
 };
 
-static mut OVERLAY: [OverlayEntry; 8] = [EMPTY_OVERLAY; 8];
+const OVERLAY_SLOTS: usize = 512;
+static mut OVERLAY: [OverlayEntry; OVERLAY_SLOTS] = [EMPTY_OVERLAY; OVERLAY_SLOTS];
+
+const ARENA_SIZE: usize = 16 * 1024 * 1024;
+static mut ARENA: [u8; ARENA_SIZE] = [0; ARENA_SIZE];
+static mut ARENA_USED: usize = 0;
+
+unsafe fn arena_alloc(length: usize) -> Option<&'static mut [u8]> {
+    let start = (ARENA_USED + 7) & !7;
+    if start + length > ARENA_SIZE {
+        return None;
+    }
+    ARENA_USED = start + length;
+    Some(core::slice::from_raw_parts_mut((&raw mut ARENA as *mut u8).add(start), length))
+}
+
+unsafe fn arena_str(text: &str) -> Option<&'static str> {
+    let slot = arena_alloc(text.len())?;
+    slot.copy_from_slice(text.as_bytes());
+    Some(core::str::from_utf8_unchecked(slot))
+}
+
+pub fn arena_free() -> usize {
+    unsafe { ARENA_SIZE - ARENA_USED }
+}
+
+unsafe fn overlay_find(path: &str) -> Option<usize> {
+    (0..OVERLAY_SLOTS).find(|&slot| OVERLAY[slot].used && OVERLAY[slot].path == path)
+}
+
+/// Adds or replaces an overlay entry, copying path, owner and data into the arena.
+pub unsafe fn overlay_add(path: &str, owner: &str, data: &[u8], is_dir: bool) -> Result<(), i64> {
+    if let Some(slot) = overlay_find(path) {
+        if OVERLAY[slot].is_dir && is_dir {
+            return Ok(());
+        }
+    }
+    let slot = match overlay_find(path) {
+        Some(slot) => slot,
+        None => (0..OVERLAY_SLOTS).find(|&slot| !OVERLAY[slot].used).ok_or(-28i64)?,
+    };
+    let path = arena_str(path).ok_or(-28i64)?;
+    let owner = arena_str(owner).ok_or(-28i64)?;
+    let stored = arena_alloc(data.len()).ok_or(-28i64)?;
+    stored.copy_from_slice(data);
+    OVERLAY[slot] = OverlayEntry { used: true, is_dir, path, owner, data: stored };
+    Ok(())
+}
+
+/// Creates every missing ancestor directory of `path` (owner "", never removed by pkg remove).
+pub unsafe fn overlay_mkdirs(path: &str) -> Result<(), i64> {
+    let mut end = 1usize;
+    while let Some(offset) = path[end..].find('/') {
+        let directory = &path[..end + offset];
+        if find(directory).is_none() {
+            overlay_add(directory, "", b"", true)?;
+        }
+        end += offset + 1;
+    }
+    Ok(())
+}
+
+pub unsafe fn overlay_remove_owner(owner: &str) -> usize {
+    let mut removed = 0usize;
+    let mut slot = 0usize;
+    while slot < OVERLAY_SLOTS {
+        if OVERLAY[slot].used && OVERLAY[slot].owner == owner && !owner.is_empty() {
+            OVERLAY[slot] = EMPTY_OVERLAY;
+            removed += 1;
+        }
+        slot += 1;
+    }
+    removed
+}
+
+pub unsafe fn overlay_has_owner(owner: &str) -> bool {
+    (0..OVERLAY_SLOTS).any(|slot| OVERLAY[slot].used && OVERLAY[slot].owner == owner)
+}
 
 #[derive(Clone, Copy)]
 struct FileDescriptor {
@@ -85,7 +166,7 @@ unsafe fn find(path: &str) -> Option<(u8, usize, bool)> {
     let mut index = 0usize;
     while index < OVERLAY.len() {
         if OVERLAY[index].used && OVERLAY[index].path == path {
-            return Some((1, index, false));
+            return Some((1, index, OVERLAY[index].is_dir));
         }
         index += 1;
     }
@@ -168,10 +249,7 @@ pub unsafe fn getdents(fd: usize, buffer: *mut u8, length: usize) -> i64 {
     if fd < 3 || fd >= FDS.len() || !FDS[fd].used || !FDS[fd].is_dir {
         return -9;
     }
-    if FDS[fd].kind != 0 {
-        return -9;
-    }
-    let directory = ENTRIES[FDS[fd].index].path;
+    let directory = if FDS[fd].kind == 0 { ENTRIES[FDS[fd].index].path } else { OVERLAY[FDS[fd].index].path };
     let mut written = 0usize;
     let mut cursor = FDS[fd].offset;
     let total = ENTRIES.len() + OVERLAY.len();
@@ -189,7 +267,7 @@ pub unsafe fn getdents(fd: usize, buffer: *mut u8, length: usize) -> i64 {
                 cursor += 1;
                 continue;
             }
-            (entry.path.rsplit('/').next().unwrap_or(""), false)
+            (entry.path.rsplit('/').next().unwrap_or(""), entry.is_dir)
         };
 
         let record_length = (19 + name.len() + 1 + 7) & !7;
@@ -222,42 +300,36 @@ pub unsafe fn processes(buffer: *mut u8, length: usize) -> i64 {
     count as i64
 }
 
-unsafe fn installed(path: &str) -> bool {
-    let mut index = 0usize;
-    while index < OVERLAY.len() {
-        if OVERLAY[index].used && OVERLAY[index].path == path {
-            return true;
-        }
-        index += 1;
-    }
-    false
-}
-
 pub unsafe fn package_list(buffer: *mut u8, length: usize) -> i64 {
-    let mut text = [0u8; 256];
+    let mut text = [0u8; 512];
     let mut written = 0usize;
-    let mut package_index = 0usize;
-    while package_index < PACKAGES.len() && written < text.len() {
-        let package = &PACKAGES[package_index];
-        for byte in package.name.as_bytes() {
-            if written < text.len() {
-                text[written] = *byte;
-                written += 1;
+    let mut push = |bytes: &[u8], written: &mut usize| {
+        for byte in bytes {
+            if *written < text.len() {
+                text[*written] = *byte;
+                *written += 1;
             }
         }
-        if installed(package.path) {
-            for byte in b" [installed]" {
-                if written < text.len() {
-                    text[written] = *byte;
-                    written += 1;
-                }
-            }
+    };
+    for package in PACKAGES.iter() {
+        push(package.name.as_bytes(), &mut written);
+        if overlay_has_owner(package.name) {
+            push(b" [installed]", &mut written);
         }
-        if written < text.len() {
-            text[written] = b'\n';
-            written += 1;
+        push(b"\n", &mut written);
+    }
+    let mut slot = 0usize;
+    while slot < OVERLAY_SLOTS {
+        let owner = OVERLAY[slot].owner;
+        if OVERLAY[slot].used
+            && !owner.is_empty()
+            && !PACKAGES.iter().any(|package| package.name == owner)
+            && !(0..slot).any(|earlier| OVERLAY[earlier].used && OVERLAY[earlier].owner == owner)
+        {
+            push(owner.as_bytes(), &mut written);
+            push(b" [installed]\n", &mut written);
         }
-        package_index += 1;
+        slot += 1;
     }
     let count = written.min(length);
     core::ptr::copy_nonoverlapping(text.as_ptr(), buffer, count);
@@ -267,39 +339,21 @@ pub unsafe fn package_list(buffer: *mut u8, length: usize) -> i64 {
 pub unsafe fn package_install(name: &str) -> i64 {
     let package = match PACKAGES.iter().find(|package| package.name == name) {
         Some(package) => package,
-        None => return -2,
+        None => return crate::apk::install(name),
     };
-    if installed(package.path) {
+    if overlay_has_owner(name) {
         return 0;
     }
-    let mut slot = 0usize;
-    while slot < OVERLAY.len() {
-        if !OVERLAY[slot].used {
-            OVERLAY[slot] = OverlayEntry {
-                used: true,
-                path: package.path,
-                data: package.data,
-            };
-            return 0;
-        }
-        slot += 1;
+    match overlay_add(package.path, package.name, package.data, false) {
+        Ok(()) => 0,
+        Err(code) => code,
     }
-    -28 // ENOSPC
 }
 
 pub unsafe fn package_remove(name: &str) -> i64 {
-    let package = match PACKAGES.iter().find(|package| package.name == name) {
-        Some(package) => package,
-        None => return -2,
-    };
-    let mut slot = 0usize;
-    while slot < OVERLAY.len() {
-        if OVERLAY[slot].used && OVERLAY[slot].path == package.path {
-            OVERLAY[slot] = EMPTY_OVERLAY;
-            return 0;
-        }
-        slot += 1;
+    if overlay_remove_owner(name) > 0 {
+        0
+    } else {
+        -2
     }
-    -2
 }
-

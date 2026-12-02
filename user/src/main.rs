@@ -147,7 +147,13 @@ fn pkg(argument: &[u8]) {
         if result == 0 {
             write(b"[pkg] installed\n");
         } else {
-            write(b"[pkg] install failed\n");
+            write(match result {
+                -2 => &b"[pkg] no such package (try: pkg update, pkg search <term>)\n"[..],
+                -5 => &b"[pkg] download failed\n"[..],
+                -28 => &b"[pkg] no space left in the package store\n"[..],
+                -74 => &b"[pkg] checksum mismatch, nothing installed\n"[..],
+                _ => &b"[pkg] install failed\n"[..],
+            });
         }
         return;
     }
@@ -286,5 +292,6 @@ fn panic(_info: &PanicInfo) -> ! {
         unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) }
     }
 }
+
 
 

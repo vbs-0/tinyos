@@ -5,12 +5,14 @@ use miniz_oxide::inflate::TINFLStatus;
 
 use crate::serial;
 
-pub const BLOB_SIZE: usize = 2 * 1024 * 1024;
+pub const BLOB_SIZE: usize = 8 * 1024 * 1024;
 pub const INDEX_SIZE: usize = 8 * 1024 * 1024;
 
 pub static mut BLOB: [u8; BLOB_SIZE] = [0; BLOB_SIZE];
 pub static mut BLOB_LEN: usize = 0;
 static mut INDEX: [u8; INDEX_SIZE] = [0; INDEX_SIZE];
+const SCRATCH_SIZE: usize = 16 * 1024 * 1024;
+static mut SCRATCH: [u8; SCRATCH_SIZE] = [0; SCRATCH_SIZE];
 static mut INDEX_RANGE: (usize, usize) = (0, 0);
 static mut PACKAGES: usize = 0;
 static mut DECOMPRESSOR: Option<DecompressorOxide> = None;
@@ -161,5 +163,257 @@ pub unsafe fn search(term: &[u8], out: &mut [u8]) -> usize {
     }
     written
 }
+
+
+
+pub fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let mut block = [0u8; 64];
+    let total = data.len();
+    let mut offset = 0usize;
+    let mut finished = false;
+    let mut padded_one = false;
+    while !finished {
+        let remaining = total - offset;
+        if remaining >= 64 {
+            block.copy_from_slice(&data[offset..offset + 64]);
+            offset += 64;
+        } else {
+            block = [0u8; 64];
+            block[..remaining].copy_from_slice(&data[offset..]);
+            offset = total;
+            if !padded_one {
+                block[remaining] = 0x80;
+                padded_one = true;
+            }
+            if remaining < 56 {
+                block[56..].copy_from_slice(&((total as u64) * 8).to_be_bytes());
+                finished = true;
+            }
+        }
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for i in 0..5 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+
+fn base64_sha1(hash: &[u8; 20]) -> [u8; 28] {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = [b'='; 28];
+    let mut o = 0;
+    for chunk in hash.chunks(3) {
+        let n = (chunk[0] as u32) << 16 | (*chunk.get(1).unwrap_or(&0) as u32) << 8 | *chunk.get(2).unwrap_or(&0) as u32;
+        out[o] = TABLE[(n >> 18) as usize & 63];
+        out[o + 1] = TABLE[(n >> 12) as usize & 63];
+        if chunk.len() > 1 {
+            out[o + 2] = TABLE[(n >> 6) as usize & 63];
+        }
+        if chunk.len() > 2 {
+            out[o + 3] = TABLE[n as usize & 63];
+        }
+        o += 4;
+    }
+    out
+}
+
+fn octal(field: &[u8]) -> usize {
+    field.iter().filter(|b| (b'0'..=b'7').contains(b)).fold(0usize, |n, b| n * 8 + (*b - b'0') as usize)
+}
+
+/// Extracts a data tar into the overlay under `owner`. Returns (files, bytes, skipped).
+unsafe fn extract(tar: &[u8], owner: &str) -> Result<(usize, usize, usize), i64> {
+    let (mut files, mut bytes, mut skipped) = (0usize, 0usize, 0usize);
+    let mut offset = 0usize;
+    while offset + 512 <= tar.len() && tar[offset] != 0 {
+        let header = &tar[offset..offset + 512];
+        let size = octal(&header[124..136]);
+        let kind = header[156];
+        let data_start = offset + 512;
+        let data_end = (data_start + size).min(tar.len());
+        offset = data_start + size.div_ceil(512) * 512;
+
+        let mut raw = [0u8; 300];
+        let mut length = 0usize;
+        let prefix_end = header[345..500].iter().position(|b| *b == 0).unwrap_or(155);
+        let name_end = header[..100].iter().position(|b| *b == 0).unwrap_or(100);
+        if prefix_end > 0 {
+            raw[..prefix_end].copy_from_slice(&header[345..345 + prefix_end]);
+            raw[prefix_end] = b'/';
+            length = prefix_end + 1;
+        }
+        raw[length..length + name_end].copy_from_slice(&header[..name_end]);
+        length += name_end;
+        let mut relative = &raw[..length];
+        while relative.starts_with(b"./") || relative.starts_with(b"/") {
+            relative = &relative[if relative[0] == b'.' { 2 } else { 1 }..];
+        }
+        let mut path = [0u8; 302];
+        path[0] = b'/';
+        path[1..1 + relative.len()].copy_from_slice(relative);
+        let text = core::str::from_utf8(&path[..1 + relative.len()]).map_err(|_| -22i64)?;
+        let text = text.trim_end_matches('/');
+        let text = if text.is_empty() { "/" } else { text };        if text == "/" || text.contains("/../") || text.ends_with("/..") {
+            continue;
+        }
+        match kind {
+            b'0' | 0 => {
+                crate::fs::overlay_mkdirs(text)?;
+                crate::fs::overlay_add(text, owner, &tar[data_start..data_end], false)?;
+                files += 1;
+                bytes += size;
+            }
+            b'5' => {
+                crate::fs::overlay_mkdirs(text)?;
+                crate::fs::overlay_add(text, "", b"", true)?;
+            }
+            _ => skipped += 1,
+        }
+    }
+    Ok((files, bytes, skipped))
+}
+
+/// Installs an Alpine package: download, SHA-1 verify the control segment, extract data.
+pub unsafe fn install(name: &str) -> i64 {
+    let (start, end) = INDEX_RANGE;
+    if end <= start {
+        serial::write_str("apk: no index loaded; run pkg update\n");
+        return -2;
+    }
+    let index = &core::slice::from_raw_parts((&raw const INDEX) as *const u8, INDEX_SIZE)[start..end];
+    let mut found: Option<&[u8]> = None;
+    let mut offset = 0usize;
+    while offset < index.len() {
+        let rest = &index[offset..];
+        let record_len = rest.windows(2).position(|w| w == b"\n\n").map_or(rest.len(), |p| p + 1);
+        let record = &rest[..record_len];
+        offset += record_len + 1;
+        if field(record, b'P') == name.as_bytes() {
+            found = Some(record);
+            break;
+        }
+    }
+    let record = match found {
+        Some(record) => record,
+        None => return -2,
+    };
+    let version = field(record, b'V');
+    let checksum = field(record, b'C');
+    let dependencies = field(record, b'D');
+    if !dependencies.is_empty() {
+        serial::write_str("apk: dependencies not installed: ");
+        serial::write_str(core::str::from_utf8(dependencies).unwrap_or("?"));
+        serial::write_str("\n");
+    }
+
+    let mut url = [0u8; 200];
+    let mut length = 0usize;
+    for part in [&b"/alpine/latest-stable/main/x86_64/"[..], name.as_bytes(), b"-", version, b".apk"] {
+        if length + part.len() > url.len() {
+            return -36;
+        }
+        url[length..length + part.len()].copy_from_slice(part);
+        length += part.len();
+    }
+    let path = core::str::from_utf8(&url[..length]).unwrap_or("/");
+    let blob = core::slice::from_raw_parts_mut((&raw mut BLOB) as *mut u8, BLOB_SIZE);
+    let (status, size) = match crate::net::get("dl-cdn.alpinelinux.org", path, blob) {
+        Ok(result) => result,
+        Err(reason) => {
+            serial::write_str("apk: download failed: ");
+            serial::write_str(reason);
+            serial::write_str("\n");
+            return -5;
+        }
+    };
+    if status != 200 {
+        serial::write_str("apk: mirror returned an error status\n");
+        return -5;
+    }
+    serial::write_str("apk: downloaded ");
+    serial::write_dec(size as u64);
+    serial::write_str(" bytes\n");
+
+    let scratch = core::slice::from_raw_parts_mut((&raw mut SCRATCH) as *mut u8, SCRATCH_SIZE);
+    let mut position = 0usize;
+    let mut verified = false;
+    let mut installed = false;
+    let _ = crate::fs::package_remove(name);
+    while position + 18 <= size {
+        let (used, written) = match gunzip(&blob[position..size], scratch) {
+            Ok(result) => result,
+            Err(reason) => {
+                serial::write_str("apk: ");
+                serial::write_str(reason);
+                serial::write_str("\n");
+                return -5;
+            }
+        };
+        let tar = &scratch[..written];
+        if tar_find(tar, ".PKGINFO").is_some() {
+            let digest = sha1(&blob[position..position + used]);
+            let expected = base64_sha1(&digest);
+            if checksum.len() != 30 || &checksum[2..] != &expected[..] {
+                serial::write_str("apk: checksum mismatch, refusing to install\n");
+                return -74;
+            }
+            verified = true;
+            serial::write_str("apk: control sha1 verified\n");
+        } else if tar.first().map_or(false, |b| *b != 0) && !tar[..tar.len().min(1024)].windows(6).any(|w| w == b".SIGN.") {
+            if !verified {
+                serial::write_str("apk: data before verified control segment\n");
+                return -74;
+            }
+            match extract(tar, name) {
+                Ok((files, bytes, skipped)) => {
+                    serial::write_str("apk: installed ");
+                    serial::write_dec(files as u64);
+                    serial::write_str(" files, ");
+                    serial::write_dec(bytes as u64);
+                    serial::write_str(" bytes, ");
+                    serial::write_dec(skipped as u64);
+                    serial::write_str(" links skipped\n");
+                    installed = true;
+                }
+                Err(code) => {
+                    let _ = crate::fs::package_remove(name);
+                    return code;
+                }
+            }
+        }
+        position += used;
+    }
+    if installed { 0 } else { -22 }
+}
+
+
 
 

@@ -575,3 +575,31 @@ busybox-static 1.37.0-r32  Statically linked Busybox
 ```
 
 The index lives in an 8 MiB static buffer; the 2 MiB download blob is shared with `fetch`.
+
+## pkg install from Alpine: download, verify, extract
+
+The overlay grew from 8 static entries to 512 entries backed by a 16 MiB arena, with directories
+and per-entry owners so `pkg remove` deletes exactly what a package added (implicit parent
+directories have no owner and survive). `apk::install` finds the record in the index, downloads
+`<name>-<version>.apk`, then walks the concatenated gzip members: signature, control, data.
+
+Two surprises. The signature member starts with a PAX header (`./PaxHeaders/.SIGN.RSA.<key>`),
+not the signature file, so classifying by the first filename misfiled it as data and the
+install was refused ("data before verified control segment"); it now searches the first headers
+for `.SIGN.`. The index checksum `C:Q1<base64>` is the SHA-1 of the raw control gzip member, so the
+kernel carries a small SHA-1 and base64 encoder; a mismatch refuses the install. The data tar is
+only extracted after the control segment verified.
+
+```
+tinyos> pkg install busybox-static
+apk: downloaded 641479 bytes
+apk: control sha1 verified
+apk: installed 1 files, 1038696 bytes, 2 links skipped
+[pkg] installed
+tinyos> ls /bin
+busybox.static
+```
+
+Not done: RSA signature verification of the index and package (SHA-1 over HTTP only proves
+the file matches the index, which itself came over HTTP), dependency resolution, symlinks, file
+modes, and actually running the extracted ELF.

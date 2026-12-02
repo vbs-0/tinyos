@@ -25,7 +25,11 @@ $log = & (Join-Path $PSScriptRoot 'shell-test.ps1') -Log 'smoke.log' -Commands @
     'fetch dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/latest-releases.yaml',
     'fetch example.invalid/x',
     'pkg update',
-    'pkg search busybox-static'
+    'pkg search busybox-static',
+    'pkg install busybox-static',
+    'ls /bin',
+    'pkg remove busybox-static',
+    'pkg install nosuchpkgxyz'
 ) | Out-String
 $checks = [ordered]@{
     'boot services exited'   = 'boot services exited'
@@ -50,6 +54,10 @@ $checks = [ordered]@{
     'fetch bad host'         = 'fetch: failed'
     'pkg update (Alpine)'    = '[pkg] index loaded: '
     'pkg search (Alpine)'    = 'busybox-static '
+    'apk sha1 verified'      = 'apk: control sha1 verified'
+    'apk extracted'          = 'apk: installed 1 files, 1038696 bytes'
+    'apk file in /bin'       = 'busybox.static'
+    'apk unknown package'    = '[pkg] no such package'
 }
 
 $failed = 0
@@ -71,6 +79,7 @@ if ($failed -gt 0) {
     exit 1
 }
 Write-Output 'SMOKE TEST PASSED'
+
 
 
 
