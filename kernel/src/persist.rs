@@ -34,10 +34,14 @@ unsafe fn read_sector(sector: u64, out: *mut u8) -> bool {
 }
 
 unsafe fn write_sector(sector: u64, data: *const u8) -> bool {
+    write_sectors(sector, data, 1)
+}
+
+unsafe fn write_sectors(sector: u64, data: *const u8, count: u64) -> bool {
     if pv::present() {
-        pv::write_sector(sector, data)
+        pv::write_sectors(sector, data, count)
     } else {
-        virtio_blk::write_sector(sector, data)
+        virtio_blk::write_sectors(sector, data, count)
     }
 }
 
@@ -81,13 +85,21 @@ unsafe fn append(op: u32, path: &str, owner: &str, data: &[u8]) -> bool {
     }
     let mut written = 0usize;
     while written < data.len() {
-        let mut block = [0u8; 512];
-        let count = (data.len() - written).min(512);
-        block[..count].copy_from_slice(&data[written..written + count]);
-        if !write_sector(sector + 1 + (written / 512) as u64, block.as_ptr()) {
-            return false;
+        let remaining = data.len() - written;
+        if remaining >= 64 * 512 {
+            if !write_sectors(sector + 1 + (written / 512) as u64, data.as_ptr().add(written), 64) {
+                return false;
+            }
+            written += 64 * 512;
+        } else {
+            let mut block = [0u8; 512];
+            let count = remaining.min(512);
+            block[..count].copy_from_slice(&data[written..written + count]);
+            if !write_sector(sector + 1 + (written / 512) as u64, block.as_ptr()) {
+                return false;
+            }
+            written += count;
         }
-        written += count;
     }
     USED += 1 + data_sectors;
     write_super()

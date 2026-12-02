@@ -10,7 +10,7 @@ use crate::serial;
 
 global_asm!(include_str!("syscall.s"));
 
-pub const STACK_BYTES: usize = 128 * 1024;
+pub const STACK_BYTES: usize = 512 * 1024;
 
 extern "C" {
     pub static mut syscall_arg6: u64;

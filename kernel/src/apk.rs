@@ -474,6 +474,7 @@ unsafe fn install_one(name: &str, record: &[u8]) -> i64 {
                 serial::write_str("apk: checksum mismatch, refusing to install\n");
                 return -74;
             }
+            serial::write_str("apk: control sha1 verified\n");
             verified = true;
         } else if tar.first().map_or(false, |b| *b != 0) && !tar[..tar.len().min(1024)].windows(6).any(|w| w == b".SIGN.") {
             if !verified {
@@ -490,11 +491,6 @@ unsafe fn install_one(name: &str, record: &[u8]) -> i64 {
                     serial::write_dec(skipped as u64);
                     serial::write_str(" links skipped\n");
                     installed = true;
-                    crate::persist::snapshot();
-                    serial::write_str("apk: after extract ");
-                    serial::write_dec(crate::fs::overlay_count() as u64);
-                    serial::write_str("\n");
-                    crate::fs::debug_overlay();
                 }
                 Err(code) => {
                     let _ = crate::fs::package_remove(name);

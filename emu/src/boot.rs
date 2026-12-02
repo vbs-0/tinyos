@@ -380,7 +380,6 @@ impl Devices {
                     | wheel << 40
             }
             13 => {
-                eprintln!("emu: write sector {a}");
                 let Some(buffer) = self.slice(c, b as usize * 512) else { return -14 };
                 let Some(file) = self.disk.as_mut() else { return -5 };
                 use std::io::{Seek, SeekFrom, Write};

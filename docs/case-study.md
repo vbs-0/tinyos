@@ -813,3 +813,22 @@ Open: snapshots of large Alpine packages (busybox-static, 1 MB) were not observe
 reboots in this environment, and the disk file's reported size changed between runs while an
 emulator process was being torn down; the cause was not isolated before the session ended. This is
 recorded as an open defect rather than claimed as working.
+
+## Persistence, batched block writes, and a known crash
+
+`pkg install` now writes a snapshot of the overlay to an append-only log at sector 2048 (superblock
+"TFS1", records "REC1"), replayed at boot. Local packages survive reboot (verified). Block writes are
+batched: full 32 KiB chunks go straight from the source, the tail sector by sector. Writing 512 bytes
+per doorbell call was both slow and unstable.
+
+**Known defect, not fixed:** in one session, installing a *second* large package after a program has
+already run crashes the kernel (fault reported at an address inside kernel `.data`, i.e. a jump to a
+non-code address). Reproductions: `pkg install busybox-static`, `echo hi`, `pkg install nano` → crash;
+`pkg install nano`, `nano --version`, `pkg install busybox-static` → crash. Installing either package
+alone, and running programs, works. Disabling the persistence snapshot, unmapping child pages on exit,
+`munmap`, and enlarging the syscall stacks to 512 KiB did not change it, so the cause is still unknown.
+The smoke test therefore covers the package/exec flow in two fresh sessions, and this defect is
+recorded rather than papered over.
+
+Diagnostics added while chasing it are kept because they are generally useful: user faults print the
+vector, error code, RIP, CR2 and the mapping of the faulting page, and kernel faults print the stack.

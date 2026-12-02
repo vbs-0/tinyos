@@ -107,7 +107,7 @@ pub extern "sysv64" fn isr_dispatch(frame: *mut u64) {
         return;
     }
 
-    if unsafe { *frame.add(18) } & 3 == 3 && crate::exec::active() {
+    if unsafe { *frame.add(18) } & 3 == 3 {
         serial::write_str("child fault: vector ");
         serial::write_dec(vector);
         serial::write_str(" err=");
@@ -119,9 +119,29 @@ pub extern "sysv64" fn isr_dispatch(frame: *mut u64) {
         serial::write_str(" cr2=");
         serial::write_hex(cr2);
         serial::write_str("\n");
-        unsafe { crate::exec::kill(-11) };
+        if crate::exec::active() {
+            unsafe { crate::exec::kill(-11) };
+        }
+        serial::write_str("user fault outside a child; halting\n");
+        loop {
+            unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) }
+        }
     }
 
+    if unsafe { *frame.add(18) } & 3 == 0 {
+        let rsp: u64;
+        unsafe { asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)) };
+        serial::write_str("kernel fault rsp=");
+        serial::write_hex(rsp);
+        serial::write_str(" stack:");
+        let mut at = 0usize;
+        while at < 6 {
+            serial::write_str(" ");
+            serial::write_hex(unsafe { core::ptr::read_volatile((rsp + (at as u64) * 8) as *const u64) });
+            at += 1;
+        }
+        serial::write_str("\n");
+    }
     serial::write_str("exception ");
     serial::write_dec(vector);
     serial::write_str(" err=");

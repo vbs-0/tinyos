@@ -59,3 +59,7 @@ pub unsafe fn read_sector(sector: u64, out: *mut u8) -> bool {
 pub unsafe fn write_sector(sector: u64, data: *const u8) -> bool {
     call(OP_BLK_WRITE, sector, 1, data as u64, 0) == 0
 }
+
+pub unsafe fn write_sectors(sector: u64, data: *const u8, count: u64) -> bool {
+    call(OP_BLK_WRITE, sector, count, data as u64, 0) == 0
+}
