@@ -80,6 +80,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system_table: *mut uefi::Syste
         None => serial::write_str("memory: no map key; staying under firmware\n"),
     }
     serial::write_str("boot ok\n");
+
     match unsafe { elf::load_from_disk() } {
         Some(image) => unsafe {
             persist::replay();
