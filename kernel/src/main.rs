@@ -9,8 +9,10 @@ mod framebuffer;
 mod interrupts;
 mod memory;
 mod paging;
+mod pci;
 mod serial;
 mod uefi;
+mod virtio_blk;
 
 /// UEFI application entry point. OVMF (QEMU) or real firmware loads this PE
 /// from the EFI System Partition and calls `efi_main` in long mode.
@@ -39,6 +41,11 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system_table: *mut uefi::Syste
                     core::arch::asm!("int3");
                     serial::write_str("int3 returned\n");
                     apic::start(100);
+                    if let Some(device) = pci::find_virtio_blk() {
+                        virtio_blk::read_block0(&device);
+                    } else {
+                        serial::write_str("virtio-blk: not found\n");
+                    }
                     memory::self_test();
                 }
             }

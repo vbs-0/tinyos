@@ -24,6 +24,11 @@ Updated: 2026-12-02
 * **M1 task 6 done (framebuffer):** GOP captured before exit (`1280x800, stride=1280,
   format=1, base=0x80000000`), framebuffer owned after paging, color-bar test pattern
   verified on screen. Text rendering needs a font asset; deferred to the GUI milestone.
+* **M1 task 7 done (M1 acceptance):** legacy virtio-pci block driver reads block 0.
+  `virtio-blk: block 0: 0x54 0x49 0x4e 0x59 0x4f 0x53` / `ascii: TINYOS`.
+  QEMU target is q35 + `virtio-blk-pci,disable-modern=on` (microvm cannot boot the UEFI PE).
+* **M1 task 8 done:** `make run-disk` builds, boots and reads block 0 end to end.
+* **M1 complete.** Next: M2 (init, shell, static coreutils, Linux syscall subset).
 * M1 plan: design doc §9 (8 tasks with files and acceptance).
 
 ## EGM Pipeline
@@ -63,8 +68,15 @@ Updated: 2026-12-02
 4. ~~Task 4: IDT + exception handlers.~~ done
 5. ~~Task 5: APIC timer at 100 Hz.~~ done
 6. ~~Task 6: console abstraction (serial + GOP).~~ framebuffer done; text font deferred.
-7. Task 7: virtio-mmio probe + virtio-blk, read block 0 (next).
-8. Task 8: `make run-microvm` target.
+7. ~~Task 7: virtio-mmio probe + virtio-blk, read block 0.~~ done via legacy virtio-pci.
+8. ~~Task 8: `make run-disk` target.~~ done
+
+## M2 Next
+
+1. Syscall table (Linux numbers) + `syscall` entry stub.
+2. ELF64 loader + ring-3 entry + per-process page tables.
+3. `init` as PID 1, `sh`, coreutils subset.
+4. Test: shell runs `ls`, `cat`, `ps` on the real kernel.
 
 ## Verified Commands
 

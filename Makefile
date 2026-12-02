@@ -1,7 +1,7 @@
 KERNEL := target/x86_64-unknown-uefi/release/kernel.efi
 QEMU ?= qemu-system-x86_64
 
-.PHONY: kernel emu check run clean
+.PHONY: kernel emu check run run-disk clean
 
 kernel:
 	cargo build -p kernel --release --target x86_64-unknown-uefi
@@ -14,6 +14,9 @@ check:
 
 run: kernel
 	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-ovmf.ps1
+
+run-disk: kernel
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-disk.ps1
 
 clean:
 	cargo clean

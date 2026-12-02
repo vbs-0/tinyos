@@ -66,8 +66,9 @@ M0 done (UEFI boot, serial). M1 in progress:
 | 4. IDT + exceptions | done — `exception 3` → `int3 returned` |
 | 5. APIC timer | done — 100 Hz, `timer: 100/200/300 ticks` |
 | 6. Console (serial + GOP) | done — framebuffer owned, color bars verified (text font in M4) |
-| 7. virtio-mmio + virtio-blk | next |
-| 8. `make run-microvm` | pending |
+| 7. virtio-blk | done — block 0 reads `TINYOS` |
+| 8. `make run-disk` | done — end-to-end block read |
+| M1 | **complete** |
 
 Latest verified serial output:
 
@@ -83,11 +84,15 @@ gop: 1280x800, stride=1280, format=1
 fb: 1280x800 at 0x80000000, 3 MiB
 fb: test pattern drawn
 idt: loaded 256 vectors
-apic: 62695120 ticks/s, initial=626951
+virtio-blk: pci 2 bar0=0x6000
+virtio-blk: queue ready, size=256 avail@4096 used@8192
+virtio-blk: block 0: 0x54 0x49 0x4e 0x59 0x4f 0x53 0x0 ...
+virtio-blk: ascii: TINYOS..........
+apic: 62646860 ticks/s, initial=626468
 timer: 100 Hz on vector 32
-exception 3 err=0 rip=0xddf8cf4
+exception 3 err=0 rip=0xdde6171
 int3 returned
-self-test: allocated 1000 frames, distinct=yes, free before/alloc/free: 52647/51647/52647
+self-test: allocated 1000 frames, distinct=yes, free before/alloc/free: 52630/51630/52630
 boot ok
 timer: 100 ticks
 timer: 200 ticks

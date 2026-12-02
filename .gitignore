@@ -3,3 +3,4 @@ esp/
 edk2-vars.fd
 *.efi
 *.log
+disk.img

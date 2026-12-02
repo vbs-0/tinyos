@@ -167,6 +167,34 @@ red, green, blue, yellow, magenta, cyan.
 Text rendering needs a font asset, so the boot log stays on serial until the GUI milestone
 provides the font. The framebuffer path itself is proven.
 
+### M1 task 7 — virtio-blk, M1 acceptance (2026-12-02)
+
+QEMU q35 + OVMF has no virtio-mmio transport, so the block driver uses **legacy
+virtio-pci** (`disable-modern=on`): a PCI scan finds vendor `0x1AF4` device `0x1001`,
+BAR0 is an I/O BAR, and the legacy registers drive a queue in a page-aligned static
+buffer. The disk is a 1 MiB raw image with `TINYOS` at offset 0.
+
+Verified output:
+
+```
+virtio-blk: pci 2 bar0=0x6000
+virtio-blk: queue ready, size=256 avail@4096 used@8192
+virtio-blk: block 0: 0x54 0x49 0x4e 0x59 0x4f 0x53 0x0 ...
+virtio-blk: ascii: TINYOS..........
+```
+
+Two failures on the way:
+
+1. **Timeout with the wrong queue layout.** The first version laid out the queue for 8
+   entries, but legacy virtio uses the device's queue size (256). Fix: compute
+   `avail = 16 * size` and `used = align(avail + 6 + 2 * size, 4096)` from the reported
+   size.
+2. **Timeout with the right layout.** The avail ring index stayed 0, so the device saw no
+   available buffer. Fix: write `ring[0] = head` first, then publish `idx = 1`.
+
+Diagnostics that found it: `status=7`, `host_features=0x71006ed4`, `pfn_readback=0xddea`,
+`used idx=0`, `avail.idx=0` — the last value exposed the bug.
+
 ## Verification commands
 
 ```

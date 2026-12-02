@@ -12,7 +12,7 @@ flowchart TD
     A[Host: QEMU+OVMF / tinyos-emu] -->|UEFI PE| B[kernel/efi_main]
     B --> C[UEFI entry + serial]
     C --> D[kmain: memory, IDT, timer]
-    D --> E[virtio-mmio probe]
+    D --> E[virtio-pci probe]
     E --> F[mount ext4 lower + overlay upper]
     F --> G[exec /sbin/init]
     G --> H[init: mount, net, pkg index]
@@ -106,14 +106,15 @@ musl fork is required.
 ### 3.6 Emulator (`emu/`)
 
 * Rust binary; backends: WHPX (Windows), KVM (Linux), HVF (macOS).
-* virtio core with two transports: **virtio-pci (modern)** on QEMU q35 and bare metal,
-  **virtio-mmio** inside `emu/` only. The same device drivers bind to either transport.
+* virtio core with two transports: **virtio-pci legacy** on QEMU q35 (M1), modern PCI on
+  bare metal later, **virtio-mmio** inside `emu/` only. The same device drivers bind to
+  either transport.
 * Primary boot in `emu/`: **direct-boot protocol** (flat ELF, documented entry ABI,
   memory-map pointer). The UEFI shim subset (`GetMemoryMap`, `AllocatePool`, `FreePool`,
   `LocateProtocol(GOP)`, `HandleProtocol`, `ExitBootServices`, `Exit`) is a compatibility
   path, not the primary one. Bundling OVMF is the last-resort fallback.
-* QEMU target: `-M microvm` with virtio-mmio, so QEMU and `emu/` share one transport.
-  `q35` + virtio-pci remains a later compatibility target; M1 does not implement PCI.
+* QEMU target: q35 + OVMF + `virtio-blk-pci,disable-modern=on`. `-M microvm` cannot boot
+  the UEFI PE, so it is not a viable M1 target.
 * Invariants: no host kernel driver required beyond the OS hypervisor API; serial output
   to stdout; clean shutdown on guest `hlt` loop or window close.
 
@@ -237,14 +238,15 @@ Acceptance: the kernel reads block 0 from the data disk and prints its first 16 
 | 4 | IDT + exception handlers | `kernel/src/interrupts/idt.rs` | `int3` prints vector 3 and resumes |
 | 5 | APIC timer at 100 Hz | `kernel/src/timer/apic.rs` | tick counter increments, printed once per second |
 | 6 | Console abstraction | `kernel/src/console.rs` | `println!`-style macro writes to serial and GOP |
-| 7 | virtio-mmio probe + virtio-blk | `kernel/src/virtio/mmio.rs`, `blk.rs` | reads block 0, prints 16 bytes |
-| 8 | QEMU microvm target | `scripts/run-microvm.ps1`, `Makefile` | `make run-microvm` reaches task 7 output |
+| 7 | virtio-pci legacy probe + virtio-blk | `kernel/src/pci.rs`, `virtio_blk.rs` | reads block 0, prints 16 bytes |
+| 8 | Disk run target | `scripts/run-disk.ps1`, `Makefile` | `make run-disk` reaches task 7 output |
 
 ### 9.2 Decisions locked for M1
 
-* QEMU runs `-M microvm` with virtio-mmio; PCI/MSI-X are out of M1.
+* QEMU runs q35 + OVMF + `virtio-blk-pci,disable-modern=on`; microvm is dropped because
+  it cannot boot the UEFI PE.
 * `emu/` uses the direct-boot protocol; UEFI PE stays for QEMU/bare metal.
-* Data disk: raw image, 16 MiB, virtio-mmio at `0x10001000`, IRQ 5.
+* Data disk: raw 1 MiB image, virtio-blk-pci legacy, queue size 256.
 
 ### 9.3 Test commands
 
