@@ -1031,7 +1031,14 @@ pub extern "C" fn _start() -> ! {
             continue;
         }
         if command == b"cat" {
-            cat(argument);
+            let (tokens, token_count) = tokenize(argument);
+            if token_count == 0 {
+                cat(argument);
+            } else {
+                for token in tokens.iter().take(token_count) {
+                    cat(token);
+                }
+            }
             continue;
         }
         if command == b"ps" {
