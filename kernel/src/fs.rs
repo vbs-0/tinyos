@@ -223,6 +223,24 @@ pub unsafe fn overlay_remove_owner(owner: &str) -> usize {
     removed
 }
 
+pub unsafe fn debug_overlay() {
+    let mut shown = 0;
+    let mut slot = 0usize;
+    while slot < OVERLAY_SLOTS && shown < 6 {
+        if OVERLAY[slot].used {
+            crate::serial::write_str("ovl: ");
+            crate::serial::write_str(OVERLAY[slot].path);
+            crate::serial::write_str(if OVERLAY[slot].is_dir { " (dir)\n" } else { "\n" });
+            shown += 1;
+        }
+        slot += 1;
+    }
+}
+
+pub unsafe fn overlay_count() -> usize {
+    (0..OVERLAY_SLOTS).filter(|&slot| OVERLAY[slot].used).count()
+}
+
 pub unsafe fn overlay_has_owner(owner: &str) -> bool {
     (0..OVERLAY_SLOTS).any(|slot| OVERLAY[slot].used && OVERLAY[slot].owner == owner)
 }

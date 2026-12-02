@@ -786,3 +786,15 @@ tinyos> nano --version
  GNU nano, version 9.3
  (C) 2026 the Free Software Foundation and various contributors
 ```
+
+## Terminal escapes and ioctl
+
+The Terminal window now understands ANSI sequences: a small state machine handles CSI cursor
+addressing (`H`, `f`, `A`-`D`), erase (`J`, `K`), and ignores SGR and other finals; `\t`, `\r`,
+backspace and scrolling work. `ioctl` implements `TCGETS`, `TCSETS*` and `TIOCGWINSZ` (80x24), so
+programs that query terminal attributes no longer fail outright.
+
+Full-screen ncurses programs are still blocked: nano starts (its loader, libraries and terminfo file
+are all present) but `setupterm` rejects the entry, and the serial log mangles the binary terminfo
+bytes so the failure cannot be inspected from the console. This is recorded as open rather than
+guessed at.

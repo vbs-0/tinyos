@@ -184,13 +184,6 @@ unsafe fn load(elf: &[u8]) -> Result<Loaded, i64> {
         }
     }
 
-    serial::write_str("exec: entry=");
-    serial::write_hex(final_entry);
-    serial::write_str(" phdr=");
-    serial::write_hex(phdr);
-    serial::write_str(" base=");
-    serial::write_hex(interp);
-    serial::write_str("\n");
     Ok(Loaded { entry: final_entry, main_entry: entry, phdr, phnum, pages, interp, interp_pages })
 }
 
@@ -206,9 +199,9 @@ unsafe fn build_stack(loaded: &Loaded, args: &[&[u8]]) -> Result<u64, i64> {
         return Err(-12);
     }
     let mut sp = STACK_TOP - 64;
-    let environment: [&[u8]; 3] = [b"PATH=/bin:/usr/bin", b"HOME=/", b"TERM=dumb"];
+    let environment: [&[u8]; 4] = [b"PATH=/bin:/usr/bin", b"HOME=/", b"TERM=xterm", b"TERMINFO=/etc/terminfo"];
     let mut arg_pointers = [0u64; 16];
-    let mut env_pointers = [0u64; 3];
+    let mut env_pointers = [0u64; 4];
     let exec_name = push_bytes(&mut sp, args[0]);
     for (i, arg) in args.iter().enumerate().take(16) {
         arg_pointers[i] = push_bytes(&mut sp, arg);

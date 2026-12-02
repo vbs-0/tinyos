@@ -273,15 +273,129 @@ pub unsafe fn init(info: GopInfo) {
 
 // ---------------------------------------------------------------- terminal
 
+static mut ESC_STATE: u8 = 0;
+static mut PARAMS: [i32; 4] = [0; 4];
+static mut PARAM_COUNT: usize = 0;
+static mut PARAM: i32 = 0;
+
+unsafe fn clamp_cursor() {
+    TERM_ROW = TERM_ROW.min(ROWS - 1);
+    TERM_COL = TERM_COL.min(COLS - 1);
+}
+
+unsafe fn erase_line(from: usize, to: usize) {
+    let mut c = from.min(COLS);
+    while c < to.min(COLS) {
+        TERM[TERM_ROW][c] = b' ';
+        c += 1;
+    }
+}
+
+unsafe fn csi_command(final_byte: u8) {
+    let first = PARAMS[0].max(1) as usize;
+    match final_byte {
+        b'H' | b'f' => {
+            TERM_ROW = (PARAMS[0].max(1) as usize - 1).min(ROWS - 1);
+            TERM_COL = (PARAMS[1].max(1) as usize - 1).min(COLS - 1);
+        }
+        b'A' => {
+            TERM_ROW = TERM_ROW.saturating_sub(first);
+        }
+        b'B' => {
+            TERM_ROW = (TERM_ROW + first).min(ROWS - 1);
+        }
+        b'C' => {
+            TERM_COL = (TERM_COL + first).min(COLS - 1);
+        }
+        b'D' => {
+            TERM_COL = TERM_COL.saturating_sub(first);
+        }
+        b'J' => {
+            match PARAMS[0] {
+                2 | 3 => {
+                    let mut r = 0;
+                    while r < ROWS {
+                        TERM[r] = [b' '; COLS];
+                        r += 1;
+                    }
+                    TERM_ROW = 0;
+                    TERM_COL = 0;
+                }
+                _ => {
+                    erase_line(TERM_COL, COLS);
+                    let mut r = TERM_ROW + 1;
+                    while r < ROWS {
+                        TERM[r] = [b' '; COLS];
+                        r += 1;
+                    }
+                }
+            }
+        }
+        b'K' => match PARAMS[0] {
+            0 => erase_line(TERM_COL, COLS),
+            1 => erase_line(0, TERM_COL + 1),
+            _ => erase_line(0, COLS),
+        },
+        _ => {}
+    }
+    DIRTY = true;
+}
+
 pub unsafe fn term_write(bytes: &[u8]) {
     if !READY {
         return;
     }
     for &byte in bytes {
+        match ESC_STATE {
+            1 => {
+                if byte == b'[' {
+                    ESC_STATE = 2;
+                    PARAM_COUNT = 0;
+                    PARAM = 0;
+                    PARAMS = [0; 4];
+                } else if byte == b']' {
+                    ESC_STATE = 3;
+                } else {
+                    ESC_STATE = 0;
+                }
+                continue;
+            }
+            2 => {
+                match byte {
+                    b'0'..=b'9' => PARAM = PARAM * 10 + (byte - b'0') as i32,
+                    b';' => {
+                        if PARAM_COUNT < 4 {
+                            PARAMS[PARAM_COUNT] = PARAM;
+                            PARAM_COUNT += 1;
+                        }
+                        PARAM = 0;
+                    }
+                    _ => {
+                        if PARAM_COUNT < 4 {
+                            PARAMS[PARAM_COUNT] = PARAM;
+                        }
+                        csi_command(byte);
+                        ESC_STATE = 0;
+                    }
+                }
+                continue;
+            }
+            3 => {
+                if byte == 7 {
+                    ESC_STATE = 0;
+                }
+                continue;
+            }
+            _ => {}
+        }
         match byte {
+            0x1B => ESC_STATE = 1,
             b'\n' => {
                 TERM_COL = 0;
                 TERM_ROW += 1;
+                if TERM_ROW >= ROWS {
+                    scroll_term();
+                }
             }
             b'\r' => TERM_COL = 0,
             8 => {
@@ -290,24 +404,30 @@ pub unsafe fn term_write(bytes: &[u8]) {
                     TERM[TERM_ROW][TERM_COL] = b' ';
                 }
             }
+            b'\t' => {
+                TERM_COL = ((TERM_COL / 8) + 1) * 8;
+                clamp_cursor();
+            }
             32..=126 => {
                 if TERM_COL >= COLS {
                     TERM_COL = 0;
                     TERM_ROW += 1;
-                }
-                if TERM_ROW >= ROWS {
-                    scroll_term();
+                    if TERM_ROW >= ROWS {
+                        scroll_term();
+                    }
                 }
                 TERM[TERM_ROW][TERM_COL] = byte;
                 TERM_COL += 1;
             }
             _ => {}
         }
-        if TERM_ROW >= ROWS {
-            scroll_term();
-        }
     }
     DIRTY = true;
+}
+
+/// Terminal size reported to programs through TIOCGWINSZ.
+pub fn size() -> (u16, u16) {
+    (ROWS as u16, COLS as u16)
 }
 
 unsafe fn scroll_term() {

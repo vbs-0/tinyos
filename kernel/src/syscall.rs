@@ -260,7 +260,31 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
         10 | 13 | 14 | 131 | 273 | 24 => 0,
         11 => crate::exec::sys_munmap(arg1, arg2) as u64,
         12 => crate::exec::sys_brk(arg1),
-        16 => (-25i64) as u64,
+        16 => {
+            // ioctl: enough of a terminal for ncurses (termios + window size).
+            match arg2 {
+                0x5401 => {
+                    core::ptr::write_bytes(arg3 as *mut u8, 0, 60);
+                    core::ptr::write_unaligned(arg3 as *mut u32, 0x0);
+                    core::ptr::write_unaligned((arg3 as *mut u32).add(1), 0x0);
+                    core::ptr::write_unaligned((arg3 as *mut u32).add(2), 0x0);
+                    core::ptr::write_unaligned((arg3 as *mut u32).add(3), 0x0);
+                    core::ptr::write_unaligned((arg3 as *mut u8).add(16), 0x0);
+                    core::ptr::write_unaligned((arg3 as *mut u8).add(17), 0x1);
+                    0
+                }
+                0x5402 | 0x5403 | 0x5404 | 0x540B => 0,
+                0x5413 => {
+                    let (rows, cols) = crate::desktop::size();
+                    core::ptr::write_unaligned(arg3 as *mut u16, rows);
+                    core::ptr::write_unaligned((arg3 as *mut u16).add(1), cols);
+                    core::ptr::write_unaligned((arg3 as *mut u16).add(2), 0);
+                    core::ptr::write_unaligned((arg3 as *mut u16).add(3), 0);
+                    0
+                }
+                _ => (-25i64) as u64,
+            }
+        }
         21 | 269 => {
             let pointer = if number == 21 { arg1 } else { arg2 };
             match read_path(pointer as *const u8).and_then(|path| fs::stat_path(path)) {

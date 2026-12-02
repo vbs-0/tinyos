@@ -295,7 +295,7 @@ unsafe fn extract(tar: &[u8], owner: &str) -> Result<(usize, usize, usize), i64>
                 crate::fs::overlay_mkdirs(text)?;
                 crate::fs::overlay_add(text, "", b"", true)?;
             }
-            b'2' | b'1' => {
+            b'2' => {
                 let target_end = header[157..257].iter().position(|b| *b == 0).unwrap_or(100);
                 let target = &header[157..157 + target_end];
                 if target.is_empty() {
@@ -304,6 +304,25 @@ unsafe fn extract(tar: &[u8], owner: &str) -> Result<(usize, usize, usize), i64>
                     crate::fs::overlay_mkdirs(text)?;
                     crate::fs::overlay_add_link(text, owner, target)?;
                     skipped += 1;
+                }
+            }
+            b'1' => {
+                // Hardlink: the target is relative to the archive root, so copy its data.
+                let target_end = header[157..257].iter().position(|b| *b == 0).unwrap_or(100);
+                let target = &header[157..157 + target_end];
+                let mut absolute = [0u8; 256];
+                absolute[0] = b'/';
+                let length = target.len().min(254);
+                absolute[1..1 + length].copy_from_slice(&target[..length]);
+                let resolved = core::str::from_utf8(&absolute[..1 + length]).ok().and_then(|path| crate::fs::file_data(path));
+                match resolved {
+                    Some(data) => {
+                        crate::fs::overlay_mkdirs(text)?;
+                        crate::fs::overlay_add(text, owner, data, false)?;
+                        files += 1;
+                        bytes += data.len();
+                    }
+                    None => skipped += 1,
                 }
             }
             _ => skipped += 1,
@@ -471,6 +490,10 @@ unsafe fn install_one(name: &str, record: &[u8]) -> i64 {
                     serial::write_dec(skipped as u64);
                     serial::write_str(" links skipped\n");
                     installed = true;
+                    serial::write_str("apk: after extract ");
+                    serial::write_dec(crate::fs::overlay_count() as u64);
+                    serial::write_str("\n");
+                    crate::fs::debug_overlay();
                 }
                 Err(code) => {
                     let _ = crate::fs::package_remove(name);
