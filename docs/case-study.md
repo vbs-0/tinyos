@@ -373,6 +373,11 @@ any key is pressed. The driver code is committed, but the unmask is disabled, so
 the shell stay stable. Next: inspect the PIC initialization state and the vector-33 IDT
 entry, or move to a virtio-input device, which avoids the legacy PIC entirely.
 
+Follow-up: the `#DB` was IRQ1 arriving on vector 1 because firmware left the PIC unmapped.
+Remapping the PIC to 0x20/0x28 fixes the boot fault, but IRQ1 still delivers no keys, both
+through the PIC and through an IOAPIC GSI1 redirection entry (0xFEC00000, vector 0x21).
+The init call remains disabled; virtio-input is the more reliable path.
+
 ## M6 — image
 
 ### M6 step 1 — release packaging (2026-12-02)

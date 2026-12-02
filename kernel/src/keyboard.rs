@@ -22,10 +22,35 @@ fn outb(port: u16, value: u8) {
     }
 }
 
-/// Unmasks IRQ1 (keyboard) and the PIC cascade IRQ2.
+/// Remaps the legacy PIC to 0x20/0x28 and unmasks IRQ1 (keyboard) plus the cascade.
 pub unsafe fn init() {
-    let mask = inb(0x21);
-    outb(0x21, mask & !0x06);
+    // ICW1: begin initialization, cascade mode.
+    outb(0x20, 0x11);
+    outb(0xA0, 0x11);
+    // ICW2: vector offsets.
+    outb(0x21, 0x20);
+    outb(0xA1, 0x28);
+    // ICW3: cascade wiring.
+    outb(0x21, 0x04);
+    outb(0xA1, 0x02);
+    // ICW4: 8086 mode.
+    outb(0x21, 0x01);
+    outb(0xA1, 0x01);
+    // Mask everything except IRQ1 and the cascade IRQ2 on the master.
+    outb(0x21, 0xF9);
+    outb(0xA1, 0xFF);
+
+    // q35 firmware may route ISA IRQ1 through the IOAPIC instead of the PIC.
+    // GSI1 -> vector 33, fixed delivery, unmasked, destination APIC 0.
+    ioapic_write(0x12, 0x0000_0021);
+    ioapic_write(0x13, 0);
+}
+
+unsafe fn ioapic_write(register: u32, value: u32) {
+    let select = 0xFEC0_0000u64 as *mut u32;
+    let window = 0xFEC0_0010u64 as *mut u32;
+    core::ptr::write_volatile(select, register);
+    core::ptr::write_volatile(window, value);
 }
 
 fn translate(code: u8) -> u8 {
