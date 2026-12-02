@@ -571,8 +571,12 @@ fn run_segment(line: &[u8]) {
     }
     let (command, argument) = split_words(line);
     if command == b"echo" {
-        write(argument);
-        write(b"\n");
+        if let Some(rest) = argument.strip_prefix(b"-n ") {
+            write(rest);
+        } else {
+            write(argument);
+            write(b"\n");
+        }
         return;
     }
     if command == b"free" {
@@ -605,8 +609,12 @@ fn run_segment(line: &[u8]) {
         return;
     }
     if command == b"echo" {
-        write(argument);
-        write(b"\n");
+        if let Some(rest) = argument.strip_prefix(b"-n ") {
+            write(rest);
+        } else {
+            write(argument);
+            write(b"\n");
+        }
         return;
     }
     if command == b"free" {
@@ -972,8 +980,12 @@ pub extern "C" fn _start() -> ! {
             continue;
         }
         if command == b"echo" {
-            write(argument);
-            write(b"\n");
+            if let Some(rest) = argument.strip_prefix(b"-n ") {
+                write(rest);
+            } else {
+                write(argument);
+                write(b"\n");
+            }
             continue;
         }
         if command == b"free" {
