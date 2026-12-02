@@ -6,6 +6,7 @@ use core::panic::PanicInfo;
 
 mod apic;
 mod framebuffer;
+mod gdt;
 mod interrupts;
 mod memory;
 mod paging;
@@ -31,6 +32,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system_table: *mut uefi::Syste
                 unsafe {
                     memory::init(&map, range.0, range.1);
                     paging::init(range.0, range.1);
+                    gdt::init();
                     if let Some(info) = gop {
                         framebuffer::init(info);
                         framebuffer::clear(0x0010_1420);

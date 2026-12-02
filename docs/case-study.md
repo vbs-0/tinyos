@@ -195,6 +195,26 @@ Two failures on the way:
 Diagnostics that found it: `status=7`, `host_features=0x71006ed4`, `pfn_readback=0xddea`,
 `used idx=0`, `avail.idx=0` — the last value exposed the bug.
 
+## M2 — userland
+
+### M2 step 1 — GDT and TSS (2026-12-02)
+
+Built the kernel GDT (0x08 kernel code, 0x10 kernel data, 0x18 user data, 0x20 user code,
+0x28 TSS) and a 104-byte TSS with RSP0 pointing at a 16 KiB static kernel stack. Loaded it
+with `lgdt` plus a far return to reload CS, then `ltr`.
+
+Verified:
+
+```
+gdt: loaded, tss rsp0=0xddee060
+```
+
+The full M1 boot still passes afterwards (int3, APIC timer, virtio block read, allocator
+self-test), so the new selectors and the IDT rebuilt with CS=0x08 are consistent.
+
+Failure on the way: `retfq` is not accepted by LLVM's assembler; `lretq` is the correct
+mnemonic for a 64-bit far return.
+
 ## Verification commands
 
 ```
