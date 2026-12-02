@@ -84,7 +84,7 @@ release/   tinyos.zip (kernel, emu.exe, disk image, launchers)
 
 ## Honest limits
 
-- No `fork`/`clone`/`execve` inside programs: busybox applets run, but `sh` cannot run pipelines
+- The Editor opens from the start menu (and edits `/notes.txt`); clicking a file in Files selects it`n  but does not open it yet.
   or external commands, and there is no `/proc`.
 - One address space shared with the kernel (programs live in a separate virtual range, but there
   is no per-process page table or scheduler yet).
