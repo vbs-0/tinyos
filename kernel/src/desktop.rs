@@ -779,6 +779,9 @@ static mut LINK_LENGTHS: [usize; 16] = [0; 16];
 static mut LINK_COUNT: usize = 0;
 static mut LINK_SELECTED: usize = 0;
 static mut URL_FRESH: bool = true;
+static mut PAGE_HISTORY: [[u8; 96]; 8] = [[0; 96]; 8];
+static mut PAGE_HISTORY_LENGTHS: [usize; 8] = [0; 8];
+static mut PAGE_HISTORY_COUNT: usize = 0;
 static mut CURRENT_LINK: usize = 16;
 
 unsafe fn browse_status(args: core::fmt::Arguments) {
@@ -789,6 +792,12 @@ unsafe fn browse_status(args: core::fmt::Arguments) {
 }
 
 unsafe fn browser_load() {
+    if URL_LEN > 0 && PAGE_HISTORY_COUNT < 8 {
+        let slot = PAGE_HISTORY_COUNT;
+        core::ptr::copy_nonoverlapping((&raw const URL) as *const u8, (&raw mut PAGE_HISTORY as *mut u8).add(slot * 96), URL_LEN);
+        PAGE_HISTORY_LENGTHS[slot] = URL_LEN;
+        PAGE_HISTORY_COUNT += 1;
+    }
     let url_bytes = core::slice::from_raw_parts((&raw const URL) as *const u8, URL_LEN);
     let url = match core::str::from_utf8(url_bytes) {
         Ok(url) => url,
@@ -964,6 +973,15 @@ unsafe fn key_browser(byte: u8) {
 
 unsafe fn click_browser(cx: i32, cy: i32, cw: i32, ch: i32) {
     let _ = (ch,);
+    if hover(cx + cw - 172, cy + 8, 72, 24) && PAGE_HISTORY_COUNT > 0 {
+        PAGE_HISTORY_COUNT -= 1;
+        let slot = PAGE_HISTORY_COUNT;
+        let length = PAGE_HISTORY_LENGTHS[slot];
+        core::ptr::copy_nonoverlapping((&raw const PAGE_HISTORY as *const u8).add(slot * 96), (&raw mut URL) as *mut u8, length);
+        URL_LEN = length;
+        URL_FRESH = true;
+        browser_load();
+    }
     if hover(cx + cw - 92, cy + 8, 76, 24) {
         browser_load();
     }
