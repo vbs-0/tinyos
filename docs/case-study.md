@@ -517,3 +517,24 @@ net: dhcp offer yiaddr=10.0.2.15
 
 Both checks are in `make test`. The run scripts now attach `virtio-net-pci` on a user-mode
 netdev.
+
+## smoltcp: DHCP, DNS, TCP and HTTP from the kernel
+
+The hand-built DHCP frame proved the NIC; the real stack is smoltcp 0.14.0 (no_std, no
+heap, 0BSD, published months ago, not yanked) with only `medium-ethernet`, `proto-ipv4`,
+`socket-tcp/udp/dhcpv4/dns`. `kernel/src/net.rs` implements smoltcp's `Device` over the
+virtio-net queues and runs one poll loop: DHCP lease, DNS A query, TCP connect to port 80,
+`GET` and the status line. Time comes from `rdtsc` (assumed 2 GHz; only used for protocol
+timers). Result against QEMU user networking and the real Alpine CDN:
+
+```
+net: dhcp configured 10.0.2.15
+net: dns dl-cdn.alpinelinux.org = 151.101.66.132
+net: http HTTP/1.1 200 OK
+```
+
+Build note: smoltcp pulls crates with build scripts, which compile for the host. The MSVC
+host has no `link.exe`, so the kernel now builds with the GNU toolchain
+(`cargo +stable-x86_64-pc-windows-gnu build -p kernel --target x86_64-unknown-uefi`),
+the same one used for the emulator. Makefile and scripts were updated; the smoke test adds
+DHCP, DNS and internet HTTP checks.

@@ -1,4 +1,4 @@
-//! Modern virtio-net driver: rx queue 0, tx queue 1, polled. Proves the link with a DHCP
+﻿//! Modern virtio-net driver: rx queue 0, tx queue 1, polled. Proves the link with a DHCP
 //! discover/offer exchange.
 
 use crate::pci;
@@ -149,11 +149,12 @@ pub unsafe fn init(device: &pci::PciDevice) -> bool {
     true
 }
 
-unsafe fn send(frame: &[u8]) {
+/// Transmits one frame: `fill` writes `len` bytes after the virtio-net header.
+pub unsafe fn transmit<R>(len: usize, fill: impl FnOnce(&mut [u8]) -> R) -> R {
     let buf = &raw mut TXBUF as *mut u8;
     core::ptr::write_bytes(buf, 0, HDR);
-    core::ptr::copy_nonoverlapping(frame.as_ptr(), buf.add(HDR), frame.len());
-    desc(&raw mut TXQ, 0, buf as u64, (HDR + frame.len()) as u32, 0);
+    let result = fill(core::slice::from_raw_parts_mut(buf.add(HDR), len.min(BUF - HDR)));
+    desc(&raw mut TXQ, 0, buf as u64, (HDR + len) as u32, 0);
     push_avail(&raw mut TXQ, 1, 0);
     let used = used_ptr(&raw mut TXQ, 1);
     let mut spins = 0u32;
@@ -161,81 +162,31 @@ unsafe fn send(frame: &[u8]) {
         spins += 1;
     }
     USED_IDX[1] = USED_IDX[1].wrapping_add(1);
+    result
 }
 
-fn checksum(data: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    let mut i = 0;
-    while i + 1 < data.len() {
-        sum += ((data[i] as u32) << 8) | data[i + 1] as u32;
-        i += 2;
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-pub unsafe fn dhcp_probe() {
+/// Hands one received frame to `handle`, then recycles its buffer. Returns false if idle.
+pub unsafe fn receive(handle: impl FnOnce(&[u8])) -> bool {
     if !READY {
-        return;
+        return false;
     }
-    let mut f = [0u8; 286];
-    f[0..6].copy_from_slice(&[0xFF; 6]);
-    f[6..12].copy_from_slice(&MAC);
-    f[12] = 0x08;
-    f[13] = 0x00;
-    f[14] = 0x45;
-    f[16..18].copy_from_slice(&272u16.to_be_bytes());
-    f[22] = 64;
-    f[23] = 17;
-    f[30..34].copy_from_slice(&[255; 4]);
-    let sum = checksum(&f[14..34]);
-    f[24..26].copy_from_slice(&sum.to_be_bytes());
-    f[34..36].copy_from_slice(&68u16.to_be_bytes());
-    f[36..38].copy_from_slice(&67u16.to_be_bytes());
-    f[38..40].copy_from_slice(&252u16.to_be_bytes());
-    f[42] = 1;
-    f[43] = 1;
-    f[44] = 6;
-    f[46..50].copy_from_slice(&[0x54, 0x49, 0x4E, 0x59]);
-    f[52] = 0x80;
-    f[70..76].copy_from_slice(&MAC);
-    f[278..282].copy_from_slice(&[0x63, 0x82, 0x53, 0x63]);
-    f[282] = 53;
-    f[283] = 1;
-    f[284] = 1;
-    f[285] = 255;
-    send(&f);
-    serial::write_str("net: dhcp discover sent\n");
-
     let used = used_ptr(&raw mut RXQ, 0);
-    let mut spins = 0u64;
-    while spins < 200_000_000 {
-        let idx = core::ptr::read_volatile(used.add(2) as *const u16);
-        while USED_IDX[0] != idx {
-            let slot = USED_IDX[0] as usize % SIZE[0];
-            let id = core::ptr::read_volatile(used.add(4 + slot * 8) as *const u32) as usize;
-            let len = core::ptr::read_volatile(used.add(8 + slot * 8) as *const u32) as usize;
-            if id < QSZ && len > HDR + 282 {
-                let p = &RXBUF[id][HDR..];
-                if p[12] == 0x08 && p[23] == 17 && p[36] == 0 && p[37] == 68 && p[42] == 2 {
-                    serial::write_str("net: dhcp offer yiaddr=");
-                    let mut i = 0;
-                    while i < 4 {
-                        serial::write_dec(p[58 + i] as u64);
-                        serial::write_str(if i < 3 { "." } else { "\n" });
-                        i += 1;
-                    }
-                    return;
-                }
-            }
-            if id < QSZ {
-                push_avail(&raw mut RXQ, 0, id as u16);
-            }
-            USED_IDX[0] = USED_IDX[0].wrapping_add(1);
-        }
-        spins += 1;
+    if core::ptr::read_volatile(used.add(2) as *const u16) == USED_IDX[0] {
+        return false;
     }
-    serial::write_str("net: no dhcp offer\n");
+    let slot = USED_IDX[0] as usize % SIZE[0];
+    let id = core::ptr::read_volatile(used.add(4 + slot * 8) as *const u32) as usize;
+    let len = core::ptr::read_volatile(used.add(8 + slot * 8) as *const u32) as usize;
+    if id < QSZ {
+        if len > HDR {
+            handle(&RXBUF[id][HDR..len.min(BUF)]);
+        }
+        push_avail(&raw mut RXQ, 0, id as u16);
+    }
+    USED_IDX[0] = USED_IDX[0].wrapping_add(1);
+    true
+}
+
+pub fn ready() -> bool {
+    unsafe { READY }
 }

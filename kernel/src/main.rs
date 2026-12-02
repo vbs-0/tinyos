@@ -21,6 +21,7 @@ mod syscall;
 mod uefi;
 mod virtio_blk;
 mod virtio_input;
+mod net;
 mod virtio_net;
 
 /// UEFI application entry point. OVMF (QEMU) or real firmware loads this PE
@@ -60,7 +61,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system_table: *mut uefi::Syste
                     }
                     if let Some(device) = pci::find_virtio_net() {
                         if virtio_net::init(&device) {
-                            virtio_net::dhcp_probe();
+                            net::http_probe("dl-cdn.alpinelinux.org", "/alpine/latest-stable/main/x86_64/APKINDEX.tar.gz");
                         }
                     }
                     memory::self_test();
@@ -96,4 +97,5 @@ fn panic(_info: &PanicInfo) -> ! {
     serial::write_str("PANIC\n");
     halt()
 }
+
 

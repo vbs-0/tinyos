@@ -1,10 +1,10 @@
-KERNEL := target/x86_64-unknown-uefi/release/kernel.efi
+﻿KERNEL := target/x86_64-unknown-uefi/release/kernel.efi
 QEMU ?= qemu-system-x86_64
 
 .PHONY: kernel emu check run run-disk image test clean
 
 kernel:
-	cargo build -p kernel --release --target x86_64-unknown-uefi
+	cargo +stable-x86_64-pc-windows-gnu build -p kernel --release --target x86_64-unknown-uefi
 
 emu:
 	cargo +stable-x86_64-pc-windows-gnu build -p emu --release
@@ -26,3 +26,4 @@ test:
 
 clean:
 	cargo clean
+

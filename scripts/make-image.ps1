@@ -3,7 +3,8 @@ $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
 
-cargo build -p kernel --release --target x86_64-unknown-uefi
+$env:Path = "C:\mingw64\bin;$env:Path"
+cargo +stable-x86_64-pc-windows-gnu build -p kernel --release --target x86_64-unknown-uefi
 & (Join-Path $PSScriptRoot 'make-disk.ps1')
 
 $release = Join-Path $root 'release'
@@ -36,5 +37,6 @@ if (Test-Path $zip) { Remove-Item $zip -Force }
 Compress-Archive -Path (Join-Path $release 'kernel.efi'), (Join-Path $release 'disk.img'), (Join-Path $release 'run.ps1'), (Join-Path $release 'README.md') -DestinationPath $zip
 
 Get-Item $zip | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize
+
 
 
