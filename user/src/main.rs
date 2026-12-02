@@ -55,6 +55,21 @@ fn print_mode(mode: u32, is_dir: bool) {
 }
 
 fn list_dir_long(path: &[u8]) {
+    // A plain file: print one line instead of listing a directory.
+    let mut single = [0u8; 144];
+    if syscall3(4, path.as_ptr() as u64, single.as_mut_ptr() as u64, 0) as i64 >= 0 {
+        let mode = u32::from_le_bytes(single[24..28].try_into().unwrap());
+        if mode & 0o040000 == 0 {
+            let size = u64::from_le_bytes(single[48..56].try_into().unwrap());
+            print_mode(mode, false);
+            write(b" ");
+            write_dec(size);
+            write(b" ");
+            write(path);
+            write(b"\n");
+            return;
+        }
+    }
     let fd = open(path);
     if fd < 0 {
         write(b"ls: no such directory\n");
