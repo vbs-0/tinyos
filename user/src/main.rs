@@ -732,6 +732,77 @@ fn copy_file(source: &[u8], target: &[u8]) {
     }
 }
 
+fn join_path(base: &[u8], name: &[u8], out: &mut [u8; 128]) -> usize {
+    let n = base.len().min(120);
+    out[..n].copy_from_slice(&base[..n]);
+    let mut used = n;
+    if used > 1 {
+        out[used] = b'/';
+        used += 1;
+    }
+    let m = name.len().min(128 - used);
+    out[used..used + m].copy_from_slice(&name[..m]);
+    used + m
+}
+
+fn copy_tree(source: &[u8], target: &[u8], depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    let fd = open(source);
+    if fd < 0 {
+        write(b"cp: no such file\n");
+        return;
+    }
+    let mut buffer = [0u8; 512];
+    loop {
+        let count = syscall3(217, fd as u64, buffer.as_mut_ptr() as u64, buffer.len() as u64) as i64;
+        if count <= 0 {
+            break;
+        }
+        let mut at = 0usize;
+        while at + 19 <= count as usize {
+            let record = &buffer[at..count as usize];
+            let name_len = u16::from_le_bytes([record[16], record[17]]) as usize;
+            let kind = record[18];
+            let mut end = 19;
+            while end < record.len() && record[end] != 0 {
+                end += 1;
+            }
+            let name = &record[19..end];
+            let mut from = [0u8; 128];
+            let from_len = join_path(source, name, &mut from);
+            let mut to = [0u8; 128];
+            let to_len = join_path(target, name, &mut to);
+            if kind == 4 {
+                let _ = path_call(510, &to[..to_len]);
+                copy_tree(&from[..from_len], &to[..to_len], depth + 1);
+            } else {
+                let mut source_buffer = [0u8; 128];
+                source_buffer[..from_len].copy_from_slice(&from[..from_len]);
+                let file = open(&source_buffer[..from_len]);
+                if file >= 0 {
+                    let mut data = [0u8; 4096];
+                    let mut length = 0usize;
+                    loop {
+                        let read = syscall3(0, file as u64, data[length..].as_mut_ptr() as u64, (data.len() - length) as u64) as i64;
+                        if read <= 0 || length >= data.len() {
+                            break;
+                        }
+                        length += read as usize;
+                    }
+                    close(file as u64);
+                    let mut target_buffer = [0u8; 128];
+                    target_buffer[..to_len].copy_from_slice(&to[..to_len]);
+                    let _ = syscall3(508, target_buffer.as_ptr() as u64, data.as_ptr() as u64, length as u64);
+                }
+            }
+            at += name_len.max(1);
+        }
+    }
+    close(fd as u64);
+}
+
 fn move_file(source: &[u8], target: &[u8]) {
     if source.is_empty() || target.is_empty() {
         write(b"mv: usage: mv <source> <target>\n");
@@ -846,7 +917,12 @@ pub extern "C" fn _start() -> ! {
         }
         if command == b"cp" {
             let (source, target) = split_words(argument);
-            copy_file(source, target);
+            if let Some(rest) = source.strip_prefix(b"-r") {
+                let (source, target) = if rest.is_empty() { split_words(target) } else { (rest, target) };
+                copy_tree(source, target, 0);
+            } else {
+                copy_file(source, target);
+            }
             continue;
         }
         if command == b"mv" {
