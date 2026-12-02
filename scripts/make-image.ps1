@@ -14,6 +14,7 @@ Copy-Item 'target\x86_64-unknown-uefi\release\kernel.efi' (Join-Path $release 'k
 Copy-Item 'target\release\emu.exe' (Join-Path $release 'emu.exe') -Force
 Copy-Item 'disk.img' (Join-Path $release 'disk.img') -Force
 Copy-Item 'README.md' (Join-Path $release 'README.md') -Force
+Copy-Item 'release\install-dualboot.ps1' (Join-Path $release 'install-dualboot.ps1') -Force
 
 # Default launcher: the TinyOS emulator. Needs only Windows Hypervisor Platform.
 $runCmd = '@echo off' + "`r`n" + '"%~dp0emu.exe" --boot "%~dp0kernel.efi" --disk "%~dp0disk.img"' + "`r`n"
