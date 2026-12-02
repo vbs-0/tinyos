@@ -2,14 +2,17 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
+mod boot;
 mod whpx;
+mod window;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        println!("tinyos-emu — TinyOS emulator (M5)");
+        println!("tinyos-emu â€” TinyOS emulator (M5)");
         println!("usage: emu [--check] <kernel.efi|kernel.elf>");
         println!("       emu --whpx    probe Windows Hypervisor Platform");
+        println!("       emu --boot <kernel.efi> [--disk disk.img] [--headless]");
         return ExitCode::SUCCESS;
     }
     if args[0] == "--guest" {
@@ -18,6 +21,32 @@ fn main() -> ExitCode {
                 println!("\nemu: guest output: {:?}", output);
                 ExitCode::SUCCESS
             }
+            Err(message) => {
+                eprintln!("emu: {message}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args[0] == "--boot" {
+        let mut options = boot::Options { kernel: String::new(), disk: None, headless: false };
+        let mut index = 1;
+        while index < args.len() {
+            match args[index].as_str() {
+                "--disk" if index + 1 < args.len() => {
+                    options.disk = Some(args[index + 1].clone());
+                    index += 1;
+                }
+                "--headless" => options.headless = true,
+                other => options.kernel = other.to_string(),
+            }
+            index += 1;
+        }
+        if options.kernel.is_empty() {
+            eprintln!("usage: emu --boot <kernel.efi> [--disk disk.img] [--headless]");
+            return ExitCode::FAILURE;
+        }
+        return match boot::run(options) {
+            Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
                 eprintln!("emu: {message}");
                 ExitCode::FAILURE

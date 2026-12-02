@@ -171,6 +171,9 @@ pub fn is_up() -> bool {
 
 /// Plain-HTTP GET. Writes the response body to `out` and returns (status, body length).
 pub unsafe fn get(host: &str, path: &str, out: &mut [u8]) -> Result<(u16, usize), &'static str> {
+    if HOST {
+        return get_host(host, path, out);
+    }
     let stack = match (*(&raw mut STACK)).as_mut() {
         Some(stack) if stack.configured => stack,
         _ => return Err("network is down"),
@@ -249,6 +252,10 @@ pub unsafe fn get(host: &str, path: &str, out: &mut [u8]) -> Result<(u16, usize)
     }
     stack.sockets.get_mut::<tcp::Socket>(stack.tcp).abort();
 
+    parse_response(out, length)
+}
+
+fn parse_response(out: &mut [u8], length: usize) -> Result<(u16, usize), &'static str> {
     let response = &out[..length];
     let header_end = response.windows(4).position(|w| w == b"\r\n\r\n").ok_or("malformed response")? + 4;
     let status = {
@@ -260,4 +267,65 @@ pub unsafe fn get(host: &str, path: &str, out: &mut [u8]) -> Result<(u16, usize)
     let body = length - header_end;
     out.copy_within(header_end..length, 0);
     Ok((status, body))
+}
+
+static mut HOST: bool = false;
+
+/// Uses the emulator's host sockets instead of a NIC (paravirtual path).
+pub unsafe fn init_host() {
+    HOST = true;
+    serial::write_str("net: host sockets via emulator\n");
+}
+
+pub fn is_host() -> bool {
+    unsafe { HOST }
+}
+
+unsafe fn get_host(host: &str, path: &str, out: &mut [u8]) -> Result<(u16, usize), &'static str> {
+    use crate::pv;
+    let address = pv::call(pv::OP_NET_RESOLVE, host.as_ptr() as u64, host.len() as u64, 0, 0);
+    if address < 0 {
+        return Err("dns failed");
+    }
+    let handle = pv::call(pv::OP_NET_CONNECT, address as u64, 80, 0, 0);
+    if handle < 0 {
+        return Err("tcp connect failed");
+    }
+    let mut request = [0u8; 384];
+    let mut length = 0usize;
+    for part in [&b"GET "[..], path.as_bytes(), &b" HTTP/1.0\r\nHost: "[..], host.as_bytes(), &b"\r\nUser-Agent: tinyos\r\nConnection: close\r\n\r\n"[..]] {
+        if length + part.len() > request.len() {
+            pv::call(pv::OP_NET_CLOSE, handle as u64, 0, 0, 0);
+            return Err("request too long");
+        }
+        request[length..length + part.len()].copy_from_slice(part);
+        length += part.len();
+    }
+    if pv::call(pv::OP_NET_SEND, handle as u64, request.as_ptr() as u64, length as u64, 0) < 0 {
+        pv::call(pv::OP_NET_CLOSE, handle as u64, 0, 0, 0);
+        return Err("send failed");
+    }
+    let mut received = 0usize;
+    let mut idle = 0u32;
+    loop {
+        if received == out.len() {
+            pv::call(pv::OP_NET_CLOSE, handle as u64, 0, 0, 0);
+            return Err("response larger than buffer");
+        }
+        let count = pv::call(pv::OP_NET_RECV, handle as u64, out.as_mut_ptr().add(received) as u64, (out.len() - received) as u64, 0);
+        if count > 0 {
+            received += count as usize;
+            idle = 0;
+        } else if count == 0 {
+            idle += 1;
+            if idle > 1200 {
+                pv::call(pv::OP_NET_CLOSE, handle as u64, 0, 0, 0);
+                return Err("http timeout");
+            }
+        } else {
+            break;
+        }
+    }
+    pv::call(pv::OP_NET_CLOSE, handle as u64, 0, 0, 0);
+    parse_response(out, received)
 }

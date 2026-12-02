@@ -21,14 +21,24 @@ pub struct UserImage {
     pub stack_top: u64,
 }
 
+unsafe fn read_sector(sector: u64, out: *mut u8) -> bool {
+    if crate::pv::present() {
+        crate::pv::read_sector(sector, out)
+    } else {
+        virtio_blk::read_sector(sector, out)
+    }
+}
+
 pub unsafe fn load_from_disk() -> Option<UserImage> {
-    let device = pci::find_virtio_blk()?;
-    if !virtio_blk::init(&device) {
-        return None;
+    if !crate::pv::present() {
+        let device = pci::find_virtio_blk()?;
+        if !virtio_blk::init(&device) {
+            return None;
+        }
     }
 
     let mut header = [0u8; 512];
-    if !virtio_blk::read_sector(0, header.as_mut_ptr()) {
+    if !read_sector(0, header.as_mut_ptr()) {
         return None;
     }
     if &header[0..7] != b"TINYOS2" {
@@ -46,7 +56,7 @@ pub unsafe fn load_from_disk() -> Option<UserImage> {
     let mut offset = 0usize;
     let mut current = sector;
     while offset < size {
-        if !virtio_blk::read_sector(current, ELF_BUF.as_mut_ptr().add(offset)) {
+        if !read_sector(current, ELF_BUF.as_mut_ptr().add(offset)) {
             return None;
         }
         offset += 512;

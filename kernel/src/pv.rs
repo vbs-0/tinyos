@@ -1,0 +1,56 @@
+//! Paravirtual doorbell used when TinyOS runs under its own Windows emulator.
+//!
+//! The kernel fills a `Call` record in its own memory and writes the record's address to
+//! I/O port 0x600. The emulator executes the operation synchronously, writes the result
+//! into the record and resumes the guest. There are no queues, interrupts or PCI.
+
+use core::arch::asm;
+
+const DOORBELL: u16 = 0x600;
+
+pub const OP_BLK_READ: u32 = 1;
+pub const OP_NET_RESOLVE: u32 = 4;
+pub const OP_NET_CONNECT: u32 = 5;
+pub const OP_NET_SEND: u32 = 6;
+pub const OP_NET_RECV: u32 = 7;
+pub const OP_NET_CLOSE: u32 = 8;
+pub const OP_POWEROFF: u32 = 11;
+
+#[repr(C, align(64))]
+struct Call {
+    op: u32,
+    pad: u32,
+    result: i64,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+static mut CALL: Call = Call { op: 0, pad: 0, result: 0, a: 0, b: 0, c: 0, d: 0 };
+static mut PRESENT: bool = false;
+
+pub fn set_present(present: bool) {
+    unsafe { PRESENT = present }
+}
+
+pub fn present() -> bool {
+    unsafe { PRESENT }
+}
+
+/// Performs one operation and returns its signed result.
+pub unsafe fn call(op: u32, a: u64, b: u64, c: u64, d: u64) -> i64 {
+    let record = &raw mut CALL;
+    core::ptr::write_volatile(&raw mut (*record).op, op);
+    core::ptr::write_volatile(&raw mut (*record).result, 0);
+    core::ptr::write_volatile(&raw mut (*record).a, a);
+    core::ptr::write_volatile(&raw mut (*record).b, b);
+    core::ptr::write_volatile(&raw mut (*record).c, c);
+    core::ptr::write_volatile(&raw mut (*record).d, d);
+    asm!("out dx, eax", in("dx") DOORBELL, in("eax") record as u32, options(nostack, preserves_flags));
+    core::ptr::read_volatile(&raw const (*record).result)
+}
+
+pub unsafe fn read_sector(sector: u64, out: *mut u8) -> bool {
+    call(OP_BLK_READ, sector, 1, out as u64, 0) == 0
+}

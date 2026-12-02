@@ -198,6 +198,12 @@ pub unsafe fn refresh() {
     row(2, 4, TEXT, format_args!("PACKAGES   {}", crate::apk::package_count()));
 
     // Network.
+    if crate::net::is_host() {
+        row(3, 0, ACCENT, format_args!("LINK UP (HOST SOCKETS)"));
+        row(3, 1, TEXT, format_args!("EMULATOR NAT, NO NIC"));
+        row(3, 3, TEXT, format_args!("MIRROR DL-CDN.ALPINELINUX.ORG"));
+        return;
+    }
     match crate::net::ip() {
         Some(ip) => {
             row(3, 0, ACCENT, format_args!("LINK UP"));

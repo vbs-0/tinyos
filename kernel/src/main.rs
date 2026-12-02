@@ -1,4 +1,4 @@
-﻿#![no_std]
+#![no_std]
 #![no_main]
 
 use core::ffi::c_void;
@@ -22,6 +22,8 @@ mod uefi;
 mod virtio_blk;
 mod virtio_input;
 mod apk;
+mod direct;
+mod pv;
 mod exec;
 mod net;
 mod virtio_net;
@@ -31,6 +33,9 @@ mod virtio_net;
 #[export_name = "efi_main"]
 pub extern "efiapi" fn efi_main(image: EfiHandle, system_table: *mut uefi::SystemTable) -> usize {
     serial::init();
+    if system_table.is_null() {
+        return direct_boot(image as *const direct::BootInfo);
+    }
     serial::write_str("TinyOS kernel (UEFI)\n");
     let range = unsafe { uefi::image_range(image, system_table) };
     let gop = unsafe { uefi::gop(system_table) };
@@ -71,6 +76,46 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system_table: *mut uefi::Syste
             }
         }
         None => serial::write_str("memory: no map key; staying under firmware\n"),
+    }
+    serial::write_str("boot ok\n");
+    match unsafe { elf::load_from_disk() } {
+        Some(image) => unsafe {
+            syscall::init();
+            serial::write_str("elf: entering user program at ");
+            serial::write_hex(image.entry);
+            serial::write_str("\n");
+            syscall::enter(image.entry, image.stack_top);
+        },
+        None => serial::write_str("elf: load failed\n"),
+    }
+    halt()
+}
+
+fn direct_boot(info: *const direct::BootInfo) -> usize {
+    serial::write_str("TinyOS kernel (direct boot)\n");
+    let (map, gop, range, apic_hz) = match unsafe { direct::parse(info) } {
+        Some(parsed) => parsed,
+        None => {
+            serial::write_str("direct: bad boot info\n");
+            halt()
+        }
+    };
+    unsafe {
+        memory::init(&map, range.0, range.1);
+        paging::init(range.0, range.1);
+        gdt::init();
+        framebuffer::init(gop);
+        gui::init(gop);
+        interrupts::init();
+        apic::init();
+        apic::set_frequency(apic_hz);
+        core::arch::asm!("int3");
+        serial::write_str("int3 returned\n");
+        apic::start(100);
+        if pv::present() {
+            net::init_host();
+        }
+        memory::self_test();
     }
     serial::write_str("boot ok\n");
     match unsafe { elf::load_from_disk() } {

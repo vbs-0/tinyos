@@ -13,6 +13,11 @@ const PIT_HZ: u64 = 1_193_182;
 
 static mut APIC_BASE: u64 = 0;
 static mut TICKS: u64 = 0;
+static mut FREQUENCY_OVERRIDE: u64 = 0;
+
+pub unsafe fn set_frequency(hz: u64) {
+    FREQUENCY_OVERRIDE = hz;
+}
 
 unsafe fn rdmsr(msr: u32) -> u64 {
     let low: u32;
@@ -83,11 +88,13 @@ unsafe fn pit_wait_50ms() {
 pub unsafe fn start(hz: u32) {
     write(0x320, (1 << 16) | TIMER_VECTOR);
     write(0x380, 0xFFFF_FFFF);
-    pit_wait_50ms();
+    if FREQUENCY_OVERRIDE == 0 {
+        pit_wait_50ms();
+    }
 
     let remaining = read(0x390);
     let elapsed = 0xFFFF_FFFFu32.wrapping_sub(remaining) as u64;
-    let ticks_per_second = elapsed * 20; // measured over 50 ms
+    let ticks_per_second = if FREQUENCY_OVERRIDE != 0 { FREQUENCY_OVERRIDE } else { elapsed * 20 }; // measured over 50 ms
     let initial = (ticks_per_second / hz as u64) as u32;
 
     serial::write_str("apic: ");
