@@ -14,6 +14,9 @@ Updated: 2026-12-02
 * **M1 task 2 done:** bitmap frame allocator over the memory map.
   `frames free: 52656 (205 MiB)`; self-test `allocated 1000 frames, distinct=yes`,
   counters `52656/51656/52656`.
+* **M1 task 3 done (identity W^X):** own page tables, 4 GiB identity map with 2 MiB pages,
+  NX by default, kernel region executable. `paging: enabled, cr3=0xde23000`. Higher-half
+  relocation deferred to M2 (needs a relink for the small code model).
 * M1 plan: design doc §9 (8 tasks with files and acceptance).
 
 ## EGM Pipeline
@@ -49,8 +52,8 @@ Updated: 2026-12-02
 
 1. ~~Task 1: `ExitBootServices` after capturing the memory map.~~ done
 2. ~~Task 2: frame allocator from the memory descriptors.~~ done
-3. Task 3: higher-half page tables, W^X (next).
-4. Task 4: IDT + exception handlers.
+3. ~~Task 3: higher-half page tables, W^X (identity-mapped W^X done; higher-half deferred).~~
+4. Task 4: IDT + exception handlers (next).
 5. Task 5: APIC timer at 100 Hz.
 6. Task 6: console abstraction (serial + GOP).
 7. Task 7: virtio-mmio probe + virtio-blk, read block 0.

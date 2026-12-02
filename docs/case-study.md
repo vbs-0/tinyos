@@ -99,6 +99,24 @@ self-test: allocated 1000 frames, distinct=yes, free before/alloc/free: 52656/51
 The self-test proves three properties: allocation returns distinct frames, allocation
 decrements the free counter exactly, and freeing restores it exactly.
 
+### M1 task 3 — page tables and W^X (2026-12-02)
+
+Built PML4/PDPT/PD in `.bss`, identity-mapped 4 GiB with 2 MiB pages, set NX on every page
+except the 2 MiB region containing the kernel image, enabled `EFER.NXE`, and loaded CR3.
+
+Verified output:
+
+```
+paging: enabled, cr3=0xde23000, 4 GiB identity, NX default
+self-test: allocated 1000 frames, distinct=yes, free before/alloc/free: 52650/51650/52650
+```
+
+The allocator self-test passing after the CR3 switch proves the new tables map the kernel,
+its stack, the page tables themselves, and the pool memory used by the memory map.
+
+Deferred: higher-half relocation. The UEFI target uses the small code model and is linked
+at its load address, so a high-half alias needs a relink and a trampoline (M2).
+
 ## Verification commands
 
 ```

@@ -5,6 +5,7 @@ use core::ffi::c_void;
 use core::panic::PanicInfo;
 
 mod memory;
+mod paging;
 mod serial;
 mod uefi;
 
@@ -23,6 +24,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system_table: *mut uefi::Syste
                 serial::write_str("boot services exited\n");
                 unsafe {
                     memory::init(&map, range.0, range.1);
+                    paging::init(range.0, range.1);
                     memory::self_test();
                 }
             }

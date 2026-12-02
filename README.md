@@ -62,8 +62,8 @@ M0 done (UEFI boot, serial). M1 in progress:
 |---|---|
 | 1. ExitBootServices | done — `ExitBootServices: 0x0` |
 | 2. Frame allocator | done — 52,656 free frames (205 MiB), 1000-frame self-test |
-| 3. Page tables, W^X | next |
-| 4. IDT + exceptions | pending |
+| 3. Page tables, W^X | done — `paging: enabled, cr3=0xde23000` (identity W^X) |
+| 4. IDT + exceptions | next |
 | 5. APIC timer | pending |
 | 6. Console (serial + GOP) | pending |
 | 7. virtio-mmio + virtio-blk | pending |
@@ -78,6 +78,7 @@ memory map: 99 entries, 12803 MiB
 ExitBootServices: 0x0
 boot services exited
 frames free: 52656 (205 MiB)
+paging: enabled, cr3=0xde23000, 4 GiB identity, NX default
 self-test: allocated 1000 frames, distinct=yes, free before/alloc/free: 52656/51656/52656
 boot ok
 ```
