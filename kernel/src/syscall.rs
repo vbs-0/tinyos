@@ -12,6 +12,10 @@ global_asm!(include_str!("syscall.s"));
 
 pub const STACK_BYTES: usize = 128 * 1024;
 
+extern "C" {
+    pub static mut syscall_arg6: u64;
+}
+
 #[no_mangle]
 pub static mut syscall_stack_ptr: u64 = 0;
 pub static mut STACK_A: [u8; STACK_BYTES] = [0; STACK_BYTES];
@@ -154,11 +158,11 @@ unsafe fn sys_spawn(path_pointer: u64, argv_pointer: u64) -> u64 {
 }
 
 #[no_mangle]
-pub extern "sysv64" fn syscall_dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, _arg5: u64) -> u64 {
-    unsafe { dispatch(number, arg1, arg2, arg3, arg4) }
+pub extern "sysv64" fn syscall_dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> u64 {
+    unsafe { dispatch(number, arg1, arg2, arg3, arg4, arg5) }
 }
 
-unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> u64 {
+unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> u64 {
     crate::desktop::SYSCALLS += 1;
     crate::desktop::tick(false);
     let child = crate::exec::active();
@@ -252,7 +256,7 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> u
             None => (-9i64) as u64,
         },
         8 => fs::lseek(arg1 as usize, arg2 as i64, arg3) as u64,
-        9 => crate::exec::sys_mmap(arg1, arg2, arg3, arg4) as u64,
+        9 => crate::exec::sys_mmap(arg1, arg2, arg3, arg4, arg5, crate::syscall::syscall_arg6) as u64,
         10 | 13 | 14 | 131 | 273 | 24 => 0,
         11 => crate::exec::sys_munmap(arg1, arg2) as u64,
         12 => crate::exec::sys_brk(arg1),
@@ -272,7 +276,23 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> u
             2
         }
         89 => (-22i64) as u64,
-        102 | 104 | 107 | 108 => 0,
+        72 | 102 | 104 | 107 | 108 => 0,
+        137 => {
+            let base = arg2 as *mut u8;
+            core::ptr::write_bytes(base, 0, 88);
+            let free = (crate::fs::arena_free() / 4096) as u64;
+            let total = (16 * 1024 * 1024 / 4096) as u64;
+            core::ptr::write_unaligned(base as *mut u64, 4096);
+            core::ptr::write_unaligned(base.add(8) as *mut u64, 4096);
+            core::ptr::write_unaligned(base.add(16) as *mut u64, total);
+            core::ptr::write_unaligned(base.add(24) as *mut u64, free);
+            core::ptr::write_unaligned(base.add(32) as *mut u64, free);
+            core::ptr::write_unaligned(base.add(40) as *mut u64, 512);
+            core::ptr::write_unaligned(base.add(48) as *mut u64, 256);
+            core::ptr::write_unaligned(base.add(56) as *mut u64, 256);
+            core::ptr::write_unaligned(base.add(80) as *mut u64, 255);
+            0
+        }
         99 => {
             let base = arg1 as *mut u8;
             core::ptr::write_bytes(base, 0, 112);

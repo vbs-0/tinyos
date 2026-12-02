@@ -79,6 +79,8 @@ syscall_entry:
     mov 72(%rsp), %rcx
     mov 48(%rsp), %r8
     mov 64(%rsp), %r9
+    mov 56(%rsp), %rax
+    mov %rax, syscall_arg6(%rip)
 
     call syscall_dispatch
     mov %rax, syscall_result(%rip)
@@ -101,6 +103,10 @@ syscall_entry:
     iretq
 
 .section .bss
+.align 16
+.global syscall_arg6
+syscall_arg6:
+    .quad 0
 .align 16
 child_parent_rsp:
     .quad 0

@@ -756,3 +756,33 @@ Mem:         259496       54176      205320           0           0      205288
 
 `uptime` still reports 0 minutes because it uses a different call, and `df` needs `statvfs`; both are
 noted as open.
+
+## Dynamic executables and package dependencies
+
+`pkg install nano` now installs what nano needs. The index's `D:` list is walked and every `so:`
+dependency is matched against the `p:` provides list of other packages, recursively:
+
+```
+apk: musl 415466 bytes        -> /lib/libc.musl-x86_64.so.1 (+ ld-musl symlink)
+apk: libncursesw 159438 bytes -> /lib/libncursesw.so.6
+apk: nano 163635 bytes        -> /usr/bin/nano
+```
+
+Four things had to work for a dynamic binary:
+
+1. **Symlinks.** Tar type `2`/`1` entries became overlay links; `fs::resolve` normalizes a path and
+   follows up to eight hops, so `/lib/ld-musl-x86_64.so.1` reaches the real library.
+2. **Path normalization.** Two bugs here: dropping the leading `/` made absolute paths relative, and
+   a naive separator produced `//usr`. Both were caught by `ls /usr/bin` failing right after install.
+3. **PT_INTERP.** `exec` maps the interpreter at `0x45_0000_0000` and starts it, with `AT_BASE` set to
+   that base and `AT_ENTRY` to the program's own entry (not the interpreter's — that mistake made the
+   loader dereference address `0xab`).
+4. **File-backed mmap.** musl maps each library from its file descriptor. The kernel now copies file
+   contents into the mapping, and the sixth syscall argument (the file offset) is passed through a
+   saved register.
+
+```
+tinyos> nano --version
+ GNU nano, version 9.3
+ (C) 2026 the Free Software Foundation and various contributors
+```

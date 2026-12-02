@@ -255,17 +255,23 @@ fn run_program(path: &[u8], words: &[&[u8]]) {
 
 fn external(command: &[u8], argument: &[u8]) -> bool {
     let mut path = [0u8; 64];
-    let prefix = b"/bin/";
-    if command.len() + prefix.len() >= 64 {
-        return false;
+    let mut found: Option<usize> = None;
+    for prefix in [&b"/bin/"[..], b"/usr/bin/"] {
+        if command.len() + prefix.len() >= 64 {
+            continue;
+        }
+        path[..prefix.len()].copy_from_slice(prefix);
+        path[prefix.len()..prefix.len() + command.len()].copy_from_slice(command);
+        if exists(&path[..prefix.len() + command.len()]) {
+            found = Some(prefix.len() + command.len());
+            break;
+        }
     }
-    path[..prefix.len()].copy_from_slice(prefix);
-    path[prefix.len()..prefix.len() + command.len()].copy_from_slice(command);
-    let path = &path[..prefix.len() + command.len()];
+    let path = &path[..found.unwrap_or(0)];
 
     let mut words: [&[u8]; 16] = [&[]; 16];
     let mut count = 0usize;
-    let direct = exists(path);
+    let direct = found.is_some();
     let busybox = b"/bin/busybox.static";
     if !direct && !exists(busybox) {
         return false;

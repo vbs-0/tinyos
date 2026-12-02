@@ -98,6 +98,8 @@ $emuChecks = [ordered]@{
     'emu busybox exec'     = 'hello from the emulator'
     'emu proc meminfo'     = 'MemTotal: '
     'emu proc version'     = 'Linux version 6.0.0-tinyos'
+    'emu dependencies'     = 'apk: libncursesw'
+    'emu dynamic exec'     = 'GNU nano, version'
 }
 foreach ($name in $emuChecks.Keys) {
     if ($emuLog.Contains($emuChecks[$name])) {

@@ -295,45 +295,113 @@ unsafe fn extract(tar: &[u8], owner: &str) -> Result<(usize, usize, usize), i64>
                 crate::fs::overlay_mkdirs(text)?;
                 crate::fs::overlay_add(text, "", b"", true)?;
             }
+            b'2' | b'1' => {
+                let target_end = header[157..257].iter().position(|b| *b == 0).unwrap_or(100);
+                let target = &header[157..157 + target_end];
+                if target.is_empty() {
+                    skipped += 1;
+                } else {
+                    crate::fs::overlay_mkdirs(text)?;
+                    crate::fs::overlay_add_link(text, owner, target)?;
+                    skipped += 1;
+                }
+            }
             _ => skipped += 1,
         }
     }
     Ok((files, bytes, skipped))
 }
 
-/// Installs an Alpine package: download, SHA-1 verify the control segment, extract data.
-pub unsafe fn install(name: &str) -> i64 {
+unsafe fn index_slice() -> &'static [u8] {
     let (start, end) = INDEX_RANGE;
     if end <= start {
-        serial::write_str("apk: no index loaded; run pkg update\n");
-        return -2;
+        return &[];
     }
-    let index = &core::slice::from_raw_parts((&raw const INDEX) as *const u8, INDEX_SIZE)[start..end];
-    let mut found: Option<&[u8]> = None;
+    &core::slice::from_raw_parts((&raw const INDEX) as *const u8, INDEX_SIZE)[start..end]
+}
+
+unsafe fn find_record<'a>(index: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     let mut offset = 0usize;
     while offset < index.len() {
         let rest = &index[offset..];
         let record_len = rest.windows(2).position(|w| w == b"\n\n").map_or(rest.len(), |p| p + 1);
         let record = &rest[..record_len];
         offset += record_len + 1;
-        if field(record, b'P') == name.as_bytes() {
-            found = Some(record);
-            break;
+        if field(record, b'P') == name {
+            return Some(record);
         }
     }
-    let record = match found {
+    None
+}
+
+/// Finds the package that provides `token` (an index `p:` entry, optionally versioned).
+unsafe fn find_provider<'a>(index: &'a [u8], token: &[u8]) -> Option<&'a [u8]> {
+    let mut offset = 0usize;
+    while offset < index.len() {
+        let rest = &index[offset..];
+        let record_len = rest.windows(2).position(|w| w == b"\n\n").map_or(rest.len(), |p| p + 1);
+        let record = &rest[..record_len];
+        offset += record_len + 1;
+        for provide in field(record, b'p').split(|b| *b == b' ') {
+            if provide.is_empty() {
+                continue;
+            }
+            let base = provide.split(|b| *b == b'=').next().unwrap_or(provide);
+            if base == token {
+                return Some(record);
+            }
+        }
+    }
+    None
+}
+
+/// Installs `name` and every `so:` dependency the index says it needs.
+pub unsafe fn install(name: &str) -> i64 {
+    let index = index_slice();
+    if index.is_empty() {
+        serial::write_str("apk: no index loaded; run pkg update\n");
+        return -2;
+    }
+    let mut visiting = [false; 32];
+    install_tree(index, name, 0, &mut visiting)
+}
+
+unsafe fn install_tree(index: &[u8], name: &str, depth: usize, visiting: &mut [bool; 32]) -> i64 {
+    if depth > 5 || crate::fs::overlay_has_owner(name) {
+        return 0;
+    }
+    let record = match find_record(index, name.as_bytes()) {
         Some(record) => record,
         None => return -2,
     };
+    if let Some(slot) = visiting.iter().position(|v| !*v) {
+        visiting[slot] = true;
+        for dependency in field(record, b'D').split(|b| *b == b' ') {
+            if dependency.is_empty() || dependency[0] == b'!' || dependency.starts_with(b"cmd:") {
+                continue;
+            }
+            if let Some(provider) = find_provider(index, dependency) {
+                let provider_name = field(provider, b'P');
+                if provider_name != name.as_bytes() {
+                    if let Ok(provider_name) = core::str::from_utf8(provider_name) {
+                        let code = install_tree(index, provider_name, depth + 1, visiting);
+                        if code < 0 && code != -74 {
+                            visiting[slot] = false;
+                            return code;
+                        }
+                    }
+                }
+            }
+        }
+        visiting[slot] = false;
+    }
+    install_one(name, record)
+}
+
+/// Downloads, verifies and extracts one package record.
+unsafe fn install_one(name: &str, record: &[u8]) -> i64 {
     let version = field(record, b'V');
     let checksum = field(record, b'C');
-    let dependencies = field(record, b'D');
-    if !dependencies.is_empty() {
-        serial::write_str("apk: dependencies not installed: ");
-        serial::write_str(core::str::from_utf8(dependencies).unwrap_or("?"));
-        serial::write_str("\n");
-    }
-
     let mut url = [0u8; 200];
     let mut length = 0usize;
     for part in [&b"/alpine/latest-stable/main/x86_64/"[..], name.as_bytes(), b"-", version, b".apk"] {
@@ -358,7 +426,9 @@ pub unsafe fn install(name: &str) -> i64 {
         serial::write_str("apk: mirror returned an error status\n");
         return -5;
     }
-    serial::write_str("apk: downloaded ");
+    serial::write_str("apk: ");
+    serial::write_str(name);
+    serial::write_str(" ");
     serial::write_dec(size as u64);
     serial::write_str(" bytes\n");
 
@@ -386,7 +456,6 @@ pub unsafe fn install(name: &str) -> i64 {
                 return -74;
             }
             verified = true;
-            serial::write_str("apk: control sha1 verified\n");
         } else if tar.first().map_or(false, |b| *b != 0) && !tar[..tar.len().min(1024)].windows(6).any(|w| w == b".SIGN.") {
             if !verified {
                 serial::write_str("apk: data before verified control segment\n");
@@ -413,18 +482,9 @@ pub unsafe fn install(name: &str) -> i64 {
     }
     if installed { 0 } else { -22 }
 }
-
-
-
-
-
 /// Calls `visit(name, version, description)` for each package whose name contains `term`.
 pub unsafe fn for_each_match(term: &[u8], mut visit: impl FnMut(&[u8], &[u8], &[u8])) {
-    let (start, end) = INDEX_RANGE;
-    if end <= start {
-        return;
-    }
-    let index = &core::slice::from_raw_parts((&raw const INDEX) as *const u8, INDEX_SIZE)[start..end];
+    let index = index_slice();
     let mut offset = 0usize;
     while offset < index.len() {
         let rest = &index[offset..];

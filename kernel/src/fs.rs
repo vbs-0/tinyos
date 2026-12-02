@@ -49,6 +49,7 @@ static PACKAGES: &[Package] = &[
 struct OverlayEntry {
     used: bool,
     is_dir: bool,
+    link: bool,
     path: &'static str,
     owner: &'static str,
     data: &'static [u8],
@@ -57,6 +58,7 @@ struct OverlayEntry {
 const EMPTY_OVERLAY: OverlayEntry = OverlayEntry {
     used: false,
     is_dir: false,
+    link: false,
     path: "",
     owner: "",
     data: b"",
@@ -105,8 +107,94 @@ pub unsafe fn overlay_add(path: &str, owner: &str, data: &[u8], is_dir: bool) ->
     let owner = arena_str(owner).ok_or(-28i64)?;
     let stored = arena_alloc(data.len()).ok_or(-28i64)?;
     stored.copy_from_slice(data);
-    OVERLAY[slot] = OverlayEntry { used: true, is_dir, path, owner, data: stored };
+    OVERLAY[slot] = OverlayEntry { used: true, is_dir, link: false, path, owner, data: stored };
     Ok(())
+}
+
+/// Adds a symlink entry; the target is kept as the entry's data.
+pub unsafe fn overlay_add_link(path: &str, owner: &str, target: &[u8]) -> Result<(), i64> {
+    let slot = match overlay_find(path) {
+        Some(slot) => slot,
+        None => (0..OVERLAY_SLOTS).find(|&slot| !OVERLAY[slot].used).ok_or(-28i64)?,
+    };
+    let path = arena_str(path).ok_or(-28i64)?;
+    let owner = arena_str(owner).ok_or(-28i64)?;
+    let stored = arena_alloc(target.len()).ok_or(-28i64)?;
+    stored.copy_from_slice(target);
+    OVERLAY[slot] = OverlayEntry { used: true, is_dir: false, link: true, path, owner, data: stored };
+    Ok(())
+}
+
+fn normalize(path: &str, out: &mut [u8; 128]) -> Option<usize> {
+    let mut used = 0usize;
+    if path.starts_with('/') {
+        out[0] = b'/';
+        used = 1;
+    }
+    for part in path.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            while used > 0 && out[used - 1] != b'/' {
+                used -= 1;
+            }
+            if used > 0 {
+                used -= 1;
+            }
+            continue;
+        }
+        if used > 0 && out[used - 1] != b'/' {
+            out[used] = b'/';
+            used += 1;
+        }
+        if used + part.len() > out.len() {
+            return None;
+        }
+        out[used..used + part.len()].copy_from_slice(part.as_bytes());
+        used += part.len();
+    }
+    Some(used)
+}
+
+/// Resolves `path`, following symlinks (up to eight hops).
+unsafe fn resolve(path: &str) -> Option<(u8, usize, bool)> {
+    let mut current = [0u8; 128];
+    let mut length = normalize(path, &mut current)?;
+    if length == 0 {
+        current[0] = b'/';
+        length = 1;
+    }
+    let mut hops = 0;
+    loop {
+        let text = core::str::from_utf8(&current[..length]).ok()?;
+        let (kind, index, is_dir) = find(text)?;
+        if kind != 1 || !OVERLAY[index].link {
+            return Some((kind, index, is_dir));
+        }
+        hops += 1;
+        if hops > 8 {
+            return None;
+        }
+        let target = OVERLAY[index].data;
+        let mut combined = [0u8; 128];
+        let mut used = 0usize;
+        if !target.starts_with(b"/") {
+            let mut cut = length;
+            while cut > 0 && current[cut - 1] != b'/' {
+                cut -= 1;
+            }
+            used = cut;
+        }
+        combined[..used].copy_from_slice(&current[..used]);
+        let target = core::str::from_utf8(target).ok()?;
+        if target.len() > 128 - used {
+            return None;
+        }
+        combined[used..used + target.len()].copy_from_slice(target.as_bytes());
+        let joined = core::str::from_utf8(&combined[..used + target.len()]).ok()?;
+        length = normalize(joined, &mut current)?;
+    }
 }
 
 /// Creates every missing ancestor directory of `path` (owner "", never removed by pkg remove).
@@ -237,7 +325,7 @@ unsafe fn data_of(kind: u8, index: usize) -> &'static [u8] {
 }
 
 pub unsafe fn open(path: &str) -> i64 {
-    let (kind, index, is_dir) = match find(path) {
+    let (kind, index, is_dir) = match resolve(path) {
         Some(found) => found,
         None => return -2,
     };
@@ -446,7 +534,7 @@ pub unsafe fn package_remove(name: &str) -> i64 {
 
 /// Returns the bytes of a regular file (base or overlay).
 pub unsafe fn file_data(path: &str) -> Option<&'static [u8]> {
-    match find(path)? {
+    match resolve(path)? {
         (_, _, true) => None,
         (kind, index, false) => Some(data_of(kind, index)),
     }
@@ -454,7 +542,7 @@ pub unsafe fn file_data(path: &str) -> Option<&'static [u8]> {
 
 /// Returns (st_mode, size) for a path.
 pub unsafe fn stat_path(path: &str) -> Option<(u32, u64)> {
-    let (kind, index, is_dir) = find(path)?;
+    let (kind, index, is_dir) = resolve(path)?;
     Some(if is_dir { (0o040755, 0) } else { (0o100755, data_of(kind, index).len() as u64) })
 }
 
@@ -467,6 +555,13 @@ pub unsafe fn stat_fd(fd: usize) -> Option<(u32, u64)> {
     }
     let file = FDS[fd];
     Some(if file.is_dir { (0o040755, 0) } else { (0o100755, data_of(file.kind, file.index).len() as u64) })
+}
+
+pub unsafe fn fd_data(fd: usize) -> Option<&'static [u8]> {
+    if fd < 3 || fd >= FDS.len() || !FDS[fd].used || FDS[fd].is_dir {
+        return None;
+    }
+    Some(data_of(FDS[fd].kind, FDS[fd].index))
 }
 
 pub unsafe fn lseek(fd: usize, offset: i64, whence: u64) -> i64 {

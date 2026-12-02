@@ -22,10 +22,12 @@ const BRK_BASE: u64 = 0x41_0000_0000;
 const BRK_LIMIT: u64 = 64 * 1024 * 1024;
 const MMAP_BASE: u64 = 0x42_0000_0000;
 const STACK_TOP: u64 = 0x43_0000_0000;
+const INTERP_BASE: u64 = 0x45_0000_0000;
 const STACK_PAGES: u64 = 128;
 
 static mut ACTIVE: bool = false;
 static mut LOAD_PAGES: u64 = 0;
+static mut INTERP_PAGES: u64 = 0;
 static mut BRK_CUR: u64 = BRK_BASE;
 static mut BRK_MAPPED: u64 = BRK_BASE;
 static mut MMAP_NEXT: u64 = MMAP_BASE;
@@ -83,24 +85,23 @@ unsafe fn map_range(vaddr: u64, length: u64, writable: bool, executable: bool) -
 
 struct Loaded {
     entry: u64,
+    main_entry: u64,
     phdr: u64,
     phnum: u64,
     pages: u64,
+    interp: u64,
+    interp_pages: u64,
 }
 
-unsafe fn load(elf: &[u8]) -> Result<Loaded, i64> {
-    if elf.len() < 64 || &elf[0..4] != b"\x7fELF" || elf[4] != 2 {
-        return Err(-8);
-    }
-    if rd16(elf, 0x10) != 3 || rd16(elf, 0x12) != 62 {
-        serial::write_str("exec: only static-PIE x86_64 ELF is supported\n");
+/// Maps one ET_DYN image at `base` and returns (entry, phdr, phnum, pages).
+unsafe fn map_image(elf: &[u8], base: u64) -> Result<(u64, u64, u64, u64), i64> {
+    if elf.len() < 64 || &elf[0..4] != b"\x7fELF" || elf[4] != 2 || rd16(elf, 0x10) != 3 {
         return Err(-8);
     }
     let entry = rd64(elf, 0x18);
     let phoff = rd64(elf, 0x20) as usize;
     let phentsize = rd16(elf, 0x36) as usize;
     let phnum = rd16(elf, 0x38) as usize;
-
     let mut highest = 0u64;
     let mut phdr_vaddr = 0u64;
     let mut index = 0usize;
@@ -109,7 +110,7 @@ unsafe fn load(elf: &[u8]) -> Result<Loaded, i64> {
         if rd32(elf, ph) == 1 {
             let flags = rd32(elf, ph + 4);
             let offset = rd64(elf, ph + 8);
-            let vaddr = rd64(elf, ph + 16) + LOAD_BASE;
+            let vaddr = rd64(elf, ph + 16) + base;
             let filesz = rd64(elf, ph + 32);
             let memsz = rd64(elf, ph + 40);
             if !map_range(vaddr, memsz, true, flags & 1 != 0) {
@@ -127,7 +128,7 @@ unsafe fn load(elf: &[u8]) -> Result<Loaded, i64> {
     while index < phnum {
         let ph = phoff + index * phentsize;
         if rd32(elf, ph) == 1 && rd32(elf, ph + 4) & 2 == 0 {
-            let vaddr = rd64(elf, ph + 16) + LOAD_BASE;
+            let vaddr = rd64(elf, ph + 16) + base;
             let memsz = rd64(elf, ph + 40);
             let mut page = vaddr & !0xFFF;
             while page < vaddr + memsz {
@@ -139,29 +140,58 @@ unsafe fn load(elf: &[u8]) -> Result<Loaded, i64> {
         }
         index += 1;
     }
-    index = 0;
-    while index < phnum {
-        let ph = phoff + index * phentsize;
-        if rd32(elf, ph) == 1 && rd32(elf, ph + 4) & 2 != 0 {
-            let vaddr = rd64(elf, ph + 16) + LOAD_BASE;
-            let memsz = rd64(elf, ph + 40);
-            let mut page = vaddr & !0xFFF;
-            while page < vaddr + memsz {
-                if let Some(entry) = paging::leaf_pte(page) {
-                    paging::allow(entry, true, false);
-                }
-                page += 4096;
-            }
-        }
-        index += 1;
-    }
     paging::flush();
-    Ok(Loaded {
-        entry: entry + LOAD_BASE,
-        phdr: phdr_vaddr,
-        phnum: phnum as u64,
-        pages: (highest - LOAD_BASE) / 4096,
-    })
+    Ok((entry + base, phdr_vaddr, phnum as u64, (highest - base) / 4096))
+}
+
+unsafe fn load(elf: &[u8]) -> Result<Loaded, i64> {
+    if elf.len() < 64 || &elf[0..4] != b"\x7fELF" || elf[4] != 2 {
+        return Err(-8);
+    }
+    if rd16(elf, 0x10) != 3 || rd16(elf, 0x12) != 62 {
+        serial::write_str("exec: only x86_64 ELF is supported\n");
+        return Err(-8);
+    }
+    let (entry, phdr, phnum, pages) = map_image(elf, LOAD_BASE)?;
+
+    // PT_INTERP: a dynamic executable needs its loader mapped as well.
+    let phoff = rd64(elf, 0x20) as usize;
+    let phentsize = rd16(elf, 0x36) as usize;
+    let count = rd16(elf, 0x38) as usize;
+    let mut interp = 0u64;
+    let mut interp_pages = 0u64;
+    let mut final_entry = entry;
+    for index in 0..count {
+        let ph = phoff + index * phentsize;
+        if rd32(elf, ph) == 3 {
+            let offset = rd64(elf, ph + 8) as usize;
+            let size = rd64(elf, ph + 32) as usize;
+            let path = core::str::from_utf8(&elf[offset..offset + size.saturating_sub(1)]).unwrap_or("");
+            serial::write_str("exec: interpreter ");
+            serial::write_str(path);
+            serial::write_str("\n");
+            let loader = match crate::fs::file_data(path) {
+                Some(loader) => loader,
+                None => {
+                    serial::write_str("exec: interpreter missing\n");
+                    return Err(-2);
+                }
+            };
+            let (loader_entry, _, _, loader_pages) = map_image(loader, INTERP_BASE)?;
+            interp = INTERP_BASE;
+            interp_pages = loader_pages;
+            final_entry = loader_entry;
+        }
+    }
+
+    serial::write_str("exec: entry=");
+    serial::write_hex(final_entry);
+    serial::write_str(" phdr=");
+    serial::write_hex(phdr);
+    serial::write_str(" base=");
+    serial::write_hex(interp);
+    serial::write_str("\n");
+    Ok(Loaded { entry: final_entry, main_entry: entry, phdr, phnum, pages, interp, interp_pages })
 }
 
 unsafe fn push_bytes(sp: &mut u64, bytes: &[u8]) -> u64 {
@@ -199,9 +229,9 @@ unsafe fn build_stack(loaded: &Loaded, args: &[&[u8]]) -> Result<u64, i64> {
         (4, 56),
         (5, loaded.phnum),
         (6, 4096),
-        (7, 0),
+        (7, loaded.interp),
         (8, 0),
-        (9, loaded.entry),
+        (9, loaded.main_entry),
         (11, 0),
         (12, 0),
         (13, 0),
@@ -255,6 +285,7 @@ pub unsafe fn run(elf: &[u8], args: &[&[u8]]) -> i64 {
     let result = match load(elf) {
         Ok(loaded) => {
             LOAD_PAGES = loaded.pages;
+            INTERP_PAGES = loaded.interp_pages;
             match build_stack(&loaded, args) {
                 Ok(sp) => {
                     ACTIVE = true;
@@ -271,6 +302,7 @@ pub unsafe fn run(elf: &[u8], args: &[&[u8]]) -> i64 {
     };
 
     paging::unmap_free(LOAD_BASE, LOAD_PAGES);
+    paging::unmap_free(INTERP_BASE, INTERP_PAGES);
     paging::unmap_free(BRK_BASE, (BRK_MAPPED - BRK_BASE) / 4096);
     paging::unmap_free(MMAP_BASE, (MMAP_NEXT - MMAP_BASE) / 4096);
     paging::unmap_free(STACK_TOP - STACK_PAGES * 4096, STACK_PAGES);
@@ -301,9 +333,9 @@ pub unsafe fn sys_brk(request: u64) -> u64 {
     request
 }
 
-pub unsafe fn sys_mmap(address: u64, length: u64, prot: u64, flags: u64) -> i64 {
-    if flags & 0x20 == 0 || length == 0 {
-        return -19;
+pub unsafe fn sys_mmap(address: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> i64 {
+    if length == 0 {
+        return -22;
     }
     let size = (length + 0xFFF) & !0xFFF;
     let base = if flags & 0x10 != 0 && address >= MMAP_BASE && address < STACK_TOP {
@@ -315,6 +347,15 @@ pub unsafe fn sys_mmap(address: u64, length: u64, prot: u64, flags: u64) -> i64 
     };
     if !map_range(base, size, true, prot & 4 != 0) {
         return -12;
+    }
+    if flags & 0x20 == 0 {
+        if let Some(data) = crate::fs::fd_data(fd as usize) {
+            let start = offset as usize;
+            if start < data.len() {
+                let count = (data.len() - start).min(size as usize);
+                core::ptr::copy_nonoverlapping(data.as_ptr().add(start), base as *mut u8, count);
+            }
+        }
     }
     base as i64
 }
