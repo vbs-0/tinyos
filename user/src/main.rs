@@ -4,6 +4,8 @@
 use core::arch::asm;
 use core::panic::PanicInfo;
 
+const AT_FDCWD: u64 = (-100i64) as u64;
+
 fn syscall3(number: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
     let result: u64;
     unsafe {
@@ -29,6 +31,71 @@ fn read_line(buffer: &mut [u8]) -> usize {
     syscall3(0, 0, buffer.as_mut_ptr() as u64, buffer.len() as u64) as usize
 }
 
+fn open(path: &[u8]) -> i64 {
+    let mut buffer = [0u8; 128];
+    let length = path.len().min(127);
+    buffer[..length].copy_from_slice(&path[..length]);
+    syscall3(257, AT_FDCWD, buffer.as_ptr() as u64, 0) as i64
+}
+
+fn close(fd: u64) {
+    syscall3(3, fd, 0, 0);
+}
+
+fn list_dir(path: &[u8]) {
+    let fd = open(path);
+    if fd < 0 {
+        write(b"ls: no such directory\n");
+        return;
+    }
+    let mut buffer = [0u8; 512];
+    loop {
+        let count = syscall3(217, fd as u64, buffer.as_mut_ptr() as u64, buffer.len() as u64) as i64;
+        if count <= 0 {
+            break;
+        }
+        let mut offset = 0usize;
+        while offset < count as usize {
+            let record_length =
+                u16::from_le_bytes([buffer[offset + 16], buffer[offset + 17]]) as usize;
+            let name_start = offset + 19;
+            let mut name_end = name_start;
+            while buffer[name_end] != 0 {
+                name_end += 1;
+            }
+            write(&buffer[name_start..name_end]);
+            write(b"\n");
+            offset += record_length;
+        }
+    }
+    close(fd as u64);
+}
+
+fn cat(path: &[u8]) {
+    let fd = open(path);
+    if fd < 0 {
+        write(b"cat: no such file\n");
+        return;
+    }
+    let mut buffer = [0u8; 256];
+    loop {
+        let count = syscall3(0, fd as u64, buffer.as_mut_ptr() as u64, buffer.len() as u64) as i64;
+        if count <= 0 {
+            break;
+        }
+        write(&buffer[..count as usize]);
+    }
+    close(fd as u64);
+}
+
+fn ps() {
+    let mut buffer = [0u8; 256];
+    let count = syscall3(500, buffer.as_mut_ptr() as u64, buffer.len() as u64, 0) as i64;
+    if count > 0 {
+        write(&buffer[..count as usize]);
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut buffer = [0u8; 128];
@@ -48,12 +115,29 @@ pub extern "C" fn _start() -> ! {
             line
         };
 
-        if trimmed == b"exit" {
+        let (command, argument) = match trimmed.iter().position(|&byte| byte == b' ') {
+            Some(position) => (&trimmed[..position], &trimmed[position + 1..]),
+            None => (trimmed, &b""[..]),
+        };
+
+        if command == b"exit" {
             write(b"[bye]\n");
             break;
         }
-        if trimmed == b"help" {
-            write(b"[help] commands: help, exit\n");
+        if command == b"help" {
+            write(b"[help] ls, cat <file>, ps, help, exit\n");
+            continue;
+        }
+        if command == b"ls" {
+            list_dir(if argument.is_empty() { b"/" } else { argument });
+            continue;
+        }
+        if command == b"cat" {
+            cat(argument);
+            continue;
+        }
+        if command == b"ps" {
+            ps();
             continue;
         }
 

@@ -294,6 +294,32 @@ writes worked. Cause: the kernel's Rust syscall dispatcher clobbers caller-saved
 across the first write, so the next write used a garbage pointer. Fix: the entry stub now
 saves and restores every register around `syscall_dispatch`.
 
+### M2 step 5 — ramfs and shell applets (2026-12-02)
+
+Added a read-only ramfs (`/`, `/README`, `/etc/motd`, `/bin`) with an fd table, plus
+syscalls `openat` (257), `close` (3), `getdents64` (217) and `getprocs` (500). The shell
+gained `ls`, `cat <file>` and `ps`.
+
+Verified:
+
+```
+tinyos> ls
+README
+etc
+bin
+tinyos> cat /README
+TinyOS ramfs
+Every file here is read-only for now.
+tinyos> ps
+  PID  STATE  NAME
+    1  run    sh
+```
+
+Failure on the way: `ps` jumped to RIP 0. Cause: the user ELF was `ET_DYN` (PIE) with
+`R_X86_64_RELATIVE` relocations, and the loader does not apply relocations. Fix: build the
+user program with `-C relocation-model=static -C link-arg=-no-pie`; it is now `ET_EXEC`
+with zero relocation sections.
+
 ## Verification commands
 
 ```

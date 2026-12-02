@@ -7,6 +7,7 @@ use core::panic::PanicInfo;
 mod apic;
 mod elf;
 mod framebuffer;
+mod fs;
 mod gdt;
 mod interrupts;
 mod memory;

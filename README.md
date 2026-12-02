@@ -100,14 +100,20 @@ ring3: entering user mode
 hello from ring 3
 ring3: exit syscall
 
-# M2: ELF from disk
-elf: 9496 bytes from sector 1
+# M2: ELF from disk + shell
+elf: 9360 bytes from sector 1
 elf: entering user program at 0x400000
 TinyOS user shell
-tinyos> help
-[help] commands: help, exit
-tinyos> hello world
-[cmd:hello world]
+tinyos> ls
+README
+etc
+bin
+tinyos> cat /README
+TinyOS ramfs
+Every file here is read-only for now.
+tinyos> ps
+  PID  STATE  NAME
+    1  run    sh
 tinyos> exit
 [bye]
 ring3: exit syscall

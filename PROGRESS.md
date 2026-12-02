@@ -73,16 +73,11 @@ Updated: 2026-12-02
 
 ## M2 Next
 
-1. ~~GDT + TSS (kernel/user segments, RSP0).~~ done: `gdt: loaded, tss rsp0=0xddee060`.
-2. ~~Syscall table (Linux numbers) + `syscall` entry stub + ring-3 test.~~ done:
-   `hello from ring 3` / `ring3: exit syscall`.
-3. ~~ELF64 loader + per-process page tables (replaces the temporary user-bit region).~~
-   done: ELF from disk mapped with 4 KiB user pages, own stack, ring-3 entry.
-   `user elf: hello from 0x400000`.
-4. ~~`init` as PID 1, `sh`, coreutils subset.~~ interactive shell done:
-   prompt, read/write/exit syscalls, register-preserving syscall ABI.
-   Next: VFS + process table so `ls`, `cat`, `ps` can exist.
-5. Test: shell runs `ls`, `cat`, `ps` on the real kernel.
+1. ~~GDT + TSS~~ done.
+2. ~~Syscall table + ring-3 test~~ done.
+3. ~~ELF64 loader + user mappings~~ done.
+4. ~~Interactive shell + ramfs applets~~ done: `ls`, `cat`, `ps`, `help`, `exit`.
+5. **M2 complete.** Next: M3 package client (local repo snapshot first, then network).
 
 ## Verified Commands
 

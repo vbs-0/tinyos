@@ -5,9 +5,26 @@
 
 use core::arch::{asm, global_asm};
 
+use crate::fs;
 use crate::serial;
 
 global_asm!(include_str!("syscall.s"));
+
+static mut PATH_BUFFER: [u8; 128] = [0; 128];
+
+unsafe fn read_path(pointer: *const u8) -> Option<&'static str> {
+    let mut length = 0usize;
+    while length < 127 {
+        let byte = core::ptr::read_volatile(pointer.add(length));
+        PATH_BUFFER[length] = byte;
+        if byte == 0 {
+            break;
+        }
+        length += 1;
+    }
+    PATH_BUFFER[length] = 0;
+    core::str::from_utf8(&PATH_BUFFER[..length]).ok()
+}
 
 const EFER: u32 = 0xC000_0080;
 const STAR: u32 = 0xC000_0081;
@@ -56,27 +73,28 @@ pub unsafe fn enter(entry: u64, stack_top: u64) {
 pub extern "sysv64" fn syscall_dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
     match number {
         0 => {
-            // read(0, buf, len): blocking serial input, echoes bytes.
-            if arg1 != 0 {
-                return (-9i64) as u64; // EBADF
-            }
-            let buffer = arg2 as *mut u8;
-            let length = arg3 as usize;
-            let mut count = 0usize;
-            while count < length {
-                match serial::read_byte() {
-                    Some(byte) => {
-                        unsafe { core::ptr::write_volatile(buffer.add(count), byte) };
-                        serial::write_byte(byte);
-                        count += 1;
-                        if byte == b'\n' {
-                            break;
+            // read(fd, buf, len): fd 0 is serial, fd >= 3 is a ramfs file.
+            if arg1 == 0 {
+                let buffer = arg2 as *mut u8;
+                let length = arg3 as usize;
+                let mut count = 0usize;
+                while count < length {
+                    match serial::read_byte() {
+                        Some(byte) => {
+                            unsafe { core::ptr::write_volatile(buffer.add(count), byte) };
+                            serial::write_byte(byte);
+                            count += 1;
+                            if byte == b'\n' {
+                                break;
+                            }
                         }
+                        None => unsafe { asm!("pause", options(nomem, nostack)) },
                     }
-                    None => unsafe { asm!("pause", options(nomem, nostack)) },
                 }
+                count as u64
+            } else {
+                unsafe { fs::read(arg1 as usize, arg2 as *mut u8, arg3 as usize) as u64 }
             }
-            count as u64
         }
         1 => {
             // write(fd, buf, len)
@@ -89,6 +107,7 @@ pub extern "sysv64" fn syscall_dispatch(number: u64, arg1: u64, arg2: u64, arg3:
             }
             arg3
         }
+        3 => unsafe { fs::close(arg1 as usize) as u64 },
         39 => 1, // getpid
         60 => {
             serial::write_str("ring3: exit syscall\n");
@@ -96,6 +115,17 @@ pub extern "sysv64" fn syscall_dispatch(number: u64, arg1: u64, arg2: u64, arg3:
                 unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) }
             }
         }
+        217 => unsafe {
+            fs::getdents(arg1 as usize, arg2 as *mut u8, arg3 as usize) as u64
+        },
+        257 => {
+            // openat(AT_FDCWD, path, flags)
+            match unsafe { read_path(arg2 as *const u8) } {
+                Some(path) => unsafe { fs::open(path) as u64 },
+                None => (-2i64) as u64,
+            }
+        }
+        500 => unsafe { fs::processes(arg1 as *mut u8, arg2 as usize) as u64 },
         _ => (-38i64) as u64, // ENOSYS
     }
 }

@@ -6,7 +6,7 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
 Push-Location (Join-Path $root 'user')
 try {
     $ErrorActionPreference = 'Continue'
-    cargo rustc --release --target x86_64-unknown-none -- -C link-arg=-Tlinker.ld
+    cargo rustc --release --target x86_64-unknown-none -- -C link-arg=-Tlinker.ld -C relocation-model=static -C link-arg=-no-pie
     if ($LASTEXITCODE -ne 0) { throw 'user build failed' }
 } finally {
     $ErrorActionPreference = 'Stop'
