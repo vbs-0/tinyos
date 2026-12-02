@@ -90,20 +90,87 @@ pub unsafe fn init(image_start: u64, image_end: u64) {
     serial::write_str(", 4 GiB identity, NX default\n");
 }
 
-/// Temporary M2 scaffolding: marks the 2 MiB region containing the kernel image as
-/// user-accessible so the ring-3 hello test can run. Per-process mappings replace this.
-pub unsafe fn make_user_region(start: u64, end: u64) {
-    // Every level must allow user access, not just the leaf.
-    PML4.entries[0] |= USER;
-    let mut address = start & !(PAGE_2MIB - 1);
-    while address < end {
-        let gib = (address / ONE_GIB) as usize;
-        let slot = ((address % ONE_GIB) / PAGE_2MIB) as usize;
-        PDPT.entries[gib] |= USER;
-        PD[gib].entries[slot] |= USER;
-        address += PAGE_2MIB;
+pub unsafe fn leaf_entry(vaddr: u64) -> u64 {
+    let gib = (vaddr / ONE_GIB) as usize;
+    let pd_slot = ((vaddr % ONE_GIB) / PAGE_2MIB) as usize;
+    let entry = PD[gib].entries[pd_slot];
+    if entry & HUGE != 0 {
+        return entry;
     }
+    let table_phys = entry & !0xFFFu64;
+    if table_phys == 0 {
+        return 0;
+    }
+    let table = table_phys as *const PageTable;
+    (*table).entries[((vaddr % PAGE_2MIB) / 4096) as usize]
+}
+
+pub unsafe fn translate(vaddr: u64) -> Option<(u64, bool, bool)> {
+    let entry = leaf_entry(vaddr);
+    if entry & PRESENT == 0 {
+        return None;
+    }
+    let writable = entry & WRITABLE != 0;
+    let executable = entry & NX == 0;
+    let physical = if entry & HUGE != 0 {
+        (entry & 0x000F_FFFF_FFE0_0000u64) + (vaddr & 0x1F_FFFF)
+    } else {
+        entry & 0x000F_FFFF_FFFF_F000u64
+    };
+    Some((physical, writable, executable))
+}
+
+/// Maps one 4 KiB page with user permissions, splitting a 2 MiB identity page into a
+/// page table when needed. Used by the ELF loader for per-segment mappings.
+pub unsafe fn map_page(vaddr: u64, phys: u64, writable: bool, executable: bool) -> bool {
+    let gib = (vaddr / ONE_GIB) as usize;
+    let pd_slot = ((vaddr % ONE_GIB) / PAGE_2MIB) as usize;
+
+    PML4.entries[0] |= USER;
+    PDPT.entries[gib] |= USER;
+
+    let entry = &mut PD[gib].entries[pd_slot];
+    if *entry & HUGE != 0 {
+        let frame = match crate::memory::alloc_frame() {
+            Some(frame) => frame,
+            None => return false,
+        };
+        let table = frame as *mut PageTable;
+        core::ptr::write_bytes(table as *mut u8, 0, 4096);
+
+        let base = *entry & 0x000F_FFFF_FFE0_0000u64;
+        let flags = (*entry & (0xFFF | NX)) | PRESENT | WRITABLE | USER;
+        let mut slot = 0usize;
+        while slot < 512 {
+            (*table).entries[slot] = (base + slot as u64 * 4096) | flags;
+            slot += 1;
+        }
+        *entry = frame | PRESENT | WRITABLE | USER;
+    }
+
+    let table_phys = *entry & !0xFFFu64;
+    if table_phys == 0 {
+        return false;
+    }
+    let table = table_phys as *mut PageTable;
+    let slot = ((vaddr % PAGE_2MIB) / 4096) as usize;
+
+    // Merge with any existing mapping: overlapping PT_LOAD segments share pages, and
+    // permissions must be the union (executable wins over NX, writable over read-only).
+    let previous = (*table).entries[slot];
+    let mut flags = PRESENT | USER;
+    if writable || (previous & PRESENT != 0 && previous & WRITABLE != 0) {
+        flags |= WRITABLE;
+    }
+    let keep_executable = previous & PRESENT != 0 && previous & NX == 0;
+    if !(executable || keep_executable) {
+        flags |= NX;
+    }
+    (*table).entries[slot] = (phys & !0xFFFu64) | flags;
+
+    // Reload CR3 instead of invlpg: this flushes the whole TLB and avoids any encoding
+    // ambiguity in the per-page invalidation.
     let cr3 = &PML4 as *const PageTable as u64;
     asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
-    serial::write_str("paging: user bit set for kernel region (temporary)\n");
+    true
 }

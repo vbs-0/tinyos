@@ -99,6 +99,12 @@ syscall: MSRs configured
 ring3: entering user mode
 hello from ring 3
 ring3: exit syscall
+
+# M2: ELF from disk
+elf: 9312 bytes from sector 1
+elf: entering user program at 0x400000
+user elf: hello from 0x400000
+ring3: exit syscall
 ```
 
 ## Case study

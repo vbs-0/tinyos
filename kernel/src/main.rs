@@ -5,6 +5,7 @@ use core::ffi::c_void;
 use core::panic::PanicInfo;
 
 mod apic;
+mod elf;
 mod framebuffer;
 mod gdt;
 mod interrupts;
@@ -56,46 +57,17 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system_table: *mut uefi::Syste
         None => serial::write_str("memory: no map key; staying under firmware\n"),
     }
     serial::write_str("boot ok\n");
-    unsafe {
-        paging::make_user_region(range.0, range.1);
-        syscall::init();
-        let stack_top = USER_STACK.0.as_ptr() as u64 + USER_STACK.0.len() as u64;
-        serial::write_str("ring3: entering user mode\n");
-        syscall::enter(user_program as usize as u64, stack_top);
+    match unsafe { elf::load_from_disk() } {
+        Some(image) => unsafe {
+            syscall::init();
+            serial::write_str("elf: entering user program at ");
+            serial::write_hex(image.entry);
+            serial::write_str("\n");
+            syscall::enter(image.entry, image.stack_top);
+        },
+        None => serial::write_str("elf: load failed\n"),
     }
     halt()
-}
-
-#[repr(align(16))]
-struct UserStack([u8; 16384]);
-static mut USER_STACK: UserStack = UserStack([0; 16384]);
-
-#[no_mangle]
-pub extern "sysv64" fn user_program() -> ! {
-    let message = b"hello from ring 3\n";
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            in("rax") 1u64,
-            in("rdi") 1u64,
-            in("rsi") message.as_ptr() as u64,
-            in("rdx") message.len() as u64,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack)
-        );
-        core::arch::asm!(
-            "syscall",
-            in("rax") 60u64,
-            in("rdi") 0u64,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack)
-        );
-    }
-    loop {
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) }
-    }
 }
 
 type EfiHandle = *mut c_void;

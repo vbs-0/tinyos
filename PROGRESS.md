@@ -76,8 +76,10 @@ Updated: 2026-12-02
 1. ~~GDT + TSS (kernel/user segments, RSP0).~~ done: `gdt: loaded, tss rsp0=0xddee060`.
 2. ~~Syscall table (Linux numbers) + `syscall` entry stub + ring-3 test.~~ done:
    `hello from ring 3` / `ring3: exit syscall`.
-3. ELF64 loader + per-process page tables (replaces the temporary user-bit region).
-4. `init` as PID 1, `sh`, coreutils subset.
+3. ~~ELF64 loader + per-process page tables (replaces the temporary user-bit region).~~
+   done: ELF from disk mapped with 4 KiB user pages, own stack, ring-3 entry.
+   `user elf: hello from 0x400000`.
+4. `init` as PID 1, `sh`, coreutils subset (next).
 5. Test: shell runs `ls`, `cat`, `ps` on the real kernel.
 
 ## Verified Commands

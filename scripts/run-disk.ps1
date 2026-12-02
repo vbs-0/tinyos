@@ -12,10 +12,7 @@ if (-not (Test-Path 'edk2-vars.fd')) {
 }
 
 if (-not (Test-Path 'disk.img')) {
-    $bytes = [byte[]]::new(1MB)
-    $signature = [Text.Encoding]::ASCII.GetBytes('TINYOS')
-    $signature.CopyTo($bytes, 0)
-    [IO.File]::WriteAllBytes((Join-Path $root 'disk.img'), $bytes)
+    & (Join-Path $PSScriptRoot 'make-disk.ps1')
 }
 
 & 'C:\Program Files\qemu\qemu-system-x86_64.exe' -machine q35 -m 256 `

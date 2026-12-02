@@ -238,6 +238,39 @@ Fix: set the user bit on PML4[0], the PDPT entry and the PD entry, then reload C
 Temporary scaffolding: the kernel image's 2 MiB region is marked user-accessible so the
 test program can run. Per-process page tables replace this in the ELF-loader step.
 
+### M2 step 3 — ELF64 loader from disk (2026-12-02)
+
+Disk layout: sector 0 holds `TINYOS2\0`, the ELF start sector and the ELF size; the ELF
+starts at sector 1. The loader reads it over virtio-blk, maps every `PT_LOAD` page with
+4 KiB user mappings (splitting the 2 MiB identity pages), maps a 16-page user stack, and
+enters at `e_entry`.
+
+Verified:
+
+```
+elf: 9312 bytes from sector 1
+elf: entering user program at 0x400000
+user elf: hello from 0x400000
+ring3: exit syscall
+```
+
+Failures on the way, in order:
+
+1. **Sector field always zero.** Stores to a static request header were elided because
+   nothing in Rust reads that memory; the device does, via DMA. Fix: stack buffers whose
+   addresses escape into volatile descriptors.
+2. **Stale used-ring index.** Resetting the queue did not clear ring memory, so an old
+   used index faked completion and returned the previous sector. Fix: zero both rings on
+   init and keep one queue across requests.
+3. **Wrong ELF sector.** The disk header said sector 8 while the builder wrote the ELF at
+   sector 1. Fix: header now says 1.
+4. **`ET_DYN` rejected.** Rust emits PIE by default. Fix: accept `e_type` 2 and 3.
+5. **Overlapping segments.** `PT_LOAD` at `0x400000` (R+X) and `0x400028` (R) share a page;
+   the second mapping set NX and overwrote the first. Fix: reuse the existing frame and
+   merge permissions (executable/writable union).
+6. **#GP from a non-canonical address.** Masking a huge-page base with `!0x1F_FFFF` kept
+   the NX bit (bit 63), producing `0x8000...`. Fix: mask `0x000F_FFFF_FFE0_0000`.
+
 ## Verification commands
 
 ```
