@@ -32,6 +32,8 @@ fn read_line(buffer: &mut [u8]) -> usize {
 }
 
 fn open(path: &[u8]) -> i64 {
+    let mut resolved = [0u8; 128];
+    let path = resolve_path(path, &mut resolved);
     let mut buffer = [0u8; 128];
     let length = path.len().min(127);
     buffer[..length].copy_from_slice(&path[..length]);
@@ -294,6 +296,92 @@ fn external(command: &[u8], argument: &[u8]) -> bool {
     true
 }
 
+static mut CWD: [u8; 96] = [0; 96];
+static mut CWD_LEN: usize = 1;
+
+fn cwd() -> &'static [u8] {
+    unsafe { core::slice::from_raw_parts((&raw const CWD) as *const u8, CWD_LEN) }
+}
+
+/// Resolves `path` against the current directory unless it is absolute.
+fn resolve_path<'a>(path: &'a [u8], buffer: &'a mut [u8; 128]) -> &'a [u8] {
+    if path.is_empty() {
+        return cwd();
+    }
+    if path[0] == b'/' {
+        let length = path.len().min(127);
+        buffer[..length].copy_from_slice(&path[..length]);
+        return &buffer[..length];
+    }
+    let base = cwd();
+    let length = base.len().min(127);
+    buffer[..length].copy_from_slice(&base[..length]);
+    let mut used = length;
+    if used > 1 {
+        buffer[used] = b'/';
+        used += 1;
+    }
+    let tail = path.len().min(128 - used);
+    buffer[used..used + tail].copy_from_slice(&path[..tail]);
+    used += tail;
+    &buffer[..used]
+}
+
+fn change_dir(path: &[u8]) {
+    let mut buffer = [0u8; 128];
+    let resolved = resolve_path(path, &mut buffer);
+    // Normalize "." and ".." segments.
+    let mut out = [0u8; 96];
+    let mut used = 0usize;
+    for part in resolved.split(|byte| *byte == b'/') {
+        if part.is_empty() || part == b"." {
+            continue;
+        }
+        if part == b".." {
+            while used > 0 && out[used - 1] != b'/' {
+                used -= 1;
+            }
+            if used > 0 {
+                used -= 1;
+            }
+            continue;
+        }
+        if used > 0 {
+            out[used] = b'/';
+            used += 1;
+        }
+        if used + part.len() > out.len() {
+            write(b"cd: path too long\n");
+            return;
+        }
+        out[used..used + part.len()].copy_from_slice(part);
+        used += part.len();
+    }
+    if used == 0 {
+        out[0] = b'/';
+        used = 1;
+    }
+    // Keep an absolute path so later relative resolutions start from the root.
+    let mut absolute = [0u8; 96];
+    absolute[0] = b'/';
+    let used = if used == 1 && out[0] == b'/' {
+        1
+    } else {
+        absolute[1..1 + used].copy_from_slice(&out[..used]);
+        used + 1
+    };
+    let fd = open(&absolute[..used]);
+    if fd < 0 {
+        write(b"cd: no such directory\n");
+        return;
+    }
+    close(fd as u64);
+    unsafe {
+        (&raw mut CWD as *mut u8).copy_from_nonoverlapping(absolute.as_ptr(), used);
+        CWD_LEN = used;
+    }
+}
+
 fn trim_spaces(line: &[u8]) -> &[u8] {
     let mut start = 0usize;
     let mut end = line.len();
@@ -312,8 +400,17 @@ fn run_segment(line: &[u8]) {
         return;
     }
     let (command, argument) = split_words(line);
+    if command == b"cd" {
+        change_dir(argument);
+        return;
+    }
+    if command == b"pwd" {
+        write(cwd());
+        write(b"\n");
+        return;
+    }
     if command == b"ls" {
-        list_dir(if argument.is_empty() { b"/" } else { argument });
+        list_dir(if argument.is_empty() { cwd() } else { argument });
         return;
     }
     if command == b"cat" && !argument.is_empty() {
@@ -362,6 +459,8 @@ fn split_words(argument: &[u8]) -> (&[u8], &[u8]) {
 }
 
 fn path_call(number: u64, path: &[u8]) -> i64 {
+    let mut resolved = [0u8; 128];
+    let path = resolve_path(path, &mut resolved);
     let mut buffer = [0u8; 128];
     let length = path.len().min(127);
     buffer[..length].copy_from_slice(&path[..length]);
@@ -412,6 +511,8 @@ fn copy_file(source: &[u8], target: &[u8]) {
         length += count as usize;
     }
     close(fd as u64);
+    let mut resolved = [0u8; 128];
+    let target = resolve_path(target, &mut resolved);
     let mut name = [0u8; 128];
     let n = target.len().min(127);
     name[..n].copy_from_slice(&target[..n]);
@@ -444,6 +545,10 @@ fn pkg_call(number: u64, name: &[u8]) -> i64 {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut buffer = [0u8; 128];
+    unsafe {
+        CWD[0] = b'/';
+        CWD_LEN = 1;
+    }
     write(b"TinyOS user shell\n");
 
     loop {
@@ -474,11 +579,20 @@ pub extern "C" fn _start() -> ! {
             break;
         }
         if command == b"help" {
-            write(b"[help] ls, cat <file>, ps, fetch <host>/<path>, mkdir, rm, cp, mv, pkg list|update|search|install|remove, help, exit\n");
+            write(b"[help] ls, cat <file>, ps, fetch <host>/<path>, cd, pwd, mkdir, rm, cp, mv, pkg list|update|search|install|remove, help, exit\n");
+            continue;
+        }
+        if command == b"cd" {
+            change_dir(argument);
+            continue;
+        }
+        if command == b"pwd" {
+            write(cwd());
+            write(b"\n");
             continue;
         }
         if command == b"ls" {
-            list_dir(if argument.is_empty() { b"/" } else { argument });
+            list_dir(if argument.is_empty() { cwd() } else { argument });
             continue;
         }
         if command == b"cat" {
