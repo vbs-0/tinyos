@@ -172,6 +172,13 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
             if arg1 == 0 {
                 let buffer = arg2 as *mut u8;
                 let length = arg3 as usize;
+                if crate::pipe::available() > 0 {
+                    let out = core::slice::from_raw_parts_mut(buffer, length);
+                    return crate::pipe::read(out) as u64;
+                }
+                if crate::pipe::stdin_is_pipe() {
+                    return 0;
+                }
                 let mut count = 0usize;
                 crate::desktop::tick(true);
                 while count < length {

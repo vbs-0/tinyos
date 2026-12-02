@@ -465,6 +465,10 @@ pub extern "C" fn _start() -> ! {
             None => (trimmed, &b""[..]),
         };
 
+        if trimmed.contains(&b'|') {
+            run_pipeline(trimmed);
+            continue;
+        }
         if command == b"exit" {
             write(b"[bye]\n");
             break;
