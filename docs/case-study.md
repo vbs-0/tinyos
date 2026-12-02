@@ -731,3 +731,13 @@ Three bugs, all found by driving it:
 
 The 5x7 uppercase-only font was replaced by the `font8x8` legacy table (128 glyphs, ~1 KB), drawn at
 2x height so lowercase and punctuation render properly.
+
+## PS/2 polling (keyboard and mouse)
+
+Because IRQ1 never arrived (PIC, IOAPIC and i8042 command-byte attempts all failed), the i8042 is now
+polled instead: `keyboard::poll_ps2` drains the output buffer, sends scancodes through a set-1
+translation with Shift and extended-key handling, and assembles three-byte mouse packets. The
+controller command byte keeps IRQ bits clear but must keep the **clock** bits (4 and 5) set, otherwise
+the auxiliary device stops sending. Under QEMU the keyboard/mouse still produce no bytes; under the
+TinyOS emulator the mouse arrives through the paravirtual op instead, so this path is unverified and
+documented as such.

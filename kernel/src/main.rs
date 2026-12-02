@@ -53,6 +53,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system_table: *mut uefi::Syste
                         desktop::init(info);
                     }
                     interrupts::init();
+                    keyboard::init_polled();
                     apic::init();
                     core::arch::asm!("int3");
                     serial::write_str("int3 returned\n");

@@ -4,7 +4,7 @@ A from-scratch x86_64 operating system and its own tiny Windows emulator, writte
 a little assembly. It boots to a desktop, downloads real Alpine Linux packages, verifies them,
 and runs the programs inside them. The whole system, emulator included, is a 0.25 MB zip.
 
-![TinyOS desktop running in the TinyOS emulator](docs/evidence/emu-gui.png)
+![TinyOS desktop: package manager, monitor, terminal](docs/evidence/desktop-2.png)
 
 ## Try it (Windows, no QEMU)
 
@@ -36,11 +36,11 @@ repository index, extracts it, and the shell then runs its binaries as ordinary 
 | Kernel | `no_std` Rust UEFI image: memory map, frame allocator, NX page tables, IDT, GDT/TSS, APIC timer, ring 3, syscalls |
 | Boot paths | UEFI (QEMU + OVMF, real firmware) and direct boot under the TinyOS emulator |
 | Emulator | WHPX partition, PE loader with relocations, long-mode vCPU, 16550 serial, paravirtual disk and sockets, Win32 framebuffer window, `--shot` PNG capture |
-| Drivers | virtio-blk, virtio-net (modern, smoltcp), virtio-input keyboard, paravirtual doorbell |
+| Drivers | virtio-blk, virtio-net (modern, smoltcp), virtio-input keyboard, polled PS/2, paravirtual doorbell |
 | Network | DHCP, DNS, TCP, HTTP/1.0 (smoltcp) on QEMU; host sockets via the emulator |
 | Packages | Alpine `APKINDEX` (5,964 packages), search, SHA-1 verified install and remove |
 | Programs | static-PIE Linux ELF in ring 3 with a ~35-call Linux syscall subset; busybox applets run |
-| Desktop | file manager, task manager, monitor, network panel, console; live from kernel state |
+| Desktop | windows, pointer, taskbar, start menu, six apps: Terminal, Files, Software (install packages), Monitor, Tasks, Network |
 
 ## Run under QEMU instead
 

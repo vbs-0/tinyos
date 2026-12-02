@@ -1031,11 +1031,17 @@ unsafe fn on_press(double: bool) {
 }
 
 unsafe fn poll_mouse() {
-    if !pv::present() || IN_POLL {
+    if IN_POLL {
         return;
     }
     IN_POLL = true;
-    let state = pv::call(12, 0, 0, 0, 0);
+    let state = if pv::present() {
+        pv::call(12, 0, 0, 0, 0)
+    } else {
+        crate::keyboard::poll_ps2();
+        let (mx, my, buttons) = crate::keyboard::mouse_state();
+        (buttons as i64 & 0xFF) | (mx as i64) << 8 | (my as i64) << 24
+    };
     let clock = _rdtsc();
     let (buttons, x, y, wheel) = ((state & 0xFF) as u8, ((state >> 8) & 0xFFFF) as i32, ((state >> 24) & 0xFFFF) as i32, (state >> 40) as u8 as i8);
     if x != MX || y != MY {
@@ -1126,7 +1132,7 @@ unsafe fn blit(x0: i32, y0: i32, w: i32, h: i32) {
 }
 
 unsafe fn draw_cursor() {
-    if FB.is_null() || !pv::present() {
+    if FB.is_null() {
         return;
     }
     for (r, row) in ARROW.iter().enumerate() {
