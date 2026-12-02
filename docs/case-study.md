@@ -699,3 +699,35 @@ run loop reports it; the hypervisor reports the APIC clock as 200 MHz here. A ca
 screen taken while testing the window included unrelated personal content; it was deleted before
 being committed, and the screenshot path is now `emu --shot <png> <seconds>`, which only reads guest
 framebuffer memory.
+
+## A real desktop (windows, pointer, apps)
+
+The panel strip became a compositor. `kernel/src/desktop.rs` draws a wallpaper gradient, desktop
+icons, a taskbar with a start menu, and up to eight overlapping windows with title bars, close and
+minimise buttons, focus ordering, dragging, and a software pointer. The scene is composed into a
+1.3 MiB back buffer and copied to the framebuffer; only the pointer is blitted when nothing changed.
+Six apps draw from live kernel state: Terminal (the shell's console), Files (browse `/`, open files,
+preview text), Software (search the Alpine index, Install/Remove with progress and errors), Monitor
+(memory meters, store, uptime, syscall count, a one-minute history graph), Tasks, and Network (link,
+addresses, bytes received, a live connection test).
+
+The emulator gained a mouse: `WM_MOUSEMOVE`/`WM_LBUTTONDOWN`/`WM_LBUTTONUP`/`WM_MOUSEWHEEL` become a
+paravirtual op that returns buttons, position and wheel, the host cursor is hidden over the client
+area, and the guest draws its own arrow. `--inject "ms:x:y:buttons;..."` scripts the mouse so the
+desktop can be tested and captured headlessly.
+
+Three bugs, all found by driving it:
+
+1. **Stack overflow into code.** The two syscall stacks were 16 KiB of zeros emitted inside `.text`
+   (so the PE carried them as file bytes, 55 MB image) and the new GUI call depth overflowed them into
+   executable memory, producing a `#UD` at a bogus RIP. They are now 128 KiB Rust statics in zeroed
+   data, and the kernel image is back to 160 KB.
+2. **Recursive clicks.** `click_software` calls `tick(true)` to show progress before a blocking
+   download, which re-polled the mouse before the button state was stored and re-entered the click
+   handler, firing `Update index` dozens of times. The button state is now stored before dispatch and
+   a re-entrancy flag stops nested polls.
+3. **Double-click swallowed.** A 150 ms press guard (added for the same problem) blocked the second
+   click; it is 40 ms now.
+
+The 5x7 uppercase-only font was replaced by the `font8x8` legacy table (128 glyphs, ~1 KB), drawn at
+2x height so lowercase and punctuation render properly.

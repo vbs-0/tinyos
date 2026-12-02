@@ -10,7 +10,7 @@ mod window;
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        println!("tinyos-emu Ã¢â‚¬â€ TinyOS emulator (M5)");
+        println!("tinyos-emu ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â TinyOS emulator (M5)");
         println!("usage: emu [--check] <kernel.efi|kernel.elf>");
         println!("       emu --whpx    probe Windows Hypervisor Platform");
         println!("       emu --boot <kernel.efi> [--disk disk.img] [--headless]");
@@ -29,7 +29,7 @@ fn main() -> ExitCode {
         };
     }
     if args[0] == "--boot" {
-        let mut options = boot::Options { kernel: String::new(), disk: None, headless: false, shot: None };
+        let mut options = boot::Options { kernel: String::new(), disk: None, headless: false, shot: None, inject: None };
         let mut index = 1;
         while index < args.len() {
             match args[index].as_str() {
@@ -38,6 +38,10 @@ fn main() -> ExitCode {
                     index += 1;
                 }
                 "--headless" => options.headless = true,
+                "--inject" if index + 1 < args.len() => {
+                    options.inject = Some(args[index + 1].clone());
+                    index += 1;
+                }
                 "--shot" if index + 2 < args.len() => {
                     options.shot = Some((args[index + 1].clone(), args[index + 2].parse().unwrap_or(10)));
                     index += 2;

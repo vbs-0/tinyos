@@ -8,7 +8,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
 use std::sync::atomic::Ordering;
 
-use crate::boot::{FB_HEIGHT, FB_POINTER, FB_WIDTH, INPUT, QUIT};
+use crate::boot::{FB_HEIGHT, FB_POINTER, FB_WIDTH, INPUT, MOUSE_BUTTONS, MOUSE_WHEEL, MOUSE_X, MOUSE_Y, QUIT};
 
 type Hwnd = *mut c_void;
 
@@ -77,6 +77,9 @@ extern "system" {
     fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
     fn LoadCursorW(instance: *mut c_void, name: usize) -> *mut c_void;
     fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+    fn SetCursor(cursor: *mut c_void) -> *mut c_void;
+    fn SetCapture(hwnd: Hwnd) -> Hwnd;
+    fn ReleaseCapture() -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -131,6 +134,40 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: usize, l
             }
             EndPaint(hwnd, &paint);
             0
+        }
+        0x0200 | 0x0201 | 0x0202 | 0x0204 | 0x0205 => {
+            // WM_MOUSEMOVE, WM_LBUTTONDOWN/UP, WM_RBUTTONDOWN/UP
+            let mut client = Rect { left: 0, top: 0, right: 1, bottom: 1 };
+            GetClientRect(hwnd, &mut client);
+            let x = (lparam & 0xFFFF) as i16 as i64;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i64;
+            let fx = (x * FB_WIDTH as i64 / client.right.max(1) as i64).clamp(0, FB_WIDTH as i64 - 1);
+            let fy = (y * FB_HEIGHT as i64 / client.bottom.max(1) as i64).clamp(0, FB_HEIGHT as i64 - 1);
+            MOUSE_X.store(fx as u32, Ordering::SeqCst);
+            MOUSE_Y.store(fy as u32, Ordering::SeqCst);
+            match message {
+                0x0201 => { MOUSE_BUTTONS.fetch_or(1, Ordering::SeqCst); SetCapture(hwnd); }
+                0x0202 => { MOUSE_BUTTONS.fetch_and(!1, Ordering::SeqCst); ReleaseCapture(); }
+                0x0204 => { MOUSE_BUTTONS.fetch_or(2, Ordering::SeqCst); }
+                0x0205 => { MOUSE_BUTTONS.fetch_and(!2, Ordering::SeqCst); }
+                _ => {}
+            }
+            0
+        }
+        0x020A => {
+            // WM_MOUSEWHEEL: high word of wparam is the delta (120 per notch)
+            let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32 / 120;
+            MOUSE_WHEEL.fetch_add(delta, Ordering::SeqCst);
+            0
+        }
+        0x0020 => {
+            // WM_SETCURSOR: the guest draws its own pointer inside the client area
+            if (lparam & 0xFFFF) == 1 {
+                SetCursor(null_mut());
+                1
+            } else {
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
         }
         0x0113 => {
             // WM_TIMER

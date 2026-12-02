@@ -10,6 +10,21 @@ use crate::serial;
 
 global_asm!(include_str!("syscall.s"));
 
+pub const STACK_BYTES: usize = 128 * 1024;
+
+#[no_mangle]
+pub static mut syscall_stack_ptr: u64 = 0;
+pub static mut STACK_A: [u8; STACK_BYTES] = [0; STACK_BYTES];
+pub static mut STACK_B: [u8; STACK_BYTES] = [0; STACK_BYTES];
+
+pub fn stack_a_top() -> u64 {
+    unsafe { (&raw const STACK_A) as u64 + STACK_BYTES as u64 }
+}
+
+pub fn stack_b_top() -> u64 {
+    unsafe { (&raw const STACK_B) as u64 + STACK_BYTES as u64 }
+}
+
 static mut PATH_BUFFER: [u8; 128] = [0; 128];
 use crate::apk::{BLOB, BLOB_LEN, BLOB_SIZE};
 
@@ -55,6 +70,7 @@ unsafe fn wrmsr(msr: u32, value: u64) {
 }
 
 pub unsafe fn init() {
+    syscall_stack_ptr = stack_a_top();
     let efer = rdmsr(EFER);
     wrmsr(EFER, efer | 1); // SYSCALL enable
 
@@ -78,7 +94,7 @@ unsafe fn do_write(pointer: *const u8, length: usize) -> usize {
         for byte in bytes {
             serial::write_byte(*byte);
         }
-        crate::gui::console_write(bytes);
+        crate::desktop::term_write(bytes);
         done += chunk;
     }
     length
@@ -143,6 +159,8 @@ pub extern "sysv64" fn syscall_dispatch(number: u64, arg1: u64, arg2: u64, arg3:
 }
 
 unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> u64 {
+    crate::desktop::SYSCALLS += 1;
+    crate::desktop::tick(false);
     let child = crate::exec::active();
     match number {
         0 => {
@@ -151,8 +169,7 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> u
                 let buffer = arg2 as *mut u8;
                 let length = arg3 as usize;
                 let mut count = 0usize;
-                crate::gui::refresh_if_due(true);
-                crate::gui::refresh_if_due(true);
+                crate::desktop::tick(true);
                 while count < length {
                     crate::virtio_input::poll();
                     let byte = match crate::keyboard::read_byte() {
@@ -160,19 +177,20 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> u
                         None => serial::read_byte(),
                     };
                     match byte {
+                        Some(byte) if crate::desktop::key(byte) => {}
                         Some(byte) if byte == 8 || byte == 0x7F => {
                             if count > 0 {
                                 count -= 1;
                                 for echo in [8u8, b' ', 8u8] {
                                     serial::write_byte(echo);
-                                    crate::gui::console_write(&[echo]);
+                                    crate::desktop::term_write(&[echo]);
                                 }
                             }
                         }
                         Some(byte) => {
                             core::ptr::write_volatile(buffer.add(count), byte);
                             serial::write_byte(byte);
-                            crate::gui::console_write(&[byte]);
+                            crate::desktop::term_write(&[byte]);
                             count += 1;
                             if byte == b'\n' {
                                 break;
@@ -180,7 +198,7 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> u
                         }
                         None => {
                             asm!("sti", "nop", "pause", "cli", options(nomem, nostack));
-                            crate::gui::refresh_if_due(false);
+                            crate::desktop::tick(false);
                         }
                     }
                 }                count as u64

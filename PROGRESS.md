@@ -1,4 +1,4 @@
-?# TinyOS â€” Working State
+?# TinyOS Ã¢â‚¬â€ Working State
 
 Updated: 2026-12-02
 
@@ -6,19 +6,19 @@ Updated: 2026-12-02
 
 Verified on this machine, in order:
 
-* **M0** â€” no_std Rust UEFI kernel boots under OVMF (2048 bytes), prints to COM1.
-* **M1** â€” memory map, `ExitBootServices`, frame allocator (52,656 free frames, 1000-frame
+* **M0** Ã¢â‚¬â€ no_std Rust UEFI kernel boots under OVMF (2048 bytes), prints to COM1.
+* **M1** Ã¢â‚¬â€ memory map, `ExitBootServices`, frame allocator (52,656 free frames, 1000-frame
   self-test), own page tables with NX/W^X, IDT + 32 exception stubs, APIC timer at 100 Hz,
   GOP framebuffer, legacy virtio-pci block read (`block 0: TINYOS`), `make run-disk`.
-* **M2** â€” GDT/TSS, SYSCALL/SYSRET, ring 3, ELF64 loader from disk, interactive shell,
+* **M2** Ã¢â‚¬â€ GDT/TSS, SYSCALL/SYSRET, ring 3, ELF64 loader from disk, interactive shell,
   ramfs with `ls`, `cat`, `ps`.
-* **M3** â€” local package repo with install/remove and installed markers.
-* **M4** â€” framebuffer desktop (four panels + console strip), screenshot in
+* **M3** Ã¢â‚¬â€ local package repo with install/remove and installed markers.
+* **M4** Ã¢â‚¬â€ framebuffer desktop (four panels + console strip), screenshot in
   `docs/evidence/gui.png`.
-* **M6** â€” `make image` produces `release/tinyos.zip`.
-* **M5** â€” `emu --whpx` proves hypervisor presence and partition setup; `emu --guest` runs
+* **M6** Ã¢â‚¬â€ `make image` produces `release/tinyos.zip`.
+* **M5** Ã¢â‚¬â€ `emu --whpx` proves hypervisor presence and partition setup; `emu --guest` runs
   a real 16-bit guest under WHPX and prints `HI` through trapped port I/O.
-* **Verification** â€” `make test` boots the image headlessly and asserts 10 milestones plus
+* **Verification** Ã¢â‚¬â€ `make test` boots the image headlessly and asserts 10 milestones plus
   the WHPX probe; all pass.
 
 Commits: 12 on `master`, working tree clean.
@@ -31,6 +31,7 @@ Commits: 12 on `master`, working tree clean.
    loader for the TinyOS kernel.
 3. GUI input (virtio-input or PS/2) and per-app windows.
 4. Network done through plain HTTP: virtio-net + smoltcp 0.14 (DHCP, DNS, TCP) fetches from dl-cdn.alpinelinux.org (HTTP/1.1 200 OK). Shell `fetch <host>/<path>` downloads over HTTP via syscalls 504/505 (528,796-byte APKINDEX.tar.gz verified). `scripts/shell-test.ps1` types commands into the guest over a socket serial. `pkg update` downloads and inflates the real Alpine main index (5,964 packages) in-kernel with miniz_oxide; `pkg search` queries it. `pkg install busybox-static` downloads the real .apk (641,479 bytes), verifies the control-segment SHA-1 against the index, and extracts 1,038,696 bytes into /bin via an arena-backed overlay (512 entries, 16 MiB). The installed ELF runs: syscall 59 spawns a static-PIE Linux child in ring 3 (high virtual range, Linux auxv stack, ~35 Linux syscalls) and the shell falls back to busybox applets (echo, seq, expr, wc, sha256sum, sh, ...). Next: fork/pipe/wait for ash pipelines, /proc, dependency resolution, TLS, RSA signature verification, persistence.
+11. **Desktop done:** windows, pointer, taskbar, start menu, six apps; GUI-driven package install verified (`docs/evidence/desktop-2.png`). Emulator mouse via a paravirtual op and `--inject` for scripted tests.
 10. **Emulator boots TinyOS (no QEMU):** `emu --boot kernel.efi --disk disk.img` loads the kernel PE, relocates it, enters long mode and calls `efi_main` with a null system table and a BootInfo block. WHPX provides the xAPIC; the emulator provides a 16550 serial port, a paravirtual doorbell (port 0x600) for disk reads and host TCP sockets, and a Win32 framebuffer window whose keystrokes arrive over the serial path. Release zip is 0.25 MB (kernel 150 KB, emu 463 KB).
 5. Higher-half relocation (M2 deferred item) and per-process address spaces.
 
@@ -41,7 +42,7 @@ Commits: 12 on `master`, working tree clean.
 * M0: from-scratch Rust UEFI kernel boots under OVMF/QEMU, prints to COM1 (2048 bytes).
 * M1a: UEFI boot services reached; memory map read:
   `memory map: 98 entries, 12803 MiB`, `map key: 0x473`, `descriptor size: 48`.
-* **M1 task 1 done:** `ExitBootServices: 0x0` â†’ `boot services exited`. The kernel now owns
+* **M1 task 1 done:** `ExitBootServices: 0x0` Ã¢â€ â€™ `boot services exited`. The kernel now owns
   the machine; no firmware services are used after this point.
 * **M1 task 2 done:** bitmap frame allocator over the memory map.
   `frames free: 52656 (205 MiB)`; self-test `allocated 1000 frames, distinct=yes`,
@@ -50,7 +51,7 @@ Commits: 12 on `master`, working tree clean.
   NX by default, kernel region executable. `paging: enabled, cr3=0xde23000`. Higher-half
   relocation deferred to M2 (needs a relink for the small code model).
 * **M1 task 4 done:** IDT with 256 vectors and 32 exception stubs. `int3` round-trip:
-  `exception 3 err=0 rip=0xddf8c4b` â†’ `int3 returned`.
+  `exception 3 err=0 rip=0xddf8c4b` Ã¢â€ â€™ `int3 returned`.
 * **M1 task 5 done:** local APIC enabled and calibrated against PIT channel 2.
   `apic: 62695120 ticks/s, initial=626951`, 100 Hz on vector 32, ticks at 1 s intervals.
 * **M1 task 6 done (framebuffer):** GOP captured before exit (`1280x800, stride=1280,
@@ -61,7 +62,7 @@ Commits: 12 on `master`, working tree clean.
   QEMU target is q35 + `virtio-blk-pci,disable-modern=on` (microvm cannot boot the UEFI PE).
 * **M1 task 8 done:** `make run-disk` builds, boots and reads block 0 end to end.
 * **M1 complete.** Next: M2 (init, shell, static coreutils, Linux syscall subset).
-* M1 plan: design doc Â§9 (8 tasks with files and acceptance).
+* M1 plan: design doc Ã‚Â§9 (8 tasks with files and acceptance).
 
 ## EGM Pipeline
 
@@ -70,7 +71,7 @@ Commits: 12 on `master`, working tree clean.
 | egm-brainstorm (concepts_brief.md) | done |
 | egm-draft (docs/designs/0001) | done |
 | egm-drift-report (0002) | done for M0 |
-| egm-review (5 stages + consolidated) | done â€” `docs/designs/reviews/` |
+| egm-review (5 stages + consolidated) | done Ã¢â‚¬â€ `docs/designs/reviews/` |
 | egm-resolve | applied inline: B2, B3, B4, B5, M2 fixed in the design |
 | egm-lite / egm-review-loop | next after M1 |
 
@@ -85,12 +86,12 @@ Commits: 12 on `master`, working tree clean.
 
 ## Design Changes After Review
 
-* Â§2: per-app size budget; no bundled browser; Firefox via `pkg install`.
-* Â§3.6: `emu/` uses a direct-boot protocol; QEMU uses `-M microvm` + virtio-mmio; PCI is
+* Ã‚Â§2: per-app size budget; no bundled browser; Firefox via `pkg install`.
+* Ã‚Â§3.6: `emu/` uses a direct-boot protocol; QEMU uses `-M microvm` + virtio-mmio; PCI is
   a later compatibility target.
-* Â§3.11: A/B image slots, signed updates, rollback invariant.
-* Â§5: threat model and privilege boundary.
-* Â§9: detailed M1 plan (8 tasks, files, acceptance, test commands).
+* Ã‚Â§3.11: A/B image slots, signed updates, rollback invariant.
+* Ã‚Â§5: threat model and privilege boundary.
+* Ã‚Â§9: detailed M1 plan (8 tasks, files, acceptance, test commands).
 
 ## Next Actions (M1)
 

@@ -11,7 +11,7 @@ use std::ffi::{c_void, OsStr};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::windows::ffi::OsStrExt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -41,6 +41,10 @@ const STACK_TOP: u64 = 0x9F000;
 
 pub static QUIT: AtomicBool = AtomicBool::new(false);
 pub static FB_POINTER: AtomicUsize = AtomicUsize::new(0);
+pub static MOUSE_X: AtomicU32 = AtomicU32::new(640);
+pub static MOUSE_Y: AtomicU32 = AtomicU32::new(400);
+pub static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
+pub static MOUSE_WHEEL: AtomicI32 = AtomicI32::new(0);
 pub static INPUT: Mutex<VecDeque<u8>> = Mutex::new(VecDeque::new());
 
 fn wide(text: &str) -> Vec<u16> {
@@ -368,6 +372,13 @@ impl Devices {
                 }
                 0
             }
+            12 => {
+                let wheel = MOUSE_WHEEL.swap(0, Ordering::SeqCst).clamp(-100, 100) as i8 as u8 as i64;
+                (MOUSE_BUTTONS.load(Ordering::SeqCst) as i64 & 0xFF)
+                    | (MOUSE_X.load(Ordering::SeqCst) as i64) << 8
+                    | (MOUSE_Y.load(Ordering::SeqCst) as i64) << 24
+                    | wheel << 40
+            }
             11 => {
                 self.poweroff = true;
                 0
@@ -403,6 +414,7 @@ pub struct Options {
     pub disk: Option<String>,
     pub headless: bool,
     pub shot: Option<(String, u64)>,
+    pub inject: Option<String>,
 }
 
 pub fn run(options: Options) -> Result<(), String> {
@@ -413,6 +425,24 @@ pub fn run(options: Options) -> Result<(), String> {
     };
 
     let headless = options.headless;
+    if let Some(script) = options.inject.clone() {
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            for step in script.split(';').filter(|s| !s.is_empty()) {
+                let parts: Vec<u64> = step.split(':').filter_map(|p| p.parse().ok()).collect();
+                if parts.len() < 4 {
+                    continue;
+                }
+                let due = Duration::from_millis(parts[0]);
+                if let Some(wait) = due.checked_sub(start.elapsed()) {
+                    std::thread::sleep(wait);
+                }
+                MOUSE_X.store(parts[1] as u32, Ordering::SeqCst);
+                MOUSE_Y.store(parts[2] as u32, Ordering::SeqCst);
+                MOUSE_BUTTONS.store(parts[3] as u32, Ordering::SeqCst);
+            }
+        });
+    }
     if let Some((path, seconds)) = options.shot.clone() {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(seconds));
@@ -474,6 +504,12 @@ fn run_vm(pe: Vec<u8>, disk: Option<std::fs::File>) -> Result<(), String> {
         let status = (api.set_property)(partition, 0x1005, &apic_mode as *const u32 as *const c_void, 4);
         if status < 0 {
             return Err(format!("LocalApicEmulationMode failed (0x{status:08X})"));
+        }
+        if std::env::var("TINYOS_TRAP").is_ok() {
+            let extended: u64 = 1 << 2; // ExceptionExit
+            (api.set_property)(partition, 0x1, &extended as *const u64 as *const c_void, 8);
+            let bitmap: u64 = (1 << 6) | (1 << 8) | (1 << 12) | (1 << 13) | (1 << 14);
+            (api.set_property)(partition, 0x2, &bitmap as *const u64 as *const c_void, 8);
         }
         let status = (api.setup_partition)(partition);
         if status < 0 {
@@ -585,8 +621,36 @@ fn run_vm(pe: Vec<u8>, disk: Option<std::fs::File>) -> Result<(), String> {
                     halts += 1;
                     std::thread::sleep(Duration::from_millis(1));
                 }
+                0x1002 => {
+                    let rip = u64::from_le_bytes(exit[32..40].try_into().unwrap());
+                    let kind = exit[72];
+                    let code = u32::from_le_bytes(exit[76..80].try_into().unwrap());
+                    let bytes: Vec<String> = exit[52..52 + 8].iter().map(|b| format!("{b:02x}")).collect();
+                    let names = [REG_RSP, 0x1B + 1, REG_CR3];
+                    let mut regs = [Reg::default(); 3];
+                    (api.get_registers)(partition, 0, names.as_ptr(), 1, regs.as_mut_ptr());
+                    result = Err(format!("guest exception {kind} code={code:#x} at rip={rip:#x} rsp={:#x} bytes={}", regs[0].as_u64(), bytes.join(" ")));
+                    break;
+                }
+                0x1002 => {
+                    let rip = u64::from_le_bytes(exit[32..40].try_into().unwrap());
+                    let kind = exit[72];
+                    let code = u32::from_le_bytes(exit[76..80].try_into().unwrap());
+                    let bytes: Vec<String> = exit[52..52 + 8].iter().map(|b| format!("{b:02x}")).collect();
+                    let names = [REG_RSP, 0x1B + 1, REG_CR3];
+                    let mut regs = [Reg::default(); 3];
+                    (api.get_registers)(partition, 0, names.as_ptr(), 1, regs.as_mut_ptr());
+                    result = Err(format!("guest exception {kind} code={code:#x} at rip={rip:#x} rsp={:#x} bytes={}", regs[0].as_u64(), bytes.join(" ")));
+                    break;
+                }
                 other => {
                     let rip = u64::from_le_bytes(exit[32..40].try_into().unwrap());
+                    if other == 1 {
+                        let access = u32::from_le_bytes(exit[68..72].try_into().unwrap());
+                        let gpa = u64::from_le_bytes(exit[72..80].try_into().unwrap());
+                        let gva = u64::from_le_bytes(exit[80..88].try_into().unwrap());
+                        eprintln!("emu: memory access fault type={} gpa={gpa:#x} gva={gva:#x}", access & 3);
+                    }
                     let names = [REG_RAX, REG_RSP, REG_CR3];
                     let mut regs = [Reg::default(); 3];
                     (api.get_registers)(partition, 0, names.as_ptr(), 3, regs.as_mut_ptr());

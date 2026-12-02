@@ -6,11 +6,10 @@ use core::panic::PanicInfo;
 
 mod apic;
 mod elf;
-mod font;
 mod framebuffer;
 mod fs;
 mod gdt;
-mod gui;
+mod desktop;
 mod interrupts;
 mod keyboard;
 mod memory;
@@ -51,7 +50,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system_table: *mut uefi::Syste
                     gdt::init();
                     if let Some(info) = gop {
                         framebuffer::init(info);
-                        gui::init(info);
+                        desktop::init(info);
                     }
                     interrupts::init();
                     apic::init();
@@ -105,7 +104,7 @@ fn direct_boot(info: *const direct::BootInfo) -> usize {
         paging::init(range.0, range.1);
         gdt::init();
         framebuffer::init(gop);
-        gui::init(gop);
+        desktop::init(gop);
         interrupts::init();
         apic::init();
         apic::set_frequency(apic_hz);

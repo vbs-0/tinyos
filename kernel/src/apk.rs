@@ -1,4 +1,4 @@
-﻿//! Alpine package index support: gzip inflate, tar lookup and APKINDEX search.
+//! Alpine package index support: gzip inflate, tar lookup and APKINDEX search.
 
 use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
 use miniz_oxide::inflate::TINFLStatus;
@@ -417,3 +417,23 @@ pub unsafe fn install(name: &str) -> i64 {
 
 
 
+
+/// Calls `visit(name, version, description)` for each package whose name contains `term`.
+pub unsafe fn for_each_match(term: &[u8], mut visit: impl FnMut(&[u8], &[u8], &[u8])) {
+    let (start, end) = INDEX_RANGE;
+    if end <= start {
+        return;
+    }
+    let index = &core::slice::from_raw_parts((&raw const INDEX) as *const u8, INDEX_SIZE)[start..end];
+    let mut offset = 0usize;
+    while offset < index.len() {
+        let rest = &index[offset..];
+        let record_len = rest.windows(2).position(|w| w == b"\n\n").map_or(rest.len(), |p| p + 1);
+        let record = &rest[..record_len];
+        offset += record_len + 1;
+        let name = field(record, b'P');
+        if !name.is_empty() && contains(name, term) {
+            visit(name, field(record, b'V'), field(record, b'T'));
+        }
+    }
+}

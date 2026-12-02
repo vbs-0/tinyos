@@ -10,13 +10,11 @@ use core::arch::asm;
 use crate::memory;
 use crate::paging;
 use crate::serial;
+use crate::syscall::{stack_a_top, stack_b_top, syscall_stack_ptr};
 
 extern "sysv64" {
     fn run_child(entry: u64, stack_top: u64) -> i64;
     fn child_return(status: i64) -> !;
-    static mut syscall_stack_ptr: u64;
-    static syscall_stack_top: u8;
-    static syscall_stack_b_top: u8;
 }
 
 const LOAD_BASE: u64 = 0x40_0000_0000;
@@ -260,9 +258,9 @@ pub unsafe fn run(elf: &[u8], args: &[&[u8]]) -> i64 {
             match build_stack(&loaded, args) {
                 Ok(sp) => {
                     ACTIVE = true;
-                    syscall_stack_ptr = &raw const syscall_stack_b_top as u64;
+                    syscall_stack_ptr = stack_b_top();
                     let status = run_child(loaded.entry, sp);
-                    syscall_stack_ptr = &raw const syscall_stack_top as u64;
+                    syscall_stack_ptr = stack_a_top();
                     ACTIVE = false;
                     status
                 }

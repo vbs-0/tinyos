@@ -1,0 +1,1177 @@
+//! TinyOS desktop: a small software compositor drawn straight into the framebuffer.
+//!
+//! Windows are rectangles in a z-ordered array; the whole scene is redrawn into a back
+//! buffer when something changes and copied to the screen, and the pointer is drawn on
+//! top. Apps (Terminal, Files, Software, Monitor, Tasks, Network) are plain functions that
+//! draw into their window and handle clicks. Everything is driven by `tick`, which is
+//! called from the shell's read loop and from every syscall, so the desktop stays alive
+//! while programs run.
+
+use core::arch::x86_64::_rdtsc;
+use core::fmt::Write;
+
+use font8x8::legacy::BASIC_LEGACY;
+
+use crate::uefi::GopInfo;
+use crate::{apk, exec, fs, memory, net, pv};
+
+const SW: i32 = 1280;
+const SH: i32 = 800;
+const TITLE: i32 = 28;
+const BAR: i32 = 40;
+const COLS: usize = 80;
+const ROWS: usize = 24;
+const CYCLES_PER_MS: u64 = 2_000_000;
+
+const TEXT: u32 = 0x00E6_EAF2;
+const MUTED: u32 = 0x008A_94A6;
+const ACCENT: u32 = 0x003B_82F6;
+const GREEN: u32 = 0x004A_DE80;
+const RED: u32 = 0x00E5_484D;
+const PANEL: u32 = 0x0015_1B26;
+const TITLE_ACTIVE: u32 = 0x0026_3A5E;
+const TITLE_IDLE: u32 = 0x001F_2735;
+const TERM_BG: u32 = 0x000A_0F18;
+
+#[derive(Clone, Copy, PartialEq)]
+enum App {
+    Terminal,
+    Files,
+    Software,
+    Monitor,
+    Tasks,
+    Network,
+}
+
+const APPS: [App; 6] = [App::Terminal, App::Files, App::Software, App::Monitor, App::Tasks, App::Network];
+
+fn app_name(app: App) -> &'static str {
+    match app {
+        App::Terminal => "Terminal",
+        App::Files => "Files",
+        App::Software => "Software",
+        App::Monitor => "Monitor",
+        App::Tasks => "Tasks",
+        App::Network => "Network",
+    }
+}
+
+fn app_size(app: App) -> (i32, i32) {
+    match app {
+        App::Terminal => (COLS as i32 * 8 + 14, ROWS as i32 * 16 + TITLE + 14),
+        App::Files => (560, 460),
+        App::Software => (640, 470),
+        App::Monitor => (460, 340),
+        App::Tasks => (460, 280),
+        App::Network => (440, 300),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Win {
+    open: bool,
+    min: bool,
+    app: App,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+const NO_WIN: Win = Win { open: false, min: false, app: App::Terminal, x: 0, y: 0, w: 0, h: 0 };
+
+static mut BACK: [u32; (SW * SH) as usize] = [0; (SW * SH) as usize];
+static mut FB: *mut u32 = core::ptr::null_mut();
+static mut STRIDE: i32 = SW;
+static mut READY: bool = false;
+
+static mut WINS: [Win; 8] = [NO_WIN; 8];
+static mut Z: [u8; 8] = [0; 8];
+static mut ZN: usize = 0;
+static mut DRAG: Option<(usize, i32, i32)> = None;
+static mut MENU: bool = false;
+
+static mut MX: i32 = SW / 2;
+static mut MY: i32 = SH / 2;
+static mut BUTTONS: u8 = 0;
+static mut SHOWN_X: i32 = -100;
+static mut SHOWN_Y: i32 = -100;
+static mut LAST_CLICK: u64 = 0;
+static mut RELEASED_AT: u64 = 0;
+static mut IN_POLL: bool = false;
+static mut LAST_CLICK_AT: (i32, i32) = (0, 0);
+
+static mut DIRTY: bool = true;
+static mut LAST_TICK: u64 = 0;
+static mut LAST_SECOND: u64 = 0;
+static mut BOOT_TSC: u64 = 0;
+static mut BOOT_FRAMES: u64 = 0;
+pub static mut SYSCALLS: u64 = 0;
+static mut HISTORY: [u8; 60] = [0; 60];
+
+static mut TERM: [[u8; COLS]; ROWS] = [[b' '; COLS]; ROWS];
+static mut TERM_ROW: usize = 0;
+static mut TERM_COL: usize = 0;
+
+static mut FILE_DIR: [u8; 64] = [0; 64];
+static mut FILE_DIR_LEN: usize = 1;
+static mut FILE_SEL: i32 = -1;
+static mut FILE_SCROLL: i32 = 0;
+
+static mut SEARCH: [u8; 24] = [0; 24];
+static mut SEARCH_LEN: usize = 0;
+static mut STATUS: [u8; 96] = [0; 96];
+static mut STATUS_LEN: usize = 0;
+static mut SOFT_SCROLL: i32 = 0;
+static mut NET_RESULT: [u8; 96] = [0; 96];
+static mut NET_RESULT_LEN: usize = 0;
+
+struct Line {
+    data: [u8; 120],
+    length: usize,
+}
+
+impl Write for Line {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        for byte in text.bytes() {
+            if self.length < self.data.len() {
+                self.data[self.length] = byte;
+                self.length += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn line(args: core::fmt::Arguments) -> Line {
+    let mut text = Line { data: [0; 120], length: 0 };
+    let _ = text.write_fmt(args);
+    text
+}
+
+unsafe fn set_status(args: core::fmt::Arguments) {
+    let text = line(args);
+    let n = text.length.min(96);
+    (&raw mut STATUS as *mut u8).copy_from_nonoverlapping(text.data.as_ptr(), n);
+    STATUS_LEN = n;
+    DIRTY = true;
+}
+
+unsafe fn back() -> *mut u32 {
+    (&raw mut BACK) as *mut u32
+}
+
+unsafe fn rect(x: i32, y: i32, w: i32, h: i32, color: u32) {
+    let (x0, y0) = (x.max(0), y.max(0));
+    let (x1, y1) = ((x + w).min(SW), (y + h).min(SH));
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let mut row = y0;
+    while row < y1 {
+        let base = back().add((row * SW) as usize);
+        let mut col = x0;
+        while col < x1 {
+            *base.add(col as usize) = color;
+            col += 1;
+        }
+        row += 1;
+    }
+}
+
+unsafe fn frame(x: i32, y: i32, w: i32, h: i32, color: u32) {
+    rect(x, y, w, 1, color);
+    rect(x, y + h - 1, w, 1, color);
+    rect(x, y, 1, h, color);
+    rect(x + w - 1, y, 1, h, color);
+}
+
+unsafe fn glyph(x: i32, y: i32, ch: u8, color: u32) {
+    let rows = BASIC_LEGACY[(ch & 0x7F) as usize];
+    let mut r = 0;
+    while r < 8 {
+        let bits = rows[r as usize];
+        if bits != 0 {
+            let mut b = 0;
+            while b < 8 {
+                if (bits >> b) & 1 == 1 {
+                    let (px, py) = (x + b, y + r * 2);
+                    if px >= 0 && px < SW && py >= 0 && py + 1 < SH {
+                        *back().add((py * SW + px) as usize) = color;
+                        *back().add(((py + 1) * SW + px) as usize) = color;
+                    }
+                }
+                b += 1;
+            }
+        }
+        r += 1;
+    }
+}
+
+unsafe fn text(x: i32, y: i32, s: &[u8], color: u32) {
+    for (i, ch) in s.iter().enumerate() {
+        glyph(x + i as i32 * 8, y, *ch, color);
+    }
+}
+
+unsafe fn say(x: i32, y: i32, color: u32, args: core::fmt::Arguments) {
+    let t = line(args);
+    text(x, y, &t.data[..t.length], color);
+}
+
+unsafe fn say_right(right: i32, y: i32, color: u32, args: core::fmt::Arguments) {
+    let t = line(args);
+    text(right - t.length as i32 * 8, y, &t.data[..t.length], color);
+}
+
+fn inside(px: i32, py: i32, x: i32, y: i32, w: i32, h: i32) -> bool {
+    px >= x && py >= y && px < x + w && py < y + h
+}
+
+unsafe fn hover(x: i32, y: i32, w: i32, h: i32) -> bool {
+    inside(MX, MY, x, y, w, h)
+}
+
+unsafe fn button(x: i32, y: i32, w: i32, h: i32, label: &str, color: u32) {
+    let shade = if hover(x, y, w, h) { color.wrapping_add(0x0010_1010) } else { color };
+    rect(x, y, w, h, shade);
+    text(x + (w - label.len() as i32 * 8) / 2, y + (h - 16) / 2, label.as_bytes(), 0x00FF_FFFF);
+}
+
+unsafe fn gradient(y0: i32, y1: i32, top: u32, bottom: u32) {
+    let mut y = y0;
+    while y < y1 {
+        let t = (y - y0) * 255 / (y1 - y0).max(1);
+        let mix = |a: u32, b: u32| (a * (255 - t as u32) + b * t as u32) / 255;
+        let r = mix((top >> 16) & 0xFF, (bottom >> 16) & 0xFF);
+        let g = mix((top >> 8) & 0xFF, (bottom >> 8) & 0xFF);
+        let b = mix(top & 0xFF, bottom & 0xFF);
+        rect(0, y, SW, 1, (r << 16) | (g << 8) | b);
+        y += 1;
+    }
+}
+
+fn uptime_ms() -> u64 {
+    unsafe { (_rdtsc().wrapping_sub(BOOT_TSC)) / CYCLES_PER_MS }
+}
+
+pub unsafe fn init(info: GopInfo) {
+    FB = info.base as *mut u32;
+    STRIDE = info.stride as i32;
+    BOOT_TSC = _rdtsc();
+    BOOT_FRAMES = memory::free_frames();
+    let (w, h) = app_size(App::Terminal);
+    WINS[0] = Win { open: true, min: false, app: App::Terminal, x: 112, y: 24, w, h };
+    let (w, h) = app_size(App::Monitor);
+    WINS[1] = Win { open: true, min: false, app: App::Monitor, x: SW - w - 20, y: 24, w, h };
+    Z[0] = 1;
+    Z[1] = 0;
+    ZN = 2;
+    READY = true;
+    tick(true);
+}
+
+// ---------------------------------------------------------------- terminal
+
+pub unsafe fn term_write(bytes: &[u8]) {
+    if !READY {
+        return;
+    }
+    for &byte in bytes {
+        match byte {
+            b'\n' => {
+                TERM_COL = 0;
+                TERM_ROW += 1;
+            }
+            b'\r' => TERM_COL = 0,
+            8 => {
+                if TERM_COL > 0 {
+                    TERM_COL -= 1;
+                    TERM[TERM_ROW][TERM_COL] = b' ';
+                }
+            }
+            32..=126 => {
+                if TERM_COL >= COLS {
+                    TERM_COL = 0;
+                    TERM_ROW += 1;
+                }
+                if TERM_ROW >= ROWS {
+                    scroll_term();
+                }
+                TERM[TERM_ROW][TERM_COL] = byte;
+                TERM_COL += 1;
+            }
+            _ => {}
+        }
+        if TERM_ROW >= ROWS {
+            scroll_term();
+        }
+    }
+    DIRTY = true;
+}
+
+unsafe fn scroll_term() {
+    let mut r = 1;
+    while r < ROWS {
+        TERM[r - 1] = TERM[r];
+        r += 1;
+    }
+    TERM[ROWS - 1] = [b' '; COLS];
+    TERM_ROW = ROWS - 1;
+}
+
+unsafe fn draw_terminal(cx: i32, cy: i32, cw: i32, ch: i32, focused: bool) {
+    rect(cx, cy, cw, ch, TERM_BG);
+    let mut r = 0;
+    while r < ROWS {
+        let row = &(*(&raw const TERM))[r];
+        let mut end = COLS;
+        while end > 0 && row[end - 1] == b' ' {
+            end -= 1;
+        }
+        if end > 0 {
+            text(cx + 7, cy + 7 + r as i32 * 16, &row[..end], 0x00C8_E6C8);
+        }
+        r += 1;
+    }
+    if focused && (uptime_ms() / 500) % 2 == 0 {
+        rect(cx + 7 + TERM_COL as i32 * 8, cy + 7 + TERM_ROW.min(ROWS - 1) as i32 * 16 + 12, 8, 3, GREEN);
+    }
+}
+
+// ---------------------------------------------------------------- files
+
+struct Row {
+    name: [u8; 28],
+    len: usize,
+    dir: bool,
+    size: u64,
+}
+
+const NO_ROW: Row = Row { name: [0; 28], len: 0, dir: false, size: 0 };
+static mut ROWS_LIST: [Row; 48] = [NO_ROW; 48];
+static mut ROW_COUNT: usize = 0;
+
+unsafe fn file_dir() -> &'static str {
+    core::str::from_utf8_unchecked(core::slice::from_raw_parts((&raw const FILE_DIR) as *const u8, FILE_DIR_LEN))
+}
+
+unsafe fn join(name: &[u8], out: &mut [u8; 96]) -> usize {
+    let dir = file_dir().as_bytes();
+    out[..dir.len()].copy_from_slice(dir);
+    let mut n = dir.len();
+    if n > 1 {
+        out[n] = b'/';
+        n += 1;
+    }
+    out[n..n + name.len()].copy_from_slice(name);
+    n + name.len()
+}
+
+unsafe fn files_collect() {
+    ROW_COUNT = 0;
+    let rows = &raw mut ROWS_LIST as *mut Row;
+    if FILE_DIR_LEN > 1 {
+        let row = &mut *rows;
+        row.name[..2].copy_from_slice(b"..");
+        row.len = 2;
+        row.dir = true;
+        row.size = 0;
+        ROW_COUNT = 1;
+    }
+    let dir = file_dir();
+    fs::list_dir(dir, |name, is_dir| {
+        if ROW_COUNT < 48 {
+            let row = &mut *rows.add(ROW_COUNT);
+            let n = name.len().min(28);
+            row.name[..n].copy_from_slice(&name.as_bytes()[..n]);
+            row.len = n;
+            row.dir = is_dir;
+            let mut path = [0u8; 96];
+            let len = join(&name.as_bytes()[..n], &mut path);
+            row.size = core::str::from_utf8(&path[..len]).ok().and_then(|p| fs::stat_path(p)).map_or(0, |s| s.1);
+            ROW_COUNT += 1;
+        }
+    });
+}
+
+const FILE_LIST_Y: i32 = 34;
+const FILE_ROW: i32 = 24;
+const FILE_PREVIEW: i32 = 130;
+
+unsafe fn draw_files(cx: i32, cy: i32, cw: i32, ch: i32) {
+    rect(cx, cy, cw, ch, PANEL);
+    files_collect();
+    rect(cx, cy, cw, 28, 0x001B_2332);
+    say(cx + 12, cy + 6, ACCENT, format_args!("{}", file_dir()));
+    let visible = ((ch - FILE_LIST_Y - FILE_PREVIEW) / FILE_ROW).max(1);
+    let mut i = FILE_SCROLL;
+    let mut y = cy + FILE_LIST_Y;
+    while i < ROW_COUNT as i32 && i < FILE_SCROLL + visible {
+        let row = &(*(&raw const ROWS_LIST))[i as usize];
+        if i == FILE_SEL {
+            rect(cx + 4, y, cw - 8, FILE_ROW - 2, 0x0025_406B);
+        } else if hover(cx + 4, y, cw - 8, FILE_ROW - 2) {
+            rect(cx + 4, y, cw - 8, FILE_ROW - 2, 0x001C_2940);
+        }
+        if row.dir {
+            rect(cx + 14, y + 6, 18, 12, 0x00F2_B84B);
+            rect(cx + 14, y + 4, 8, 3, 0x00F2_B84B);
+        } else {
+            rect(cx + 17, y + 3, 13, 17, 0x00C9_D3E6);
+            rect(cx + 20, y + 8, 7, 1, 0x0066_7085);
+            rect(cx + 20, y + 12, 7, 1, 0x0066_7085);
+        }
+        text(cx + 42, y + 3, &row.name[..row.len], TEXT);
+        if !row.dir {
+            if row.size >= 1_048_576 {
+                say_right(cx + cw - 14, y + 3, MUTED, format_args!("{}.{} MB", row.size / 1_048_576, row.size * 10 / 1_048_576 % 10));
+            } else if row.size >= 1024 {
+                say_right(cx + cw - 14, y + 3, MUTED, format_args!("{} KB", row.size / 1024));
+            } else {
+                say_right(cx + cw - 14, y + 3, MUTED, format_args!("{} B", row.size));
+            }
+        }
+        y += FILE_ROW;
+        i += 1;
+    }
+    let py = cy + ch - FILE_PREVIEW;
+    rect(cx, py, cw, 1, 0x0030_3A4D);
+    if FILE_SEL >= 0 && (FILE_SEL as usize) < ROW_COUNT {
+        let row = &(*(&raw const ROWS_LIST))[FILE_SEL as usize];
+        if !row.dir {
+            let mut path = [0u8; 96];
+            let len = join(&row.name[..row.len], &mut path);
+            if let Some(data) = core::str::from_utf8(&path[..len]).ok().and_then(|p| fs::file_data(p)) {
+                let sample = &data[..data.len().min(300)];
+                if sample.iter().all(|b| *b == b'\n' || *b == b'\t' || (32..127).contains(b)) {
+                    let mut r = 0;
+                    for part in sample.split(|b| *b == b'\n').take(6) {
+                        text(cx + 12, py + 8 + r * 16, &part[..part.len().min(((cw - 24) / 8) as usize)], MUTED);
+                        r += 1;
+                    }
+                } else {
+                    say(cx + 12, py + 8, MUTED, format_args!("Binary file, {} bytes", data.len()));
+                }
+            }
+        }
+    } else {
+        say(cx + 12, py + 8, MUTED, format_args!("Double-click a folder to open it."));
+    }
+}
+
+unsafe fn click_files(cx: i32, cy: i32, cw: i32, ch: i32, double: bool) {
+    files_collect();
+    let visible = ((ch - FILE_LIST_Y - FILE_PREVIEW) / FILE_ROW).max(1);
+    if MY < cy + FILE_LIST_Y || MY >= cy + FILE_LIST_Y + visible * FILE_ROW || MX < cx + 4 || MX >= cx + cw - 4 {
+        return;
+    }
+    let index = FILE_SCROLL + (MY - cy - FILE_LIST_Y) / FILE_ROW;
+    if index as usize >= ROW_COUNT {
+        return;
+    }
+    FILE_SEL = index;
+    if double {
+        let row = &(*(&raw const ROWS_LIST))[index as usize];
+        if row.dir {
+            if &row.name[..row.len] == b".." {
+                let dir = file_dir().as_bytes();
+                let cut = dir.iter().rposition(|b| *b == b'/').unwrap_or(0).max(1);
+                FILE_DIR_LEN = cut;
+            } else {
+                let mut path = [0u8; 96];
+                let len = join(&row.name[..row.len], &mut path);
+                if len < 64 {
+                    (&raw mut FILE_DIR as *mut u8).copy_from_nonoverlapping(path.as_ptr(), len);
+                    FILE_DIR_LEN = len;
+                }
+            }
+            FILE_SEL = -1;
+            FILE_SCROLL = 0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- software
+
+struct Hit {
+    name: [u8; 24],
+    nl: usize,
+    version: [u8; 16],
+    vl: usize,
+    desc: [u8; 64],
+    dl: usize,
+}
+
+const NO_HIT: Hit = Hit { name: [0; 24], nl: 0, version: [0; 16], vl: 0, desc: [0; 64], dl: 0 };
+static mut HITS: [Hit; 12] = [NO_HIT; 12];
+static mut HIT_COUNT: usize = 0;
+
+const SOFT_ROW: i32 = 42;
+const SOFT_LIST_Y: i32 = 70;
+
+unsafe fn soft_collect() {
+    HIT_COUNT = 0;
+    let term = core::slice::from_raw_parts((&raw const SEARCH) as *const u8, SEARCH_LEN);
+    if term.len() < 2 {
+        return;
+    }
+    let hits = &raw mut HITS as *mut Hit;
+    let mut skip = SOFT_SCROLL;
+    apk::for_each_match(term, |name, version, desc| {
+        if skip > 0 {
+            skip -= 1;
+            return;
+        }
+        if HIT_COUNT < 12 {
+            let hit = &mut *hits.add(HIT_COUNT);
+            hit.nl = name.len().min(24);
+            hit.name[..hit.nl].copy_from_slice(&name[..hit.nl]);
+            hit.vl = version.len().min(16);
+            hit.version[..hit.vl].copy_from_slice(&version[..hit.vl]);
+            hit.dl = desc.len().min(64);
+            hit.desc[..hit.dl].copy_from_slice(&desc[..hit.dl]);
+            HIT_COUNT += 1;
+        }
+    });
+}
+
+unsafe fn draw_software(cx: i32, cy: i32, cw: i32, ch: i32) {
+    rect(cx, cy, cw, ch, PANEL);
+    button(cx + 10, cy + 10, 120, 28, "Update index", ACCENT);
+    rect(cx + 142, cy + 10, cw - 154, 28, 0x000D_121B);
+    frame(cx + 142, cy + 10, cw - 154, 28, if hover(cx + 142, cy + 10, cw - 154, 28) { ACCENT } else { 0x0030_3A4D });
+    let term = core::slice::from_raw_parts((&raw const SEARCH) as *const u8, SEARCH_LEN);
+    if term.is_empty() {
+        say(cx + 152, cy + 16, MUTED, format_args!("Search packages..."));
+    } else {
+        text(cx + 152, cy + 16, term, TEXT);
+        if (uptime_ms() / 500) % 2 == 0 {
+            rect(cx + 152 + SEARCH_LEN as i32 * 8, cy + 16, 2, 16, TEXT);
+        }
+    }
+    let status = core::slice::from_raw_parts((&raw const STATUS) as *const u8, STATUS_LEN);
+    text(cx + 12, cy + 46, status, GREEN);
+    if apk::package_count() == 0 {
+        say(cx + 24, cy + 130, MUTED, format_args!("Click 'Update index' to download the Alpine package list."));
+        say(cx + 24, cy + 152, MUTED, format_args!("Then type a name above, e.g. busybox, curl, nano."));
+        return;
+    }
+    if term.len() < 2 {
+        say(cx + 24, cy + 130, MUTED, format_args!("{} packages available. Type at least 2 letters.", apk::package_count()));
+        return;
+    }
+    soft_collect();
+    let mut y = cy + SOFT_LIST_Y;
+    let mut i = 0;
+    while i < HIT_COUNT && y + SOFT_ROW <= cy + ch {
+        let hit = &(*(&raw const HITS))[i];
+        rect(cx + 8, y, cw - 16, SOFT_ROW - 4, 0x001B_2332);
+        text(cx + 18, y + 4, &hit.name[..hit.nl], TEXT);
+        text(cx + 18 + hit.nl as i32 * 8 + 12, y + 4, &hit.version[..hit.vl], MUTED);
+        text(cx + 18, y + 22, &hit.desc[..hit.dl.min(((cw - 150) / 8) as usize)], MUTED);
+        let name = core::str::from_utf8_unchecked(&hit.name[..hit.nl]);
+        if fs::overlay_has_owner(name) {
+            button(cx + cw - 104, y + 6, 88, 26, "Remove", RED);
+        } else {
+            button(cx + cw - 104, y + 6, 88, 26, "Install", 0x0022_9B5A);
+        }
+        y += SOFT_ROW;
+        i += 1;
+    }
+    if HIT_COUNT == 0 {
+        say(cx + 24, cy + 130, MUTED, format_args!("No packages match."));
+    }
+}
+
+unsafe fn click_software(cx: i32, cy: i32, cw: i32, ch: i32) {
+    if hover(cx + 10, cy + 10, 120, 28) {
+        set_status(format_args!("Downloading the Alpine index..."));
+        tick(true);
+        match apk::update("dl-cdn.alpinelinux.org", "/alpine/latest-stable/main/x86_64/APKINDEX.tar.gz") {
+            Ok(count) => set_status(format_args!("Index loaded: {} packages.", count)),
+            Err(reason) => set_status(format_args!("Update failed: {}", reason)),
+        }
+        return;
+    }
+    soft_collect();
+    let mut y = cy + SOFT_LIST_Y;
+    let mut i = 0;
+    while i < HIT_COUNT && y + SOFT_ROW <= cy + ch {
+        if hover(cx + cw - 104, y + 6, 88, 26) {
+            let hit = &(*(&raw const HITS))[i];
+            let mut name = [0u8; 24];
+            name[..hit.nl].copy_from_slice(&hit.name[..hit.nl]);
+            let name = core::str::from_utf8_unchecked(&name[..hit.nl]);
+            if fs::overlay_has_owner(name) {
+                let _ = fs::package_remove(name);
+                set_status(format_args!("Removed {}.", name));
+            } else {
+                set_status(format_args!("Installing {}...", name));
+                tick(true);
+                let code = fs::package_install(name);
+                match code {
+                    0 => set_status(format_args!("Installed {}. Run it from the Terminal.", name)),
+                    -74 => set_status(format_args!("{}: checksum mismatch, not installed.", name)),
+                    -5 => set_status(format_args!("{}: download failed.", name)),
+                    -28 => set_status(format_args!("{}: package store is full.", name)),
+                    _ => set_status(format_args!("{}: install failed ({}).", name, code)),
+                }
+            }
+            return;
+        }
+        y += SOFT_ROW;
+        i += 1;
+    }
+}
+
+unsafe fn key_software(byte: u8) {
+    match byte {
+        8 | 0x7F => SEARCH_LEN = SEARCH_LEN.saturating_sub(1),
+        32..=126 if SEARCH_LEN < 24 => {
+            SEARCH[SEARCH_LEN] = byte;
+            SEARCH_LEN += 1;
+        }
+        _ => return,
+    }
+    SOFT_SCROLL = 0;
+}
+
+// ---------------------------------------------------------------- monitor, tasks, network
+
+unsafe fn memory_numbers() -> (u64, u64, u64) {
+    BOOT_FRAMES = BOOT_FRAMES.max(memory::free_frames());
+    let image = memory::image_bytes() / 1_048_576;
+    let free = memory::free_frames() * 4 / 1024;
+    let total = BOOT_FRAMES * 4 / 1024 + image;
+    (total, total - free, free)
+}
+
+unsafe fn meter(x: i32, y: i32, w: i32, fraction: u32, color: u32) {
+    rect(x, y, w, 12, 0x000D_121B);
+    rect(x, y, w * fraction.min(100) as i32 / 100, 12, color);
+    frame(x, y, w, 12, 0x0030_3A4D);
+}
+
+unsafe fn draw_monitor(cx: i32, cy: i32, cw: i32, ch: i32) {
+    rect(cx, cy, cw, ch, PANEL);
+    let (total, used, free) = memory_numbers();
+    let percent = (used * 100 / total.max(1)) as u32;
+    say(cx + 16, cy + 14, TEXT, format_args!("Memory"));
+    say_right(cx + cw - 16, cy + 14, MUTED, format_args!("{} / {} MB", used, total));
+    meter(cx + 16, cy + 38, cw - 32, percent, if percent > 85 { RED } else { ACCENT });
+    say(cx + 16, cy + 60, MUTED, format_args!("{} MB free, kernel image {} MB", free, memory::image_bytes() / 1_048_576));
+
+    let store_used = (16 * 1024 - fs::arena_free() / 1024) as u32;
+    say(cx + 16, cy + 92, TEXT, format_args!("Package store"));
+    say_right(cx + cw - 16, cy + 92, MUTED, format_args!("{} / 16384 KB", store_used));
+    meter(cx + 16, cy + 116, cw - 32, store_used * 100 / 16384, GREEN);
+
+    let up = uptime_ms() / 1000;
+    say(cx + 16, cy + 148, MUTED, format_args!("Uptime {}:{:02}:{:02}   Index {} packages", up / 3600, up / 60 % 60, up % 60, apk::package_count()));
+    say(cx + 16, cy + 168, MUTED, format_args!("System calls {}", SYSCALLS));
+
+    say(cx + 16, cy + 198, TEXT, format_args!("Memory use, last minute"));
+    let base = cy + ch - 20;
+    let mut i = 0;
+    while i < 60 {
+        let height = HISTORY[i] as i32 * 80 / 100;
+        rect(cx + 16 + i as i32 * ((cw - 32) / 60), base - height, ((cw - 32) / 60 - 1).max(1), height.max(1), ACCENT);
+        i += 1;
+    }
+}
+
+unsafe fn draw_tasks(cx: i32, cy: i32, cw: i32, ch: i32) {
+    rect(cx, cy, cw, ch, PANEL);
+    rect(cx, cy, cw, 28, 0x001B_2332);
+    say(cx + 14, cy + 6, MUTED, format_args!("PID"));
+    say(cx + 70, cy + 6, MUTED, format_args!("Name"));
+    say(cx + 250, cy + 6, MUTED, format_args!("State"));
+    let mut rows: [(&str, &str); 4] = [("kernel", "running"), ("desktop", "running"), ("sh", "waiting"), ("", "")];
+    let mut count = 3;
+    let child = exec::name();
+    if !child.is_empty() {
+        rows[3] = (core::str::from_utf8_unchecked(child), "running");
+        rows[2].1 = "blocked";
+        count = 4;
+    }
+    for (i, (name, state)) in rows.iter().take(count).enumerate() {
+        let y = cy + 40 + i as i32 * 26;
+        say(cx + 14, y, TEXT, format_args!("{}", i));
+        say(cx + 70, y, TEXT, format_args!("{}", name));
+        say(cx + 250, y, if *state == "running" { GREEN } else { MUTED }, format_args!("{}", state));
+    }
+    say(cx + 14, cy + ch - 28, MUTED, format_args!("{} tasks, {} system calls", count, SYSCALLS));
+}
+
+unsafe fn draw_network(cx: i32, cy: i32, cw: i32, ch: i32) {
+    rect(cx, cy, cw, ch, PANEL);
+    let up = net::is_host() || net::ip().is_some();
+    rect(cx + 18, cy + 22, 14, 14, if up { GREEN } else { RED });
+    say(cx + 42, cy + 20, TEXT, format_args!("{}", if up { "Connected" } else { "No link" }));
+    if net::is_host() {
+        say(cx + 18, cy + 56, MUTED, format_args!("Via the emulator's host sockets"));
+    } else if let Some(ip) = net::ip() {
+        say(cx + 18, cy + 56, MUTED, format_args!("IP address  {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]));
+        let mac = crate::virtio_net::MAC;
+        say(cx + 18, cy + 76, MUTED, format_args!("MAC {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]));
+    }
+    say(cx + 18, cy + 100, MUTED, format_args!("Downloaded {} KB this session", net::received() / 1024));
+    say(cx + 18, cy + 120, MUTED, format_args!("Mirror dl-cdn.alpinelinux.org"));
+    button(cx + 18, cy + 158, 160, 30, "Test connection", ACCENT);
+    let result = core::slice::from_raw_parts((&raw const NET_RESULT) as *const u8, NET_RESULT_LEN);
+    text(cx + 18, cy + 202, result, GREEN);
+}
+
+unsafe fn click_network(cx: i32, cy: i32) {
+    if hover(cx + 18, cy + 158, 160, 30) {
+        let text = line(format_args!("Contacting the mirror..."));
+        (&raw mut NET_RESULT as *mut u8).copy_from_nonoverlapping(text.data.as_ptr(), text.length);
+        NET_RESULT_LEN = text.length;
+        tick(true);
+        let start = _rdtsc();
+        let blob = core::slice::from_raw_parts_mut((&raw mut apk::BLOB) as *mut u8, 65536);
+        let outcome = net::get("dl-cdn.alpinelinux.org", "/alpine/latest-stable/releases/x86_64/latest-releases.yaml", blob);
+        let ms = (_rdtsc() - start) / CYCLES_PER_MS;
+        let text = match outcome {
+            Ok((status, length)) => line(format_args!("HTTP {} - {} bytes in {} ms", status, length, ms)),
+            Err(reason) => line(format_args!("Failed: {}", reason)),
+        };
+        let n = text.length.min(96);
+        (&raw mut NET_RESULT as *mut u8).copy_from_nonoverlapping(text.data.as_ptr(), n);
+        NET_RESULT_LEN = n;
+    }
+}
+
+// ---------------------------------------------------------------- windows
+
+unsafe fn find_open(app: App) -> Option<usize> {
+    (0..8).find(|&i| WINS[i].open && WINS[i].app == app)
+}
+
+unsafe fn raise(index: usize) {
+    let mut at = 0;
+    while at < ZN && Z[at] as usize != index {
+        at += 1;
+    }
+    if at < ZN {
+        while at + 1 < ZN {
+            Z[at] = Z[at + 1];
+            at += 1;
+        }
+        Z[ZN - 1] = index as u8;
+    }
+}
+
+unsafe fn open_app(app: App) {
+    if let Some(i) = find_open(app) {
+        WINS[i].min = false;
+        raise(i);
+        DIRTY = true;
+        return;
+    }
+    if let Some(slot) = (0..8).find(|&i| !WINS[i].open) {
+        let (w, h) = app_size(app);
+        let n = ZN as i32;
+        WINS[slot] = Win { open: true, min: false, app, x: 60 + 28 * n, y: 40 + 24 * n, w, h };
+        Z[ZN] = slot as u8;
+        ZN += 1;
+        raise(slot);
+    }
+    DIRTY = true;
+}
+
+unsafe fn close_win(index: usize) {
+    WINS[index].open = false;
+    let mut at = 0;
+    while at < ZN && Z[at] as usize != index {
+        at += 1;
+    }
+    while at + 1 < ZN {
+        Z[at] = Z[at + 1];
+        at += 1;
+    }
+    ZN -= 1;
+    DIRTY = true;
+}
+
+fn content(w: &Win) -> (i32, i32, i32, i32) {
+    (w.x + 1, w.y + TITLE, w.w - 2, w.h - TITLE - 1)
+}
+
+unsafe fn draw_window(index: usize, top: bool) {
+    let w = WINS[index];
+    rect(w.x + 5, w.y + 6, w.w, w.h, 0x0005_080D);
+    rect(w.x, w.y, w.w, w.h, if top { ACCENT } else { 0x003A_4558 });
+    rect(w.x + 1, w.y + 1, w.w - 2, TITLE - 1, if top { TITLE_ACTIVE } else { TITLE_IDLE });
+    say(w.x + 12, w.y + 6, TEXT, format_args!("{}", app_name(w.app)));
+    let over_close = hover(w.x + w.w - 30, w.y + 4, 24, 20);
+    let over_min = hover(w.x + w.w - 58, w.y + 4, 24, 20);
+    if over_close {
+        rect(w.x + w.w - 30, w.y + 4, 24, 20, RED);
+    }
+    if over_min {
+        rect(w.x + w.w - 58, w.y + 4, 24, 20, 0x0040_4D66);
+    }
+    text(w.x + w.w - 24, w.y + 6, b"x", TEXT);
+    text(w.x + w.w - 52, w.y + 4, b"_", TEXT);
+    let (cx, cy, cw, ch) = content(&w);
+    match w.app {
+        App::Terminal => draw_terminal(cx, cy, cw, ch, top),
+        App::Files => draw_files(cx, cy, cw, ch),
+        App::Software => draw_software(cx, cy, cw, ch),
+        App::Monitor => draw_monitor(cx, cy, cw, ch),
+        App::Tasks => draw_tasks(cx, cy, cw, ch),
+        App::Network => draw_network(cx, cy, cw, ch),
+    }
+}
+
+unsafe fn draw_icon(app: App, x: i32, y: i32) {
+    let tile = match app {
+        App::Terminal => 0x0024_3042,
+        App::Files => 0x00B9_7A1E,
+        App::Software => 0x0022_9B5A,
+        App::Monitor => 0x006B_4FD8,
+        App::Tasks => 0x00C2_5B2A,
+        App::Network => 0x001F_7AC4,
+    };
+    rect(x, y, 56, 56, tile);
+    match app {
+        App::Terminal => {
+            text(x + 10, y + 20, b">_", GREEN);
+        }
+        App::Files => {
+            rect(x + 10, y + 20, 36, 24, 0x00F2_B84B);
+            rect(x + 10, y + 15, 16, 7, 0x00F2_B84B);
+        }
+        App::Software => {
+            rect(x + 12, y + 16, 32, 26, 0x00E8_D6A8);
+            rect(x + 26, y + 16, 4, 26, 0x00B8_9A58);
+        }
+        App::Monitor => {
+            rect(x + 12, y + 30, 8, 14, 0x00FF_FFFF);
+            rect(x + 24, y + 20, 8, 24, 0x00FF_FFFF);
+            rect(x + 36, y + 12, 8, 32, 0x00FF_FFFF);
+        }
+        App::Tasks => {
+            rect(x + 12, y + 14, 32, 5, 0x00FF_FFFF);
+            rect(x + 12, y + 26, 32, 5, 0x00FF_FFFF);
+            rect(x + 12, y + 38, 32, 5, 0x00FF_FFFF);
+        }
+        App::Network => {
+            rect(x + 12, y + 36, 7, 8, 0x00FF_FFFF);
+            rect(x + 24, y + 28, 7, 16, 0x00FF_FFFF);
+            rect(x + 36, y + 18, 7, 26, 0x00FF_FFFF);
+        }
+    }
+}
+
+const ICON_X: i32 = 20;
+const ICON_Y: i32 = 18;
+const ICON_STEP: i32 = 96;
+
+unsafe fn draw_scene() {
+    gradient(0, SH, 0x000C_1730, 0x001E_3B6E);
+    for (i, app) in APPS.iter().enumerate() {
+        let y = ICON_Y + i as i32 * ICON_STEP;
+        draw_icon(*app, ICON_X, y);
+        let name = app_name(*app);
+        text(ICON_X + 28 - name.len() as i32 * 4, y + 62, name.as_bytes(), TEXT);
+    }
+    let mut z = 0;
+    while z < ZN {
+        let index = Z[z] as usize;
+        if !WINS[index].min {
+            draw_window(index, z + 1 == ZN);
+        }
+        z += 1;
+    }
+    // Taskbar.
+    rect(0, SH - BAR, SW, BAR, 0x000F_1522);
+    rect(0, SH - BAR, SW, 1, 0x0030_3A4D);
+    rect(6, SH - BAR + 5, 96, 30, if MENU || hover(6, SH - BAR + 5, 96, 30) { 0x0034_5FAE } else { ACCENT });
+    say(6 + 12, SH - BAR + 12, 0x00FF_FFFF, format_args!("TinyOS"));
+    let mut x = 112;
+    let mut z = 0;
+    while z < ZN {
+        let index = Z[z] as usize;
+        let active = z + 1 == ZN && !WINS[index].min;
+        rect(x, SH - BAR + 5, 140, 30, if active { 0x0026_3A5E } else if hover(x, SH - BAR + 5, 140, 30) { 0x001F_2A40 } else { 0x0017_2033 });
+        if active {
+            rect(x, SH - BAR + 33, 140, 2, ACCENT);
+        }
+        say(x + 10, SH - BAR + 12, TEXT, format_args!("{}", app_name(WINS[index].app)));
+        x += 146;
+        z += 1;
+    }
+    let (total, used, _) = memory_numbers();
+    let up = uptime_ms() / 1000;
+    say_right(SW - 14, SH - BAR + 12, MUTED, format_args!("RAM {}%   {}:{:02}:{:02}", used * 100 / total.max(1), up / 3600, up / 60 % 60, up % 60));
+    // Start menu.
+    if MENU {
+        let h = 7 * 34 + 12;
+        let y0 = SH - BAR - h;
+        rect(6, y0, 210, h, 0x0014_1C2B);
+        frame(6, y0, 210, h, 0x003A_4558);
+        for (i, app) in APPS.iter().enumerate() {
+            let y = y0 + 6 + i as i32 * 34;
+            if hover(10, y, 202, 32) {
+                rect(10, y, 202, 32, 0x0026_3A5E);
+            }
+            draw_icon_small(*app, 18, y + 6);
+            say(48, y + 8, TEXT, format_args!("{}", app_name(*app)));
+        }
+        let y = y0 + 6 + 6 * 34;
+        rect(10, y - 2, 202, 1, 0x0030_3A4D);
+        if hover(10, y, 202, 32) {
+            rect(10, y, 202, 32, RED);
+        }
+        say(48, y + 8, TEXT, format_args!("Power off"));
+    }
+}
+
+unsafe fn draw_icon_small(app: App, x: i32, y: i32) {
+    let c = match app {
+        App::Terminal => 0x0024_3042,
+        App::Files => 0x00F2_B84B,
+        App::Software => 0x0022_9B5A,
+        App::Monitor => 0x006B_4FD8,
+        App::Tasks => 0x00C2_5B2A,
+        App::Network => 0x001F_7AC4,
+    };
+    rect(x, y, 20, 20, c);
+}
+
+// ---------------------------------------------------------------- input
+
+unsafe fn window_at(x: i32, y: i32) -> Option<usize> {
+    let mut z = ZN;
+    while z > 0 {
+        z -= 1;
+        let i = Z[z] as usize;
+        let w = WINS[i];
+        if !w.min && inside(x, y, w.x, w.y, w.w, w.h) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+unsafe fn on_press(double: bool) {
+    let (x, y) = (MX, MY);
+    if MENU {
+        let h = 7 * 34 + 12;
+        let y0 = SH - BAR - h;
+        if inside(x, y, 6, y0, 210, h) {
+            let item = (y - y0 - 6) / 34;
+            if (0..6).contains(&item) {
+                open_app(APPS[item as usize]);
+            } else if item == 6 && pv::present() {
+                pv::call(pv::OP_POWEROFF, 0, 0, 0, 0);
+            }
+        }
+        MENU = false;
+        DIRTY = true;
+        if inside(x, y, 6, y0, 210, h) {
+            return;
+        }
+    }
+    if y >= SH - BAR {
+        if inside(x, y, 6, SH - BAR + 5, 96, 30) {
+            MENU = !MENU;
+        } else {
+            let mut bx = 112;
+            let mut z = 0;
+            while z < ZN {
+                let index = Z[z] as usize;
+                if inside(x, y, bx, SH - BAR + 5, 140, 30) {
+                    if z + 1 == ZN && !WINS[index].min {
+                        WINS[index].min = true;
+                    } else {
+                        WINS[index].min = false;
+                        raise(index);
+                    }
+                    break;
+                }
+                bx += 146;
+                z += 1;
+            }
+        }
+        DIRTY = true;
+        return;
+    }
+    if let Some(index) = window_at(x, y) {
+        raise(index);
+        let w = WINS[index];
+        DIRTY = true;
+        if inside(x, y, w.x + w.w - 30, w.y + 4, 24, 20) {
+            close_win(index);
+        } else if inside(x, y, w.x + w.w - 58, w.y + 4, 24, 20) {
+            WINS[index].min = true;
+        } else if y < w.y + TITLE {
+            DRAG = Some((index, x - w.x, y - w.y));
+        } else {
+            let (cx, cy, cw, ch) = content(&w);
+            match w.app {
+                App::Files => click_files(cx, cy, cw, ch, double),
+                App::Software => click_software(cx, cy, cw, ch),
+                App::Network => click_network(cx, cy),
+                _ => {}
+            }
+        }
+        return;
+    }
+    for (i, app) in APPS.iter().enumerate() {
+        let iy = ICON_Y + i as i32 * ICON_STEP;
+        if inside(x, y, ICON_X - 8, iy - 4, 72, 84) && double {
+            open_app(*app);
+        }
+    }
+    DIRTY = true;
+}
+
+unsafe fn poll_mouse() {
+    if !pv::present() || IN_POLL {
+        return;
+    }
+    IN_POLL = true;
+    let state = pv::call(12, 0, 0, 0, 0);
+    let clock = _rdtsc();
+    let (buttons, x, y, wheel) = ((state & 0xFF) as u8, ((state >> 8) & 0xFFFF) as i32, ((state >> 24) & 0xFFFF) as i32, (state >> 40) as u8 as i8);
+    if x != MX || y != MY {
+        MX = x;
+        MY = y;
+        if let Some((index, dx, dy)) = DRAG {
+            WINS[index].x = (x - dx).clamp(-WINS[index].w + 80, SW - 80);
+            WINS[index].y = (y - dy).clamp(0, SH - BAR - TITLE);
+            DIRTY = true;
+        } else if inside(x, y, 0, 0, SW, SH) {
+            DIRTY = DIRTY || (BUTTONS != 0) || MENU || true;
+        }
+    }
+    if buttons & 1 != 0 && BUTTONS & 1 == 0 && clock.wrapping_sub(RELEASED_AT) > 40 * CYCLES_PER_MS {
+        let now = _rdtsc();
+        let double = now.wrapping_sub(LAST_CLICK) < 500 * CYCLES_PER_MS && (MX - LAST_CLICK_AT.0).abs() < 6 && (MY - LAST_CLICK_AT.1).abs() < 6;
+        LAST_CLICK = now;
+        LAST_CLICK_AT = (MX, MY);
+        BUTTONS = buttons;
+        on_press(double);
+    }
+    if buttons & 1 == 0 && BUTTONS & 1 != 0 {
+        DRAG = None;
+        RELEASED_AT = clock;
+    }
+    BUTTONS = buttons;
+    if wheel != 0 {
+        if let Some(index) = window_at(MX, MY) {
+            match WINS[index].app {
+                App::Files => FILE_SCROLL = (FILE_SCROLL - wheel as i32).clamp(0, (ROW_COUNT as i32 - 4).max(0)),
+                App::Software => SOFT_SCROLL = (SOFT_SCROLL - wheel as i32).max(0),
+                _ => {}
+            }
+            DIRTY = true;
+        }
+    }
+    IN_POLL = false;
+}
+
+/// Keyboard routing. Returns true when the focused app consumed the key; false hands it to
+/// the shell.
+pub unsafe fn key(byte: u8) -> bool {
+    if !READY || ZN == 0 {
+        return false;
+    }
+    let focused = WINS[Z[ZN - 1] as usize];
+    if focused.min {
+        return false;
+    }
+    match focused.app {
+        App::Terminal => false,
+        App::Software => {
+            key_software(byte);
+            DIRTY = true;
+            true
+        }
+        App::Files => {
+            if byte == 8 && FILE_DIR_LEN > 1 {
+                let dir = file_dir().as_bytes();
+                FILE_DIR_LEN = dir.iter().rposition(|b| *b == b'/').unwrap_or(0).max(1);
+                FILE_SEL = -1;
+                DIRTY = true;
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+// ---------------------------------------------------------------- frame loop
+
+const ARROW: [&str; 17] = [
+    "X", "XX", "XOX", "XOOX", "XOOOX", "XOOOOX", "XOOOOOX", "XOOOOOOX", "XOOOOOOOX", "XOOOOOXXXX", "XOOXOOX", "XOX XOOX",
+    "XX  XOOX", "X    XOOX", "     XOOX", "      XOOX", "       XX",
+];
+
+unsafe fn blit(x0: i32, y0: i32, w: i32, h: i32) {
+    if FB.is_null() {
+        return;
+    }
+    let (xa, ya) = (x0.max(0), y0.max(0));
+    let (xb, yb) = ((x0 + w).min(SW), (y0 + h).min(SH));
+    let mut y = ya;
+    while y < yb {
+        core::ptr::copy_nonoverlapping(back().add((y * SW + xa) as usize), FB.add((y * STRIDE + xa) as usize), (xb - xa) as usize);
+        y += 1;
+    }
+}
+
+unsafe fn draw_cursor() {
+    if FB.is_null() || !pv::present() {
+        return;
+    }
+    for (r, row) in ARROW.iter().enumerate() {
+        for (c, ch) in row.bytes().enumerate() {
+            let (x, y) = (MX + c as i32, MY + r as i32);
+            if x < SW && y < SH && ch != b' ' {
+                *FB.add((y * STRIDE + x) as usize) = if ch == b'X' { 0x0000_0000 } else { 0x00FF_FFFF };
+            }
+        }
+    }
+}
+
+/// Polls the mouse, redraws the scene if needed, and moves the pointer. Rate limited.
+pub unsafe fn tick(force: bool) {
+    if !READY {
+        return;
+    }
+    let now = _rdtsc();
+    if !force && now.wrapping_sub(LAST_TICK) < 10 * CYCLES_PER_MS {
+        return;
+    }
+    LAST_TICK = now;
+    poll_mouse();
+    if now.wrapping_sub(LAST_SECOND) > 1000 * CYCLES_PER_MS {
+        LAST_SECOND = now;
+        let (total, used, _) = memory_numbers();
+        let mut i = 0;
+        while i < 59 {
+            HISTORY[i] = HISTORY[i + 1];
+            i += 1;
+        }
+        HISTORY[59] = (used * 100 / total.max(1)) as u8;
+        DIRTY = true;
+    }
+    if DIRTY {
+        DIRTY = false;
+        draw_scene();
+        blit(0, 0, SW, SH);
+        draw_cursor();
+        SHOWN_X = MX;
+        SHOWN_Y = MY;
+    } else if MX != SHOWN_X || MY != SHOWN_Y {
+        blit(SHOWN_X, SHOWN_Y, 12, 18);
+        draw_cursor();
+        SHOWN_X = MX;
+        SHOWN_Y = MY;
+    }
+}

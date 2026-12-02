@@ -100,12 +100,6 @@ syscall_entry:
 
     iretq
 
-.section .data
-.align 16
-.global syscall_stack_ptr
-syscall_stack_ptr:
-    .quad syscall_stack_top
-
 .section .bss
 .align 16
 child_parent_rsp:
@@ -116,14 +110,3 @@ syscall_user_rsp:
 .align 16
 syscall_result:
     .quad 0
-.align 16
-syscall_stack:
-    .skip 16384
-.global syscall_stack_top
-syscall_stack_top:
-.align 16
-.global syscall_stack_b_top
-    .skip 65536
-syscall_stack_b_top:
-
-

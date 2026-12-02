@@ -76,3 +76,17 @@ pub unsafe fn test_pattern() {
         serial::write_str("fb: test pattern drawn\n");
     }
 }
+
+/// Moves the rows `y0 + dy .. y0 + height` up to `y0` and clears the exposed bottom rows.
+pub unsafe fn scroll_up(y0: u32, height: u32, dy: u32, background: u32) {
+    if let Some(fb) = FB {
+        let pixels = fb.base as *mut u32;
+        let row_words = fb.stride as usize;
+        let mut y = y0;
+        while y + dy < y0 + height && y + dy < fb.height {
+            core::ptr::copy(pixels.add((y + dy) as usize * row_words), pixels.add(y as usize * row_words), fb.width as usize);
+            y += 1;
+        }
+        fill_rect(0, y, fb.width, (y0 + height).saturating_sub(y), background);
+    }
+}

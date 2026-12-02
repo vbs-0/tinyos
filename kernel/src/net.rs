@@ -265,11 +265,17 @@ fn parse_response(out: &mut [u8], length: usize) -> Result<(u16, usize), &'stati
         parts.next().and_then(|code| core::str::from_utf8(code).ok()).and_then(|code| code.parse().ok()).unwrap_or(0)
     };
     let body = length - header_end;
+    unsafe { RECEIVED += length as u64 };
     out.copy_within(header_end..length, 0);
     Ok((status, body))
 }
 
 static mut HOST: bool = false;
+static mut RECEIVED: u64 = 0;
+
+pub fn received() -> u64 {
+    unsafe { RECEIVED }
+}
 
 /// Uses the emulator's host sockets instead of a NIC (paravirtual path).
 pub unsafe fn init_host() {
