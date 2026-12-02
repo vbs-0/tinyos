@@ -1,4 +1,4 @@
-﻿#![no_std]
+#![no_std]
 #![no_main]
 
 use core::arch::asm;
@@ -215,6 +215,79 @@ fn fetch(url: &[u8]) {
     write(b"\n");
 }
 
+fn exists(path: &[u8]) -> bool {
+    let fd = open(path);
+    if fd >= 0 {
+        close(fd as u64);
+        true
+    } else {
+        false
+    }
+}
+
+fn run_program(path: &[u8], words: &[&[u8]]) {
+    let mut path_buffer = [0u8; 64];
+    let path_length = path.len().min(63);
+    path_buffer[..path_length].copy_from_slice(&path[..path_length]);
+    let mut storage = [[0u8; 64]; 16];
+    let mut pointers = [0u64; 17];
+    let mut count = 0usize;
+    for word in words.iter().take(16) {
+        let length = word.len().min(63);
+        storage[count][..length].copy_from_slice(&word[..length]);
+        pointers[count] = storage[count].as_ptr() as u64;
+        count += 1;
+    }
+    let status = syscall3(59, path_buffer.as_ptr() as u64, pointers.as_ptr() as u64, 0) as i64;
+    if status < 0 {
+        write(match status {
+            -8 => &b"exec: not a supported executable (static-PIE x86_64 only)\n"[..],
+            -12 => &b"exec: out of memory\n"[..],
+            -11 => &b"exec: program crashed\n"[..],
+            _ => &b"exec: failed\n"[..],
+        });
+    } else if status != 0 {
+        write(b"[exit ");
+        write_dec(status as u64);
+        write(b"]\n");
+    }
+}
+
+fn external(command: &[u8], argument: &[u8]) -> bool {
+    let mut path = [0u8; 64];
+    let prefix = b"/bin/";
+    if command.len() + prefix.len() >= 64 {
+        return false;
+    }
+    path[..prefix.len()].copy_from_slice(prefix);
+    path[prefix.len()..prefix.len() + command.len()].copy_from_slice(command);
+    let path = &path[..prefix.len() + command.len()];
+
+    let mut words: [&[u8]; 16] = [&[]; 16];
+    let mut count = 0usize;
+    let direct = exists(path);
+    let busybox = b"/bin/busybox.static";
+    if !direct && !exists(busybox) {
+        return false;
+    }
+    if direct {
+        words[0] = command;
+        count = 1;
+    } else {
+        words[0] = b"busybox.static";
+        words[1] = command;
+        count = 2;
+    }
+    for word in argument.split(|byte| *byte == b' ') {
+        if !word.is_empty() && count < 16 {
+            words[count] = word;
+            count += 1;
+        }
+    }
+    run_program(if direct { path } else { busybox }, &words[..count]);
+    true
+}
+
 fn pkg_call(number: u64, name: &[u8]) -> i64 {
     let mut buffer = [0u8; 64];
     let length = name.len().min(63);
@@ -275,9 +348,11 @@ pub extern "C" fn _start() -> ! {
             continue;
         }
 
-        write(b"[cmd:");
-        write(trimmed);
-        write(b"]\n");
+        if external(command, argument) {
+            continue;
+        }
+        write(command);
+        write(b": command not found (try: pkg update, pkg install busybox-static)\n");
     }
 
     syscall3(60, 0, 0, 0);

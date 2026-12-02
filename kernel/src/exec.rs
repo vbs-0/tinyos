@@ -1,0 +1,351 @@
+//! Runs a statically linked Linux ELF (static-PIE) as a ring-3 child of the shell.
+//!
+//! The child shares the kernel's address space but lives in its own high virtual range
+//! (load bias 0x40_0000_0000). `run` blocks until the child calls exit/exit_group or
+//! faults, then unmaps everything it mapped. The Linux syscall subset needed by musl
+//! programs such as busybox lives here too.
+
+use core::arch::asm;
+
+use crate::memory;
+use crate::paging;
+use crate::serial;
+
+extern "sysv64" {
+    fn run_child(entry: u64, stack_top: u64) -> i64;
+    fn child_return(status: i64) -> !;
+    static mut syscall_stack_ptr: u64;
+    static syscall_stack_top: u8;
+    static syscall_stack_b_top: u8;
+}
+
+const LOAD_BASE: u64 = 0x40_0000_0000;
+const BRK_BASE: u64 = 0x41_0000_0000;
+const BRK_LIMIT: u64 = 64 * 1024 * 1024;
+const MMAP_BASE: u64 = 0x42_0000_0000;
+const STACK_TOP: u64 = 0x43_0000_0000;
+const STACK_PAGES: u64 = 128;
+
+static mut ACTIVE: bool = false;
+static mut LOAD_PAGES: u64 = 0;
+static mut BRK_CUR: u64 = BRK_BASE;
+static mut BRK_MAPPED: u64 = BRK_BASE;
+static mut MMAP_NEXT: u64 = MMAP_BASE;
+static mut RANDOM: u64 = 0x2545_F491_4F6C_DD1D;
+
+pub fn active() -> bool {
+    unsafe { ACTIVE }
+}
+
+unsafe fn rd16(base: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([base[at], base[at + 1]])
+}
+unsafe fn rd32(base: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(base[at..at + 4].try_into().unwrap())
+}
+unsafe fn rd64(base: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(base[at..at + 8].try_into().unwrap())
+}
+
+/// Maps (or reuses) one zeroed user page. Pages start writable so the loader can fill them.
+unsafe fn user_page(vaddr: u64, writable: bool, executable: bool) -> bool {
+    if let Some(entry) = paging::leaf_pte(vaddr) {
+        if *entry & 1 != 0 {
+            paging::allow(entry, writable, executable);
+            return true;
+        }
+    }
+    let frame = match memory::alloc_frame() {
+        Some(frame) => frame,
+        None => return false,
+    };
+    core::ptr::write_bytes(frame as *mut u8, 0, 4096);
+    paging::map_4k(vaddr, frame, writable, executable, true)
+}
+
+unsafe fn map_range(vaddr: u64, length: u64, writable: bool, executable: bool) -> bool {
+    let start = vaddr & !0xFFF;
+    let end = (vaddr + length + 0xFFF) & !0xFFF;
+    let mut page = start;
+    while page < end {
+        if !user_page(page, writable, executable) {
+            return false;
+        }
+        page += 4096;
+    }
+    paging::flush();
+    true
+}
+
+struct Loaded {
+    entry: u64,
+    phdr: u64,
+    phnum: u64,
+    pages: u64,
+}
+
+unsafe fn load(elf: &[u8]) -> Result<Loaded, i64> {
+    if elf.len() < 64 || &elf[0..4] != b"\x7fELF" || elf[4] != 2 {
+        return Err(-8);
+    }
+    if rd16(elf, 0x10) != 3 || rd16(elf, 0x12) != 62 {
+        serial::write_str("exec: only static-PIE x86_64 ELF is supported\n");
+        return Err(-8);
+    }
+    let entry = rd64(elf, 0x18);
+    let phoff = rd64(elf, 0x20) as usize;
+    let phentsize = rd16(elf, 0x36) as usize;
+    let phnum = rd16(elf, 0x38) as usize;
+
+    let mut highest = 0u64;
+    let mut phdr_vaddr = 0u64;
+    let mut index = 0usize;
+    while index < phnum {
+        let ph = phoff + index * phentsize;
+        if rd32(elf, ph) == 1 {
+            let flags = rd32(elf, ph + 4);
+            let offset = rd64(elf, ph + 8);
+            let vaddr = rd64(elf, ph + 16) + LOAD_BASE;
+            let filesz = rd64(elf, ph + 32);
+            let memsz = rd64(elf, ph + 40);
+            if !map_range(vaddr, memsz, true, flags & 1 != 0) {
+                return Err(-12);
+            }
+            core::ptr::copy_nonoverlapping(elf.as_ptr().add(offset as usize), vaddr as *mut u8, filesz as usize);
+            highest = highest.max((vaddr + memsz + 0xFFF) & !0xFFF);
+            if (phoff as u64) >= offset && (phoff as u64) < offset + filesz {
+                phdr_vaddr = vaddr + (phoff as u64 - offset);
+            }
+        }
+        index += 1;
+    }
+    index = 0;
+    while index < phnum {
+        let ph = phoff + index * phentsize;
+        if rd32(elf, ph) == 1 && rd32(elf, ph + 4) & 2 == 0 {
+            let vaddr = rd64(elf, ph + 16) + LOAD_BASE;
+            let memsz = rd64(elf, ph + 40);
+            let mut page = vaddr & !0xFFF;
+            while page < vaddr + memsz {
+                if let Some(entry) = paging::leaf_pte(page) {
+                    paging::protect_readonly(entry);
+                }
+                page += 4096;
+            }
+        }
+        index += 1;
+    }
+    index = 0;
+    while index < phnum {
+        let ph = phoff + index * phentsize;
+        if rd32(elf, ph) == 1 && rd32(elf, ph + 4) & 2 != 0 {
+            let vaddr = rd64(elf, ph + 16) + LOAD_BASE;
+            let memsz = rd64(elf, ph + 40);
+            let mut page = vaddr & !0xFFF;
+            while page < vaddr + memsz {
+                if let Some(entry) = paging::leaf_pte(page) {
+                    paging::allow(entry, true, false);
+                }
+                page += 4096;
+            }
+        }
+        index += 1;
+    }
+    paging::flush();
+    Ok(Loaded {
+        entry: entry + LOAD_BASE,
+        phdr: phdr_vaddr,
+        phnum: phnum as u64,
+        pages: (highest - LOAD_BASE) / 4096,
+    })
+}
+
+unsafe fn push_bytes(sp: &mut u64, bytes: &[u8]) -> u64 {
+    *sp -= bytes.len() as u64 + 1;
+    core::ptr::copy_nonoverlapping(bytes.as_ptr(), *sp as *mut u8, bytes.len());
+    *((*sp + bytes.len() as u64) as *mut u8) = 0;
+    *sp
+}
+
+unsafe fn build_stack(loaded: &Loaded, args: &[&[u8]]) -> Result<u64, i64> {
+    if !map_range(STACK_TOP - STACK_PAGES * 4096, STACK_PAGES * 4096, true, false) {
+        return Err(-12);
+    }
+    let mut sp = STACK_TOP - 64;
+    let environment: [&[u8]; 3] = [b"PATH=/bin:/usr/bin", b"HOME=/", b"TERM=dumb"];
+    let mut arg_pointers = [0u64; 16];
+    let mut env_pointers = [0u64; 3];
+    let exec_name = push_bytes(&mut sp, args[0]);
+    for (i, arg) in args.iter().enumerate().take(16) {
+        arg_pointers[i] = push_bytes(&mut sp, arg);
+    }
+    for (i, var) in environment.iter().enumerate() {
+        env_pointers[i] = push_bytes(&mut sp, var);
+    }
+    sp -= 16;
+    RANDOM ^= RANDOM << 13;
+    RANDOM ^= RANDOM >> 7;
+    RANDOM ^= RANDOM << 17;
+    *(sp as *mut u64) = RANDOM;
+    *((sp + 8) as *mut u64) = RANDOM.rotate_left(32) ^ 0x9E37_79B9_7F4A_7C15;
+    let random = sp;
+
+    let auxv: [(u64, u64); 15] = [
+        (3, loaded.phdr),
+        (4, 56),
+        (5, loaded.phnum),
+        (6, 4096),
+        (7, 0),
+        (8, 0),
+        (9, loaded.entry),
+        (11, 0),
+        (12, 0),
+        (13, 0),
+        (14, 0),
+        (17, 100),
+        (23, 0),
+        (25, random),
+        (31, exec_name),
+    ];
+    let count = args.len().min(16);
+    let words = 1 + count + 1 + environment.len() + 1 + (auxv.len() + 1) * 2;
+    sp = (sp - words as u64 * 8) & !15;
+    let mut cursor = sp as *mut u64;
+    let mut put = |value: u64| {
+        *cursor = value;
+        cursor = cursor.add(1);
+    };
+    put(count as u64);
+    for pointer in arg_pointers.iter().take(count) {
+        put(*pointer);
+    }
+    put(0);
+    for pointer in env_pointers.iter() {
+        put(*pointer);
+    }
+    put(0);
+    for (key, value) in auxv.iter() {
+        put(*key);
+        put(*value);
+    }
+    put(0);
+    put(0);
+    Ok(sp)
+}
+
+/// Runs `elf` with `args` and returns the exit status (negative = could not start).
+pub unsafe fn run(elf: &[u8], args: &[&[u8]]) -> i64 {
+    if ACTIVE {
+        return -16;
+    }
+    if args.is_empty() {
+        return -22;
+    }
+    BRK_CUR = BRK_BASE;
+    BRK_MAPPED = BRK_BASE;
+    MMAP_NEXT = MMAP_BASE;
+    LOAD_PAGES = 0;
+
+    let result = match load(elf) {
+        Ok(loaded) => {
+            LOAD_PAGES = loaded.pages;
+            match build_stack(&loaded, args) {
+                Ok(sp) => {
+                    ACTIVE = true;
+                    syscall_stack_ptr = &raw const syscall_stack_b_top as u64;
+                    let status = run_child(loaded.entry, sp);
+                    syscall_stack_ptr = &raw const syscall_stack_top as u64;
+                    ACTIVE = false;
+                    status
+                }
+                Err(code) => code,
+            }
+        }
+        Err(code) => code,
+    };
+
+    paging::unmap_free(LOAD_BASE, LOAD_PAGES);
+    paging::unmap_free(BRK_BASE, (BRK_MAPPED - BRK_BASE) / 4096);
+    paging::unmap_free(MMAP_BASE, (MMAP_NEXT - MMAP_BASE) / 4096);
+    paging::unmap_free(STACK_TOP - STACK_PAGES * 4096, STACK_PAGES);
+    wrmsr(0xC000_0100, 0);
+    result
+}
+
+pub unsafe fn kill(status: i64) -> ! {
+    child_return(status)
+}
+
+unsafe fn wrmsr(msr: u32, value: u64) {
+    asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nomem, nostack));
+}
+
+pub unsafe fn sys_brk(request: u64) -> u64 {
+    if request == 0 || request < BRK_BASE || request > BRK_BASE + BRK_LIMIT {
+        return BRK_CUR;
+    }
+    let target = (request + 0xFFF) & !0xFFF;
+    if target > BRK_MAPPED {
+        if !map_range(BRK_MAPPED, target - BRK_MAPPED, true, false) {
+            return BRK_CUR;
+        }
+        BRK_MAPPED = target;
+    }
+    BRK_CUR = request;
+    request
+}
+
+pub unsafe fn sys_mmap(address: u64, length: u64, prot: u64, flags: u64) -> i64 {
+    if flags & 0x20 == 0 || length == 0 {
+        return -19;
+    }
+    let size = (length + 0xFFF) & !0xFFF;
+    let base = if flags & 0x10 != 0 && address >= MMAP_BASE && address < STACK_TOP {
+        address & !0xFFF
+    } else {
+        let base = MMAP_NEXT;
+        MMAP_NEXT += size;
+        base
+    };
+    if !map_range(base, size, true, prot & 4 != 0) {
+        return -12;
+    }
+    base as i64
+}
+
+pub unsafe fn sys_munmap(address: u64, length: u64) -> i64 {
+    if address >= MMAP_BASE && address < STACK_TOP && address & 0xFFF == 0 {
+        paging::unmap_free(address, (length + 0xFFF) / 4096);
+    }
+    0
+}
+
+pub unsafe fn sys_arch_prctl(code: u64, value: u64) -> i64 {
+    match code {
+        0x1002 => {
+            wrmsr(0xC000_0100, value);
+            0
+        }
+        _ => -22,
+    }
+}
+
+pub unsafe fn sys_uname(buffer: *mut u8) -> i64 {
+    core::ptr::write_bytes(buffer, 0, 65 * 6);
+    for (i, field) in [&b"Linux"[..], b"tinyos", b"6.0.0-tinyos", b"#1", b"x86_64", b"(none)"].iter().enumerate() {
+        core::ptr::copy_nonoverlapping(field.as_ptr(), buffer.add(i * 65), field.len());
+    }
+    0
+}
+
+pub unsafe fn sys_random(buffer: *mut u8, length: usize) -> i64 {
+    let mut i = 0usize;
+    while i < length {
+        RANDOM ^= RANDOM << 13;
+        RANDOM ^= RANDOM >> 7;
+        RANDOM ^= RANDOM << 17;
+        *buffer.add(i) = RANDOM as u8;
+        i += 1;
+    }
+    length as i64
+}

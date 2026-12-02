@@ -28,7 +28,14 @@ $log = & (Join-Path $PSScriptRoot 'shell-test.ps1') -Log 'smoke.log' -Commands @
     'pkg search busybox-static',
     'pkg install busybox-static',
     'ls /bin',
+    'echo hello from busybox',
+    'seq 1 5',
+    'expr 6 * 7',
+    'wc -c /bin/busybox.static',
+    'sha256sum /etc/motd',
+    'false',
     'pkg remove busybox-static',
+    'echo gone',
     'pkg install nosuchpkgxyz'
 ) | Out-String
 $checks = [ordered]@{
@@ -58,6 +65,13 @@ $checks = [ordered]@{
     'apk extracted'          = 'apk: installed 1 files, 1038696 bytes'
     'apk file in /bin'       = 'busybox.static'
     'apk unknown package'    = '[pkg] no such package'
+    'exec busybox echo'      = 'hello from busybox'
+    'exec busybox seq'       = '4' + [char]13 + [char]10 + '5'
+    'exec busybox expr'      = '42'
+    'exec busybox wc'        = '1038696 /bin/busybox.static'
+    'exec busybox sha256'    = '66084d98bad54a4d28cee898929200a65fe53b419be74ce2e6f39b7d2ca4fc0a'
+    'exec exit status'       = '[exit 1]'
+    'no busybox after remove' = 'echo: command not found'
 }
 
 $failed = 0
@@ -79,6 +93,8 @@ if ($failed -gt 0) {
     exit 1
 }
 Write-Output 'SMOKE TEST PASSED'
+
+
 
 
 

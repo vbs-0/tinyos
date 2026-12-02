@@ -22,6 +22,7 @@ mod uefi;
 mod virtio_blk;
 mod virtio_input;
 mod apk;
+mod exec;
 mod net;
 mod virtio_net;
 
@@ -98,6 +99,7 @@ fn panic(_info: &PanicInfo) -> ! {
     serial::write_str("PANIC\n");
     halt()
 }
+
 
 
 

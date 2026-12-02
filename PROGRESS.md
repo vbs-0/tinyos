@@ -30,7 +30,7 @@ Commits: 12 on `master`, working tree clean.
 2. Run the "HI" guest (`emu --guest`), then add virtio-mmio devices and a direct-boot
    loader for the TinyOS kernel.
 3. GUI input (virtio-input or PS/2) and per-app windows.
-4. Network done through plain HTTP: virtio-net + smoltcp 0.14 (DHCP, DNS, TCP) fetches from dl-cdn.alpinelinux.org (HTTP/1.1 200 OK). Shell `fetch <host>/<path>` downloads over HTTP via syscalls 504/505 (528,796-byte APKINDEX.tar.gz verified). `scripts/shell-test.ps1` types commands into the guest over a socket serial. `pkg update` downloads and inflates the real Alpine main index (5,964 packages) in-kernel with miniz_oxide; `pkg search` queries it. `pkg install busybox-static` downloads the real .apk (641,479 bytes), verifies the control-segment SHA-1 against the index, and extracts 1,038,696 bytes into /bin via an arena-backed overlay (512 entries, 16 MiB). Next: run the installed ELF (Linux syscall layer + exec), dependency resolution, TLS, RSA signature verification, persistence.
+4. Network done through plain HTTP: virtio-net + smoltcp 0.14 (DHCP, DNS, TCP) fetches from dl-cdn.alpinelinux.org (HTTP/1.1 200 OK). Shell `fetch <host>/<path>` downloads over HTTP via syscalls 504/505 (528,796-byte APKINDEX.tar.gz verified). `scripts/shell-test.ps1` types commands into the guest over a socket serial. `pkg update` downloads and inflates the real Alpine main index (5,964 packages) in-kernel with miniz_oxide; `pkg search` queries it. `pkg install busybox-static` downloads the real .apk (641,479 bytes), verifies the control-segment SHA-1 against the index, and extracts 1,038,696 bytes into /bin via an arena-backed overlay (512 entries, 16 MiB). The installed ELF runs: syscall 59 spawns a static-PIE Linux child in ring 3 (high virtual range, Linux auxv stack, ~35 Linux syscalls) and the shell falls back to busybox applets (echo, seq, expr, wc, sha256sum, sh, ...). Next: fork/pipe/wait for ash pipelines, /proc, dependency resolution, TLS, RSA signature verification, persistence.
 5. Higher-half relocation (M2 deferred item) and per-process address spaces.
 
 ## Current Stage
@@ -136,6 +136,7 @@ cargo build -p kernel --release --target x86_64-unknown-uefi
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-ovmf.ps1
 cargo +stable-x86_64-pc-windows-gnu build -p emu --release
 ```
+
 
 
 

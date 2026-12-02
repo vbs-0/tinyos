@@ -1,4 +1,4 @@
-//! Interrupt descriptor table and exception stubs.
+﻿//! Interrupt descriptor table and exception stubs.
 //!
 //! All 256 vectors point at a default stub; vectors 0-31 use dedicated stubs that know
 //! whether the CPU pushed an error code. `int3` prints and resumes; every other exception
@@ -107,6 +107,17 @@ pub extern "sysv64" fn isr_dispatch(frame: *mut u64) {
         return;
     }
 
+    if unsafe { *frame.add(18) } & 3 == 3 && crate::exec::active() {
+        serial::write_str("child fault: vector ");
+        serial::write_dec(vector);
+        serial::write_str(" err=");
+        serial::write_dec(error);
+        serial::write_str(" rip=");
+        serial::write_hex(rip);
+        serial::write_str("\n");
+        unsafe { crate::exec::kill(-11) };
+    }
+
     serial::write_str("exception ");
     serial::write_dec(vector);
     serial::write_str(" err=");
@@ -122,3 +133,4 @@ pub extern "sysv64" fn isr_dispatch(frame: *mut u64) {
         unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) }
     }
 }
+

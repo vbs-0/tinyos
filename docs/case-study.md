@@ -603,3 +603,40 @@ busybox.static
 Not done: RSA signature verification of the index and package (SHA-1 over HTTP only proves
 the file matches the index, which itself came over HTTP), dependency resolution, symlinks, file
 modes, and actually running the extracted ELF.
+
+## exec: running a real Alpine binary
+
+`busybox.static` is a static-PIE (`ET_DYN`, `PT_DYNAMIC`, no `PT_PHDR`), so the kernel only has to map
+it at a load bias and hand it a Linux-style initial stack; musl relocates itself. Design:
+
+- **Address range.** The child lives at `0x40_0000_0000` (image), `0x41...` (brk), `0x42...` (mmap),
+  `0x43...` (stack, 512 KiB), all above the 4 GiB identity map, so remapping never steals kernel
+  frames. `paging::map_4k(.., user=true)` sets USER on every level; the identity huge pages stay
+  supervisor-only.
+- **Auxv stack.** argc, argv, a small environment, then AT_PHDR/PHENT/PHNUM/PAGESZ/ENTRY/RANDOM/EXECFN.
+- **Lifecycle.** `run_child` (assembly) parks the caller's callee-saved registers and `rsp`, then `iretq`s
+  into ring 3; `child_return` unwinds back into the exec syscall. The child uses a second syscall stack
+  (`syscall_stack_b`) because the shell's own pending syscall frame still sits on the first. A ring-3 fault
+  while a child is active prints the vector and kills only the child. On exit every page the child
+  mapped is unmapped and its frames freed.
+- **Linux syscalls.** read/write/writev, open/openat, stat family, lseek, mmap (anonymous), munmap,
+  mprotect, brk, arch_prctl (FS base), uname, getcwd, clock_gettime, getrandom, exit/exit_group, plus
+  stubs for signals and ids. The dispatcher now receives five arguments (r10 and r8 added to the stub).
+- **Shell.** Unknown commands try `/bin/<name>`, then fall back to `busybox.static <name> ...`.
+
+First run, no iteration needed:
+
+```
+tinyos> echo hello from busybox
+hello from busybox
+tinyos> uname -a
+Linux tinyos 6.0.0-tinyos #1 x86_64 Linux
+tinyos> wc -c /bin/busybox.static
+1038696 /bin/busybox.static
+```
+
+Gotcha: `Set-Content -Encoding UTF8` in Windows PowerShell wrote a BOM into `syscall.s`, which the
+assembler rejected as an invalid character; the file is now written without a BOM.
+
+Not done: `fork`/`clone`/`execve` inside the child (ash cannot run pipelines or external commands),
+`/proc`, signals, `poll`, per-process address spaces (the child shares the kernel's CR3).

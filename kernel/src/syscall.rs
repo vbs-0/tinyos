@@ -70,92 +70,217 @@ pub unsafe fn enter(entry: u64, stack_top: u64) {
     enter_user(entry, stack_top);
 }
 
+unsafe fn do_write(pointer: *const u8, length: usize) -> usize {
+    let mut done = 0usize;
+    while done < length {
+        let chunk = (length - done).min(4096);
+        let bytes = core::slice::from_raw_parts(pointer.add(done), chunk);
+        for byte in bytes {
+            serial::write_byte(*byte);
+        }
+        crate::gui::console_write(bytes);
+        done += chunk;
+    }
+    length
+}
+
+unsafe fn fill_stat(buffer: *mut u8, mode: u32, size: u64) {
+    core::ptr::write_bytes(buffer, 0, 144);
+    core::ptr::write_unaligned(buffer.add(16) as *mut u64, 1);
+    core::ptr::write_unaligned(buffer.add(24) as *mut u32, mode);
+    core::ptr::write_unaligned(buffer.add(48) as *mut u64, size);
+    core::ptr::write_unaligned(buffer.add(56) as *mut u64, 4096);
+    core::ptr::write_unaligned(buffer.add(64) as *mut u64, size.div_ceil(512));
+}
+
+static mut ARGV_STORE: [[u8; 128]; 16] = [[0; 128]; 16];
+
+unsafe fn sys_spawn(path_pointer: u64, argv_pointer: u64) -> u64 {
+    let path = match read_path(path_pointer as *const u8) {
+        Some(path) => path,
+        None => return (-2i64) as u64,
+    };
+    let image = match fs::file_data(path) {
+        Some(image) => image,
+        None => return (-2i64) as u64,
+    };
+    let mut lengths = [0usize; 16];
+    let mut count = 0usize;
+    if argv_pointer != 0 {
+        while count < 16 {
+            let item = core::ptr::read_unaligned((argv_pointer as *const u64).add(count));
+            if item == 0 {
+                break;
+            }
+            let mut length = 0usize;
+            while length < 127 {
+                let byte = core::ptr::read_volatile((item as *const u8).add(length));
+                if byte == 0 {
+                    break;
+                }
+                ARGV_STORE[count][length] = byte;
+                length += 1;
+            }
+            lengths[count] = length;
+            count += 1;
+        }
+    }
+    let mut args: [&[u8]; 16] = [&[]; 16];
+    if count == 0 {
+        args[0] = path.as_bytes();
+        count = 1;
+    } else {
+        for i in 0..count {
+            args[i] = &ARGV_STORE[i][..lengths[i]];
+        }
+    }
+    crate::exec::run(image, &args[..count]) as u64
+}
+
 #[no_mangle]
-pub extern "sysv64" fn syscall_dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
+pub extern "sysv64" fn syscall_dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, _arg5: u64) -> u64 {
+    unsafe { dispatch(number, arg1, arg2, arg3, arg4) }
+}
+
+unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> u64 {
+    let child = crate::exec::active();
     match number {
         0 => {
-            // read(fd, buf, len): fd 0 is serial, fd >= 3 is a ramfs file.
+            // read(fd, buf, len): fd 0 is serial/keyboard, fd >= 3 is a ramfs file.
             if arg1 == 0 {
                 let buffer = arg2 as *mut u8;
                 let length = arg3 as usize;
                 let mut count = 0usize;
                 while count < length {
-                    unsafe { crate::virtio_input::poll() };
-                    let byte = match unsafe { crate::keyboard::read_byte() } {
+                    crate::virtio_input::poll();
+                    let byte = match crate::keyboard::read_byte() {
                         Some(byte) => Some(byte),
                         None => serial::read_byte(),
                     };
                     match byte {
                         Some(byte) => {
-                            unsafe { core::ptr::write_volatile(buffer.add(count), byte) };
+                            core::ptr::write_volatile(buffer.add(count), byte);
                             serial::write_byte(byte);
                             count += 1;
                             if byte == b'\n' {
                                 break;
                             }
                         }
-                        None => unsafe { asm!("pause", options(nomem, nostack)) },
+                        None => asm!("pause", options(nomem, nostack)),
                     }
                 }
                 count as u64
             } else {
-                unsafe { fs::read(arg1 as usize, arg2 as *mut u8, arg3 as usize) as u64 }
+                fs::read(arg1 as usize, arg2 as *mut u8, arg3 as usize) as u64
             }
         }
-        1 => {
-            // write(fd, buf, len)
-            let pointer = arg2 as *const u8;
-            let length = (arg3 as usize).min(4096);
-            let mut index = 0usize;
-            while index < length {
-                serial::write_byte(unsafe { *pointer.add(index) });
-                index += 1;
+        1 => do_write(arg2 as *const u8, arg3 as usize) as u64,
+        20 => {
+            // writev(fd, iov, count)
+            let mut total = 0u64;
+            for i in 0..arg3 as usize {
+                let vector = (arg2 as *const u64).add(i * 2);
+                total += do_write(core::ptr::read_unaligned(vector) as *const u8, core::ptr::read_unaligned(vector.add(1)) as usize) as u64;
             }
-            unsafe {
-                let bytes = core::slice::from_raw_parts(pointer, length);
-                crate::gui::console_write(bytes);
-            }
-            arg3
+            total
         }
-        3 => unsafe { fs::close(arg1 as usize) as u64 },
-        39 => 1, // getpid
-        60 => {
-            serial::write_str("ring3: exit syscall\n");
-            loop {
-                unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) }
-            }
-        }
-        217 => unsafe {
-            fs::getdents(arg1 as usize, arg2 as *mut u8, arg3 as usize) as u64
-        },
-        257 => {
-            // openat(AT_FDCWD, path, flags)
-            match unsafe { read_path(arg2 as *const u8) } {
-                Some(path) => unsafe { fs::open(path) as u64 },
+        2 | 257 => {
+            let pointer = if number == 2 { arg1 } else { arg2 };
+            match read_path(pointer as *const u8) {
+                Some(path) => fs::open(path) as u64,
                 None => (-2i64) as u64,
             }
         }
-        500 => unsafe { fs::processes(arg1 as *mut u8, arg2 as usize) as u64 },
-        501 => unsafe { fs::package_list(arg1 as *mut u8, arg2 as usize) as u64 },
-        502 => match unsafe { read_path(arg1 as *const u8) } {
-            Some(name) => unsafe { fs::package_install(name) as u64 },
+        3 => fs::close(arg1 as usize) as u64,
+        4 | 6 | 262 => {
+            let (pointer, buffer) = if number == 262 { (arg2, arg3) } else { (arg1, arg2) };
+            if number == 262 && core::ptr::read_volatile(pointer as *const u8) == 0 {
+                return match fs::stat_fd(arg1 as usize) {
+                    Some((mode, size)) => {
+                        fill_stat(buffer as *mut u8, mode, size);
+                        0
+                    }
+                    None => (-9i64) as u64,
+                };
+            }
+            match read_path(pointer as *const u8).and_then(|path| fs::stat_path(path)) {
+                Some((mode, size)) => {
+                    fill_stat(buffer as *mut u8, mode, size);
+                    0
+                }
+                None => (-2i64) as u64,
+            }
+        }
+        5 => match fs::stat_fd(arg1 as usize) {
+            Some((mode, size)) => {
+                fill_stat(arg2 as *mut u8, mode, size);
+                0
+            }
+            None => (-9i64) as u64,
+        },
+        8 => fs::lseek(arg1 as usize, arg2 as i64, arg3) as u64,
+        9 => crate::exec::sys_mmap(arg1, arg2, arg3, arg4) as u64,
+        10 | 13 | 14 | 131 | 273 | 24 => 0,
+        11 => crate::exec::sys_munmap(arg1, arg2) as u64,
+        12 => crate::exec::sys_brk(arg1),
+        16 => (-25i64) as u64,
+        21 | 269 => {
+            let pointer = if number == 21 { arg1 } else { arg2 };
+            match read_path(pointer as *const u8).and_then(|path| fs::stat_path(path)) {
+                Some(_) => 0,
+                None => (-2i64) as u64,
+            }
+        }
+        39 | 186 | 218 => if child { 2 } else { 1 },
+        59 => sys_spawn(arg1, arg2),
+        63 => crate::exec::sys_uname(arg1 as *mut u8) as u64,
+        79 => {
+            core::ptr::copy_nonoverlapping(b"/\0".as_ptr(), arg1 as *mut u8, 2);
+            2
+        }
+        89 => (-22i64) as u64,
+        102 | 104 | 107 | 108 => 0,
+        110 => 1,
+        158 => crate::exec::sys_arch_prctl(arg1, arg2) as u64,
+        201 => crate::apic::ticks() / 100,
+        228 => {
+            let ticks = crate::apic::ticks();
+            core::ptr::write_unaligned(arg2 as *mut u64, ticks / 100);
+            core::ptr::write_unaligned((arg2 as *mut u64).add(1), (ticks % 100) * 10_000_000);
+            0
+        }
+        318 => crate::exec::sys_random(arg1 as *mut u8, arg2 as usize) as u64,
+        217 => fs::getdents(arg1 as usize, arg2 as *mut u8, arg3 as usize) as u64,
+        60 | 231 => {
+            if child {
+                crate::exec::kill(arg1 as i64 & 0xFF);
+            }
+            serial::write_str("ring3: exit syscall\n");
+            loop {
+                asm!("hlt", options(nomem, nostack, preserves_flags))
+            }
+        }
+        500 => fs::processes(arg1 as *mut u8, arg2 as usize) as u64,
+        501 => fs::package_list(arg1 as *mut u8, arg2 as usize) as u64,
+        502 => match read_path(arg1 as *const u8) {
+            Some(name) => fs::package_install(name) as u64,
             None => (-2i64) as u64,
         },
-        503 => match unsafe { read_path(arg1 as *const u8) } {
-            Some(name) => unsafe { fs::package_remove(name) as u64 },
+        503 => match read_path(arg1 as *const u8) {
+            Some(name) => fs::package_remove(name) as u64,
             None => (-2i64) as u64,
         },
-        504 => match unsafe { read_path(arg1 as *const u8) } {
+        504 => match read_path(arg1 as *const u8) {
             Some(url) => {
                 let url = url.strip_prefix("http://").unwrap_or(url);
                 let (host, path) = match url.find('/') {
                     Some(i) => (&url[..i], &url[i..]),
                     None => (url, "/"),
                 };
-                let blob = unsafe { core::slice::from_raw_parts_mut((&raw mut BLOB) as *mut u8, BLOB_SIZE) };
-                match unsafe { crate::net::get(host, path, blob) } {
+                let blob = core::slice::from_raw_parts_mut((&raw mut BLOB) as *mut u8, BLOB_SIZE);
+                match crate::net::get(host, path, blob) {
                     Ok((status, length)) => {
-                        unsafe { BLOB_LEN = length };
+                        BLOB_LEN = length;
                         ((status as u64) << 32) | length as u64
                     }
                     Err(reason) => {
@@ -168,7 +293,7 @@ pub extern "sysv64" fn syscall_dispatch(number: u64, arg1: u64, arg2: u64, arg3:
             }
             None => (-2i64) as u64,
         },
-        505 => unsafe {
+        505 => {
             let offset = arg1 as usize;
             if offset >= BLOB_LEN {
                 0
@@ -177,29 +302,30 @@ pub extern "sysv64" fn syscall_dispatch(number: u64, arg1: u64, arg2: u64, arg3:
                 core::ptr::copy_nonoverlapping((&raw const BLOB as *const u8).add(offset), arg2 as *mut u8, count);
                 count as u64
             }
-        },
-        506 => unsafe {
-            match crate::apk::update("dl-cdn.alpinelinux.org", "/alpine/latest-stable/main/x86_64/APKINDEX.tar.gz") {
-                Ok(count) => count as u64,
-                Err(reason) => {
-                    serial::write_str("apk: ");
-                    serial::write_str(reason);
-                    serial::write_str("\n");
-                    (-5i64) as u64
-                }
+        }
+        506 => match crate::apk::update("dl-cdn.alpinelinux.org", "/alpine/latest-stable/main/x86_64/APKINDEX.tar.gz") {
+            Ok(count) => count as u64,
+            Err(reason) => {
+                serial::write_str("apk: ");
+                serial::write_str(reason);
+                serial::write_str("\n");
+                (-5i64) as u64
             }
         },
-        507 => match unsafe { read_path(arg1 as *const u8) } {
-            Some(term) => unsafe {
+        507 => match read_path(arg1 as *const u8) {
+            Some(term) => {
                 let out = core::slice::from_raw_parts_mut(arg2 as *mut u8, arg3 as usize);
                 crate::apk::search(term.as_bytes(), out) as u64
-            },
+            }
             None => (-2i64) as u64,
         },
-        _ => (-38i64) as u64, // ENOSYS
+        _ => {
+            if child {
+                serial::write_str("syscall: unimplemented ");
+                serial::write_dec(number);
+                serial::write_str("\n");
+            }
+            (-38i64) as u64
+        }
     }
 }
-
-
-
-

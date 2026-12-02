@@ -357,3 +357,47 @@ pub unsafe fn package_remove(name: &str) -> i64 {
         -2
     }
 }
+
+/// Returns the bytes of a regular file (base or overlay).
+pub unsafe fn file_data(path: &str) -> Option<&'static [u8]> {
+    match find(path)? {
+        (_, _, true) => None,
+        (kind, index, false) => Some(data_of(kind, index)),
+    }
+}
+
+/// Returns (st_mode, size) for a path.
+pub unsafe fn stat_path(path: &str) -> Option<(u32, u64)> {
+    let (kind, index, is_dir) = find(path)?;
+    Some(if is_dir { (0o040755, 0) } else { (0o100755, data_of(kind, index).len() as u64) })
+}
+
+pub unsafe fn stat_fd(fd: usize) -> Option<(u32, u64)> {
+    if fd < 3 {
+        return Some((0o020620, 0));
+    }
+    if fd >= FDS.len() || !FDS[fd].used {
+        return None;
+    }
+    let file = FDS[fd];
+    Some(if file.is_dir { (0o040755, 0) } else { (0o100755, data_of(file.kind, file.index).len() as u64) })
+}
+
+pub unsafe fn lseek(fd: usize, offset: i64, whence: u64) -> i64 {
+    if fd < 3 || fd >= FDS.len() || !FDS[fd].used || FDS[fd].is_dir {
+        return -29;
+    }
+    let length = data_of(FDS[fd].kind, FDS[fd].index).len() as i64;
+    let base = match whence {
+        0 => 0,
+        1 => FDS[fd].offset as i64,
+        2 => length,
+        _ => return -22,
+    };
+    let target = base + offset;
+    if target < 0 {
+        return -22;
+    }
+    FDS[fd].offset = target as usize;
+    target
+}

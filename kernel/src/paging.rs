@@ -1,4 +1,4 @@
-//! Kernel page tables.
+﻿//! Kernel page tables.
 //!
 //! M1 builds a 4 GiB identity map with 2 MiB pages. Every page is NX by default; the
 //! 2 MiB region containing the loaded kernel image is executable. This is the first
@@ -120,61 +120,113 @@ pub unsafe fn translate(vaddr: u64) -> Option<(u64, bool, bool)> {
     Some((physical, writable, executable))
 }
 
+unsafe fn next_table(entry: *mut u64, user: bool) -> Option<*mut PageTable> {
+    let mut value = *entry;
+    if value & PRESENT == 0 {
+        let frame = crate::memory::alloc_frame()?;
+        core::ptr::write_bytes(frame as *mut u8, 0, 4096);
+        value = frame | PRESENT | WRITABLE;
+    }
+    if user {
+        value |= USER;
+    }
+    *entry = value;
+    Some((value & 0x000F_FFFF_FFFF_F000u64) as *mut PageTable)
+}
+
 /// Maps one 4 KiB page at any canonical address, allocating PML4/PDPT/PD/PT levels as
-/// needed. Used for device MMIO regions above the 4 GiB identity map.
-pub unsafe fn map_high(vaddr: u64, phys: u64, writable: bool, executable: bool) -> bool {
+/// needed. No TLB flush; callers batch and call `flush`.
+pub unsafe fn map_4k(vaddr: u64, phys: u64, writable: bool, executable: bool, user: bool) -> bool {
     let pml4_idx = ((vaddr >> 39) & 0x1FF) as usize;
     let pdpt_idx = ((vaddr >> 30) & 0x1FF) as usize;
     let pd_idx = ((vaddr >> 21) & 0x1FF) as usize;
     let pt_idx = ((vaddr >> 12) & 0x1FF) as usize;
-
-    let mut pml4e = PML4.entries[pml4_idx];
-    if pml4e & PRESENT == 0 {
-        let frame = match crate::memory::alloc_frame() {
-            Some(frame) => frame,
-            None => return false,
-        };
-        core::ptr::write_bytes(frame as *mut u8, 0, 4096);
-        pml4e = frame | PRESENT | WRITABLE;
-        PML4.entries[pml4_idx] = pml4e;
+    let pdpt = match next_table(&raw mut PML4.entries[pml4_idx], user) {
+        Some(table) => table,
+        None => return false,
+    };
+    let pd = match next_table(&raw mut (*pdpt).entries[pdpt_idx], user) {
+        Some(table) => table,
+        None => return false,
+    };
+    let pt = match next_table(&raw mut (*pd).entries[pd_idx], user) {
+        Some(table) => table,
+        None => return false,
+    };
+    let mut flags = PRESENT;
+    if writable {
+        flags |= WRITABLE;
     }
-    let pdpt = (pml4e & !0xFFFu64) as *mut PageTable;
-    let mut pdpte = (*pdpt).entries[pdpt_idx];
-    if pdpte & PRESENT == 0 {
-        let frame = match crate::memory::alloc_frame() {
-            Some(frame) => frame,
-            None => return false,
-        };
-        core::ptr::write_bytes(frame as *mut u8, 0, 4096);
-        pdpte = frame | PRESENT | WRITABLE;
-        (*pdpt).entries[pdpt_idx] = pdpte;
-    }
-    let pd = (pdpte & !0xFFFu64) as *mut PageTable;
-    let mut pde = (*pd).entries[pd_idx];
-    if pde & PRESENT == 0 {
-        let frame = match crate::memory::alloc_frame() {
-            Some(frame) => frame,
-            None => return false,
-        };
-        core::ptr::write_bytes(frame as *mut u8, 0, 4096);
-        pde = frame | PRESENT | WRITABLE;
-        (*pd).entries[pd_idx] = pde;
-    }
-    let pt = (pde & !0xFFFu64) as *mut PageTable;
-    let mut flags = PRESENT | WRITABLE;
     if !executable {
         flags |= NX;
     }
-    if !writable {
-        flags &= !WRITABLE;
+    if user {
+        flags |= USER;
     }
     (*pt).entries[pt_idx] = (phys & !0xFFFu64) | flags;
-
-    let cr3 = &PML4 as *const PageTable as u64;
-    asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
     true
 }
 
+/// Returns a pointer to the 4 KiB leaf entry for `vaddr`, if every level is present.
+pub unsafe fn leaf_pte(vaddr: u64) -> Option<*mut u64> {
+    let pml4e = PML4.entries[((vaddr >> 39) & 0x1FF) as usize];
+    if pml4e & PRESENT == 0 {
+        return None;
+    }
+    let pdpt = (pml4e & 0x000F_FFFF_FFFF_F000u64) as *mut PageTable;
+    let pdpte = (*pdpt).entries[((vaddr >> 30) & 0x1FF) as usize];
+    if pdpte & PRESENT == 0 || pdpte & HUGE != 0 {
+        return None;
+    }
+    let pd = (pdpte & 0x000F_FFFF_FFFF_F000u64) as *mut PageTable;
+    let pde = (*pd).entries[((vaddr >> 21) & 0x1FF) as usize];
+    if pde & PRESENT == 0 || pde & HUGE != 0 {
+        return None;
+    }
+    let pt = (pde & 0x000F_FFFF_FFFF_F000u64) as *mut PageTable;
+    Some(&raw mut (*pt).entries[((vaddr >> 12) & 0x1FF) as usize])
+}
+
+/// Raises permissions on an existing leaf entry (never lowers them).
+pub unsafe fn allow(entry: *mut u64, writable: bool, executable: bool) {
+    if writable {
+        *entry |= WRITABLE;
+    }
+    if executable {
+        *entry &= !NX;
+    }
+}
+
+pub unsafe fn protect_readonly(entry: *mut u64) {
+    *entry &= !WRITABLE;
+}
+
+pub unsafe fn flush() {
+    let cr3 = &PML4 as *const PageTable as u64;
+    asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+}
+
+/// Maps one kernel-only 4 KiB page (device MMIO above 4 GiB) and flushes.
+pub unsafe fn map_high(vaddr: u64, phys: u64, writable: bool, executable: bool) -> bool {
+    let ok = map_4k(vaddr, phys, writable, executable, false);
+    flush();
+    ok
+}
+
+/// Unmaps `pages` pages starting at `vaddr` and returns their frames to the allocator.
+pub unsafe fn unmap_free(vaddr: u64, pages: u64) {
+    let mut page = 0u64;
+    while page < pages {
+        if let Some(entry) = leaf_pte(vaddr + page * 4096) {
+            if *entry & PRESENT != 0 {
+                crate::memory::free_frame(*entry & 0x000F_FFFF_FFFF_F000u64);
+                *entry = 0;
+            }
+        }
+        page += 1;
+    }
+    flush();
+}
 /// Maps one 4 KiB page with user permissions, splitting a 2 MiB identity page into a
 /// page table when needed. Used by the ELF loader for per-segment mappings.
 pub unsafe fn map_page(vaddr: u64, phys: u64, writable: bool, executable: bool) -> bool {
@@ -229,3 +281,5 @@ pub unsafe fn map_page(vaddr: u64, phys: u64, writable: bool, executable: bool) 
     asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
     true
 }
+
+
