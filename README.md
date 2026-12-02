@@ -41,7 +41,7 @@ repository index, extracts it, and the shell then runs its binaries as ordinary 
 | Packages | Alpine `APKINDEX` (5,964 packages), search, SHA-1 verified install and remove, dependencies, persistent store on disk |
 | Programs | static-PIE Linux ELF in ring 3 with a ~35-call Linux syscall subset; busybox applets run |
 | Shell | `echo ls -l cat ps free df mkdir rm rm -r cp cp -r mv cd pwd fetch pkg sh`, busybox applets, pipelines, scripts |
-| Desktop | windows, pointer, taskbar, start menu, seven apps: Terminal, Files, Editor (writes files), Software (installs packages), Monitor, Tasks, Network |
+| Desktop | windows, pointer, taskbar, start menu, eight apps: Terminal, Files, Editor (writes files), Software (installs packages), Monitor, Tasks, Network |
 
 ## Run under QEMU instead
 

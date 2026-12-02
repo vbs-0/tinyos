@@ -42,9 +42,10 @@ enum App {
     Tasks,
     Network,
     Editor,
+    Browser,
 }
 
-const APPS: [App; 7] = [App::Terminal, App::Files, App::Editor, App::Software, App::Monitor, App::Tasks, App::Network];
+const APPS: [App; 8] = [App::Terminal, App::Files, App::Editor, App::Browser, App::Software, App::Monitor, App::Tasks, App::Network];
 
 fn app_name(app: App) -> &'static str {
     match app {
@@ -55,6 +56,7 @@ fn app_name(app: App) -> &'static str {
         App::Tasks => "Tasks",
         App::Network => "Network",
         App::Editor => "Editor",
+        App::Browser => "Browser",
     }
 }
 
@@ -67,6 +69,7 @@ fn app_size(app: App) -> (i32, i32) {
         App::Tasks => (460, 280),
         App::Network => (440, 300),
         App::Editor => (720, 520),
+        App::Browser => (760, 560),
     }
 }
 
@@ -760,6 +763,156 @@ unsafe fn editor_insert(byte: u8) {
     EDIT_CURSOR += 1;
     EDIT_DIRTY = true;
 }
+// ---------------------------------------------------------------- browser
+
+const PAGE_SIZE: usize = 16384;
+static mut PAGE: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
+static mut PAGE_LEN: usize = 0;
+static mut URL: [u8; 96] = [0; 96];
+static mut URL_LEN: usize = 0;
+static mut BROWSE_STATUS: [u8; 72] = [0; 72];
+static mut BROWSE_STATUS_LEN: usize = 0;
+static mut BROWSE_SCROLL: usize = 0;
+static mut BROWSE_LINES: usize = 0;
+
+unsafe fn browse_status(args: core::fmt::Arguments) {
+    let text = line(args);
+    let n = text.length.min(72);
+    (&raw mut BROWSE_STATUS as *mut u8).copy_from_nonoverlapping(text.data.as_ptr(), n);
+    BROWSE_STATUS_LEN = n;
+}
+
+unsafe fn browser_load() {
+    let url_bytes = core::slice::from_raw_parts((&raw const URL) as *const u8, URL_LEN);
+    let url = match core::str::from_utf8(url_bytes) {
+        Ok(url) => url,
+        Err(_) => {
+            browse_status(format_args!("Invalid URL"));
+            return;
+        }
+    };
+    let url = url.strip_prefix("http://").unwrap_or(url);
+    let (host, path) = match url.find('/') {
+        Some(at) => (&url[..at], &url[at..]),
+        None => (url, "/"),
+    };
+    let page = core::slice::from_raw_parts_mut((&raw mut PAGE) as *mut u8, PAGE_SIZE);
+    match net::get(host, path, page) {
+        Ok((status, length)) => {
+            PAGE_LEN = length;
+            BROWSE_SCROLL = 0;
+            browse_status(format_args!("HTTP {} - {} bytes", status, length));
+        }
+        Err(reason) => {
+            PAGE_LEN = 0;
+            browse_status(format_args!("Failed: {}", reason));
+        }
+    }
+    DIRTY = true;
+}
+
+pub unsafe fn browser_open(url: &str) {
+    let n = url.len().min(95);
+    (&raw mut URL as *mut u8).copy_from_nonoverlapping(url.as_ptr(), n);
+    URL_LEN = n;
+    browser_load();
+    open_app(App::Browser);
+}
+
+unsafe fn draw_browser(cx: i32, cy: i32, cw: i32, ch: i32, focused: bool) {
+    rect(cx, cy, cw, ch, 0x000D_121B);
+    rect(cx + 8, cy + 8, cw - 16, 24, 0x0018_2233);
+    frame(cx + 8, cy + 8, cw - 16, 24, 0x0030_3A4D);
+    let url = core::slice::from_raw_parts((&raw const URL) as *const u8, URL_LEN);
+    text(cx + 14, cy + 12, url, TEXT);
+    if focused && (uptime_ms() / 500) % 2 == 0 {
+        rect(cx + 14 + URL_LEN as i32 * 8, cy + 12, 2, 16, TEXT);
+    }
+    let status = core::slice::from_raw_parts((&raw const BROWSE_STATUS) as *const u8, BROWSE_STATUS_LEN);
+    say_right(cx + cw - 14, cy + 12, GREEN, format_args!("{}", core::str::from_utf8_unchecked(status)));
+    rect(cx, cy + 38, cw, 1, 0x0030_3A4D);
+
+    let cols = ((cw - 16) / 8).max(8) as usize;
+    let rows = ((ch - 52) / 16).max(1) as usize;
+    let page = core::slice::from_raw_parts((&raw const PAGE) as *const u8, PAGE_LEN);
+    let mut line_no = 0usize;
+    let mut col = 0usize;
+    let mut in_tag = false;
+    let mut last_space = true;
+    let mut index = 0usize;
+    while index < page.len() {
+        let byte = page[index];
+        index += 1;
+        if in_tag {
+            if byte == b'>' {
+                in_tag = false;
+            }
+            continue;
+        }
+        if byte == b'<' {
+            in_tag = true;
+            if line_no >= BROWSE_SCROLL && line_no < BROWSE_SCROLL + rows && col > 0 {
+                col = cols; // force a break at block tags
+            }
+            continue;
+        }
+        if byte == b'\n' || byte == b'\r' {
+            if col > 0 {
+                line_no += 1;
+                col = 0;
+            }
+            last_space = true;
+            continue;
+        }
+        if byte == b' ' || byte == b'\t' {
+            if last_space {
+                continue;
+            }
+            last_space = true;
+        } else {
+            last_space = false;
+        }
+        if col >= cols {
+            line_no += 1;
+            col = 0;
+        }
+        if line_no >= BROWSE_SCROLL && line_no < BROWSE_SCROLL + rows && byte >= 32 && byte < 127 {
+            glyph(cx + 8 + col as i32 * 8, cy + 44 + (line_no - BROWSE_SCROLL) as i32 * 16, byte, 0x00C8_D8E8);
+        }
+        col += 1;
+    }
+    BROWSE_LINES = line_no + 1;
+    if PAGE_LEN == 0 {
+        say(cx + 16, cy + 60, MUTED, format_args!("Type a URL and press Enter, or click Reload."));
+    }
+}
+
+unsafe fn key_browser(byte: u8) {
+    match byte {
+        b'\n' | b'\r' => browser_load(),
+        8 | 0x7F => {
+            if URL_LEN > 0 {
+                URL_LEN -= 1;
+            }
+        }
+        0x12 => BROWSE_SCROLL = (BROWSE_SCROLL + 1).min(BROWSE_LINES.saturating_sub(1)),
+        0x11 => BROWSE_SCROLL = BROWSE_SCROLL.saturating_sub(1),
+        32..=126 if URL_LEN < 95 => {
+            core::ptr::write((&raw mut URL as *mut u8).add(URL_LEN), byte);
+            URL_LEN += 1;
+        }
+        _ => return,
+    }
+    DIRTY = true;
+}
+
+unsafe fn click_browser(cx: i32, cy: i32, cw: i32, ch: i32) {
+    let _ = (ch,);
+    if hover(cx + cw - 92, cy + 8, 76, 24) {
+        browser_load();
+    }
+    let _ = (cx, cy);
+}
 // ---------------------------------------------------------------- software
 
 struct Hit {
@@ -1032,6 +1185,12 @@ unsafe fn raise(index: usize) {
 }
 
 unsafe fn open_app(app: App) {
+    if app == App::Browser && URL_LEN == 0 {
+        let url = b"info.cern.ch/hypertext/WWW/TheProject.html";
+        (&raw mut URL as *mut u8).copy_from_nonoverlapping(url.as_ptr(), url.len());
+        URL_LEN = url.len();
+        browser_load();
+    }
     if app == App::Editor && EDIT_PATH_LEN == 0 {
         let path = b"/notes.txt";
         (&raw mut EDIT_PATH as *mut u8).copy_from_nonoverlapping(path.as_ptr(), path.len());
@@ -1121,6 +1280,7 @@ unsafe fn draw_window(index: usize, top: bool) {
         App::Tasks => draw_tasks(cx, cy, cw, ch),
         App::Network => draw_network(cx, cy, cw, ch),
         App::Editor => draw_editor(cx, cy, cw, ch, top),
+        App::Browser => draw_browser(cx, cy, cw, ch, top),
     }
 }
 
@@ -1133,6 +1293,7 @@ unsafe fn draw_icon(app: App, x: i32, y: i32) {
         App::Tasks => 0x00C2_5B2A,
         App::Network => 0x001F_7AC4,
         App::Editor => 0x008B_5CF6,
+        App::Browser => 0x0018_9AD8,
     };
     rect(x, y, 56, 56, tile);
     match app {
@@ -1156,6 +1317,12 @@ unsafe fn draw_icon(app: App, x: i32, y: i32) {
             rect(x + 12, y + 14, 32, 5, 0x00FF_FFFF);
             rect(x + 12, y + 26, 32, 5, 0x00FF_FFFF);
             rect(x + 12, y + 38, 32, 5, 0x00FF_FFFF);
+        }
+        App::Browser => {
+            rect(x + 12, y + 16, 32, 24, 0x00FF_FFFF);
+            rect(x + 12, y + 16, 32, 5, 0x0018_9AD8);
+            rect(x + 16, y + 26, 24, 2, 0x0040_4A5E);
+            rect(x + 16, y + 31, 18, 2, 0x0040_4A5E);
         }
         App::Editor => {
             rect(x + 14, y + 14, 28, 28, 0x00FF_FFFF);
@@ -1244,6 +1411,7 @@ unsafe fn draw_icon_small(app: App, x: i32, y: i32) {
         App::Tasks => 0x00C2_5B2A,
         App::Network => 0x001F_7AC4,
         App::Editor => 0x008B_5CF6,
+        App::Browser => 0x0018_9AD8,
     };
     rect(x, y, 20, 20, c);
 }
@@ -1326,6 +1494,7 @@ unsafe fn on_press(double: bool) {
                 }
                 App::Software => click_software(cx, cy, cw, ch),
                 App::Network => click_network(cx, cy),
+                App::Browser => click_browser(cx, cy, cw, ch),
                 App::Editor => {
                     if hover(cx + cw - 88, cy + ch - 26, 80, 22) {
                         editor_save();
@@ -1415,6 +1584,10 @@ pub unsafe fn key(byte: u8) -> bool {
         }
         App::Editor => {
             key_editor(byte);
+            true
+        }
+        App::Browser => {
+            key_browser(byte);
             true
         }
         App::Files => {
