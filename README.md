@@ -4,7 +4,7 @@ A from-scratch x86_64 operating system and its own tiny Windows emulator, writte
 a little assembly. It boots to a desktop, downloads real Alpine Linux packages, verifies them,
 and runs the programs inside them. The whole system, emulator included, is a 0.25 MB zip.
 
-![TinyOS desktop: package manager, monitor, terminal](docs/evidence/desktop-2.png)
+![TinyOS desktop: editor, files, software, monitor](docs/evidence/editor.png)
 
 ## Try it (Windows, no QEMU)
 
@@ -38,9 +38,9 @@ repository index, extracts it, and the shell then runs its binaries as ordinary 
 | Emulator | WHPX partition, PE loader with relocations, long-mode vCPU, 16550 serial, paravirtual disk and sockets, Win32 framebuffer window, `--shot` PNG capture |
 | Drivers | virtio-blk, virtio-net (modern, smoltcp), virtio-input keyboard, polled PS/2, paravirtual doorbell |
 | Network | DHCP, DNS, TCP, HTTP/1.0 (smoltcp) on QEMU; host sockets via the emulator |
-| Packages | Alpine `APKINDEX` (5,964 packages), search, SHA-1 verified install and remove |
+| Packages | Alpine `APKINDEX` (5,964 packages), search, SHA-1 verified install and remove, dependencies, persistent store on disk |
 | Programs | static-PIE Linux ELF in ring 3 with a ~35-call Linux syscall subset; busybox applets run |
-| Desktop | windows, pointer, taskbar, start menu, six apps: Terminal, Files, Software (install packages), Monitor, Tasks, Network |
+| Desktop | windows, pointer, taskbar, start menu, seven apps: Terminal, Files, Editor (writes files), Software (installs packages), Monitor, Tasks, Network |
 
 ## Run under QEMU instead
 
@@ -90,7 +90,7 @@ release/   tinyos.zip (kernel, emu.exe, disk image, launchers)
   is no per-process page table or scheduler yet).
 - Network is plain HTTP. No TLS, and package signatures (RSA) are not verified; only the
   SHA-1 from the index is checked, and the index itself arrives over HTTP.
-- Packages install one at a time with no dependency resolution. The package store lives in RAM.
+- Package installation resolves `so:` dependencies from the index. Files and packages persist in a 15 MiB log on the disk image.
 - The emulator supports one vCPU and the devices listed above; the keyboard goes through the
   serial path, there is no mouse.
 - Memory: the kernel image reserves ~48 MiB of static buffers (download, index, scratch and
