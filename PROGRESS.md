@@ -66,3 +66,4 @@ make test    # scripts/smoke-test.ps1
 
 Boots under QEMU and drives the shell over a socket serial, then boots under the TinyOS emulator and
 repeats the package, exec, pipeline, script and builtin checks. Everything must pass.
+- **Browser chrome**: Back (eight-page history) and Reload buttons, status in the footer; verified with `docs/evidence/browser-back.png`.
