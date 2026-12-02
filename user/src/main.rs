@@ -286,7 +286,8 @@ fn external(command: &[u8], argument: &[u8]) -> bool {
         words[1] = command;
         count = 2;
     }
-    for word in argument.split(|byte| *byte == b' ') {
+    let (tokens, token_count) = tokenize(argument);
+    for word in tokens.iter().take(token_count) {
         if !word.is_empty() && count < 16 {
             words[count] = word;
             count += 1;
@@ -534,6 +535,49 @@ fn run_pipeline(line: &[u8]) {
     run_segment(right);
     syscall3(516, 0, 0, 0);
     syscall3(515, 0, 0, 0);
+}
+
+static mut TOKEN_STORE: [[u8; 96]; 16] = [[0; 96]; 16];
+
+/// Splits `argument` on spaces, honouring double quotes (which are stripped).
+fn tokenize(argument: &[u8]) -> ([&'static [u8]; 16], usize) {
+    let store = unsafe { &mut *(&raw mut TOKEN_STORE) };
+    let mut count = 0usize;
+    let mut at = 0usize;
+    while at < argument.len() && count < 16 {
+        while at < argument.len() && argument[at] == b' ' {
+            at += 1;
+        }
+        if at >= argument.len() {
+            break;
+        }
+        let mut used = 0usize;
+        if argument[at] == b'"' {
+            at += 1;
+            while at < argument.len() && argument[at] != b'"' {
+                if used < store[count].len() {
+                    store[count][used] = argument[at];
+                    used += 1;
+                }
+                at += 1;
+            }
+            at += 1;
+        } else {
+            while at < argument.len() && argument[at] != b' ' {
+                if used < store[count].len() {
+                    store[count][used] = argument[at];
+                    used += 1;
+                }
+                at += 1;
+            }
+        }
+        count += 1;
+    }
+    let mut words: [&'static [u8]; 16] = [&[]; 16];
+    for index in 0..count {
+        words[index] = unsafe { core::slice::from_raw_parts(store[index].as_ptr(), store[index].len()) };
+    }
+    (words, count)
 }
 
 fn split_words(argument: &[u8]) -> (&[u8], &[u8]) {
