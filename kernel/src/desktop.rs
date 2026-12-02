@@ -774,6 +774,11 @@ static mut BROWSE_STATUS: [u8; 72] = [0; 72];
 static mut BROWSE_STATUS_LEN: usize = 0;
 static mut BROWSE_SCROLL: usize = 0;
 static mut BROWSE_LINES: usize = 0;
+static mut LINKS: [[u8; 96]; 16] = [[0; 96]; 16];
+static mut LINK_LENGTHS: [usize; 16] = [0; 16];
+static mut LINK_COUNT: usize = 0;
+static mut LINK_SELECTED: usize = 0;
+static mut CURRENT_LINK: usize = 16;
 
 unsafe fn browse_status(args: core::fmt::Arguments) {
     let text = line(args);
@@ -877,11 +882,24 @@ unsafe fn draw_browser(cx: i32, cy: i32, cw: i32, ch: i32, focused: bool) {
             col = 0;
         }
         if line_no >= BROWSE_SCROLL && line_no < BROWSE_SCROLL + rows && byte >= 32 && byte < 127 {
-            glyph(cx + 8 + col as i32 * 8, cy + 44 + (line_no - BROWSE_SCROLL) as i32 * 16, byte, 0x00C8_D8E8);
+            let colour = if CURRENT_LINK < 16 {
+                if CURRENT_LINK == LINK_SELECTED { 0x00FF_D166 } else { 0x0058_A6FF }
+            } else {
+                0x00C8_D8E8
+            };
+            glyph(cx + 8 + col as i32 * 8, cy + 44 + (line_no - BROWSE_SCROLL) as i32 * 16, byte, colour);
         }
         col += 1;
     }
     BROWSE_LINES = line_no + 1;
+    if LINK_COUNT > 0 {
+        let link_bytes = core::slice::from_raw_parts((&raw const LINKS) as *const u8, 16 * 96);
+        let chosen = LINK_SELECTED.min(LINK_COUNT - 1);
+        let selected = &link_bytes[chosen * 96..chosen * 96 + LINK_LENGTHS[chosen]];
+        let length = LINK_LENGTHS[chosen];
+        say(cx + 8, cy + ch - 18, MUTED, format_args!("Tab: next link   Enter: open   "));
+        text(cx + 8 + 36 * 8, cy + ch - 18, &selected[..length], ACCENT);
+    }
     if PAGE_LEN == 0 {
         say(cx + 16, cy + 60, MUTED, format_args!("Type a URL and press Enter, or click Reload."));
     }
@@ -889,7 +907,37 @@ unsafe fn draw_browser(cx: i32, cy: i32, cw: i32, ch: i32, focused: bool) {
 
 unsafe fn key_browser(byte: u8) {
     match byte {
-        b'\n' | b'\r' => browser_load(),
+        b'\n' | b'\r' => {
+            if LINK_COUNT > 0 {
+                let selected = LINK_SELECTED.min(LINK_COUNT - 1);
+                let length = LINK_LENGTHS[selected];
+                let mut target = [0u8; 96];
+                let link_bytes = core::slice::from_raw_parts((&raw const LINKS) as *const u8, 16 * 96);
+                target[..length].copy_from_slice(&link_bytes[selected * 96..selected * 96 + length]);
+                let url_bytes = core::slice::from_raw_parts((&raw const URL) as *const u8, URL_LEN);
+                let host_len = url_bytes.iter().position(|b| *b == b'/').unwrap_or(URL_LEN);
+                let host = &url_bytes[..host_len];
+                let mut resolved = [0u8; 96];
+                let mut used = 0usize;
+                if length > 0 && target[0] == b'/' {
+                    resolved[..host_len].copy_from_slice(host);
+                    used = host_len;
+                }
+                let copy = length.min(96 - used);
+                resolved[used..used + copy].copy_from_slice(&target[..copy]);
+                used += copy;
+                (&raw mut URL as *mut u8).copy_from_nonoverlapping(resolved.as_ptr(), used);
+                URL_LEN = used;
+                browser_load();
+            } else {
+                browser_load();
+            }
+        }
+        0x09 => {
+            if LINK_COUNT > 0 {
+                LINK_SELECTED = (LINK_SELECTED + 1) % LINK_COUNT;
+            }
+        }
         8 | 0x7F => {
             if URL_LEN > 0 {
                 URL_LEN -= 1;
@@ -1381,7 +1429,7 @@ unsafe fn draw_scene() {
     say_right(SW - 14, SH - BAR + 12, MUTED, format_args!("RAM {}%   {}:{:02}:{:02}", used * 100 / total.max(1), up / 3600, up / 60 % 60, up % 60));
     // Start menu.
     if MENU {
-        let h = 7 * 34 + 12;
+        let h = (APPS.len() as i32 + 1) * 34 + 12;
         let y0 = SH - BAR - h;
         rect(6, y0, 210, h, 0x0014_1C2B);
         frame(6, y0, 210, h, 0x003A_4558);
@@ -1434,7 +1482,7 @@ unsafe fn window_at(x: i32, y: i32) -> Option<usize> {
 unsafe fn on_press(double: bool) {
     let (x, y) = (MX, MY);
     if MENU {
-        let h = 7 * 34 + 12;
+        let h = (APPS.len() as i32 + 1) * 34 + 12;
         let y0 = SH - BAR - h;
         if inside(x, y, 6, y0, 210, h) {
             let item = (y - y0 - 6) / 34;
