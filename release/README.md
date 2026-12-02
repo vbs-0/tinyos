@@ -139,6 +139,9 @@ make image   -> release/tinyos.zip (kernel.efi + disk.img + run.ps1)
 # M5: emulator
 emu --whpx   -> whpx: hypervisor present, partition created and set up
 emu --guest  -> HI   (real 16-bit guest under WHPX, serial via port 0x3F8)
+
+# Verify everything
+make test    -> 10 boot checks + WHPX probe, all PASS
 ```
 
 ## Case study
