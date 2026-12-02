@@ -120,6 +120,61 @@ pub unsafe fn translate(vaddr: u64) -> Option<(u64, bool, bool)> {
     Some((physical, writable, executable))
 }
 
+/// Maps one 4 KiB page at any canonical address, allocating PML4/PDPT/PD/PT levels as
+/// needed. Used for device MMIO regions above the 4 GiB identity map.
+pub unsafe fn map_high(vaddr: u64, phys: u64, writable: bool, executable: bool) -> bool {
+    let pml4_idx = ((vaddr >> 39) & 0x1FF) as usize;
+    let pdpt_idx = ((vaddr >> 30) & 0x1FF) as usize;
+    let pd_idx = ((vaddr >> 21) & 0x1FF) as usize;
+    let pt_idx = ((vaddr >> 12) & 0x1FF) as usize;
+
+    let mut pml4e = PML4.entries[pml4_idx];
+    if pml4e & PRESENT == 0 {
+        let frame = match crate::memory::alloc_frame() {
+            Some(frame) => frame,
+            None => return false,
+        };
+        core::ptr::write_bytes(frame as *mut u8, 0, 4096);
+        pml4e = frame | PRESENT | WRITABLE;
+        PML4.entries[pml4_idx] = pml4e;
+    }
+    let pdpt = (pml4e & !0xFFFu64) as *mut PageTable;
+    let mut pdpte = (*pdpt).entries[pdpt_idx];
+    if pdpte & PRESENT == 0 {
+        let frame = match crate::memory::alloc_frame() {
+            Some(frame) => frame,
+            None => return false,
+        };
+        core::ptr::write_bytes(frame as *mut u8, 0, 4096);
+        pdpte = frame | PRESENT | WRITABLE;
+        (*pdpt).entries[pdpt_idx] = pdpte;
+    }
+    let pd = (pdpte & !0xFFFu64) as *mut PageTable;
+    let mut pde = (*pd).entries[pd_idx];
+    if pde & PRESENT == 0 {
+        let frame = match crate::memory::alloc_frame() {
+            Some(frame) => frame,
+            None => return false,
+        };
+        core::ptr::write_bytes(frame as *mut u8, 0, 4096);
+        pde = frame | PRESENT | WRITABLE;
+        (*pd).entries[pd_idx] = pde;
+    }
+    let pt = (pde & !0xFFFu64) as *mut PageTable;
+    let mut flags = PRESENT | WRITABLE;
+    if !executable {
+        flags |= NX;
+    }
+    if !writable {
+        flags &= !WRITABLE;
+    }
+    (*pt).entries[pt_idx] = (phys & !0xFFFu64) | flags;
+
+    let cr3 = &PML4 as *const PageTable as u64;
+    asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+    true
+}
+
 /// Maps one 4 KiB page with user permissions, splitting a 2 MiB identity page into a
 /// page table when needed. Used by the ELF loader for per-segment mappings.
 pub unsafe fn map_page(vaddr: u64, phys: u64, writable: bool, executable: bool) -> bool {

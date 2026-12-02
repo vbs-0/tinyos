@@ -83,13 +83,16 @@ unsafe fn map_region(base: u64, len: u64) {
     let end = (base + len + 0xFFF) & !0xFFF;
     let mut addr = start;
     while addr < end {
-        crate::paging::map_page(addr, addr, true, false);
+        if addr >= 0x1_0000_0000 {
+            crate::paging::map_high(addr, addr, true, false);
+        } else {
+            crate::paging::map_page(addr, addr, true, false);
+        }
         addr += 4096;
     }
 }
 
 pub unsafe fn init(device: &pci::PciDevice) -> bool {
-    serial::write_str("virtio-input: probe\n");
     let (bar, offset, _length) = match pci::find_capability(device.device, 1) {
         Some(cap) => cap,
         None => {
@@ -97,16 +100,6 @@ pub unsafe fn init(device: &pci::PciDevice) -> bool {
             return false;
         }
     };
-    serial::write_str("virtio-input: cap bar=");
-    serial::write_dec(bar as u64);
-    serial::write_str(" off=");
-    serial::write_hex(offset as u64);
-    serial::write_str("\n");
-    serial::write_str("virtio-input: bar4=");
-    serial::write_hex(pci::config_read32(0, device.device, 0, 0x20) as u64);
-    serial::write_str(" bar5=");
-    serial::write_hex(pci::config_read32(0, device.device, 0, 0x24) as u64);
-    serial::write_str("\n");
     let common = match pci::bar_address(device.device, bar) {
         Some(base) => base + offset as u64,
         None => return false,
@@ -124,10 +117,6 @@ pub unsafe fn init(device: &pci::PciDevice) -> bool {
     };
     COMMON = common;
     NOTIFY = notify;
-    if common >= 0x1_0000_0000 || notify >= 0x1_0000_0000 {
-        serial::write_str("virtio-input: BAR above 4 GiB, needs high mapping\n");
-        return false;
-    }
     map_region(common, 0x1000);
     map_region(notify, 0x1000);
     NOTIFY_MULT = pci::notify_multiplier(device.device);
