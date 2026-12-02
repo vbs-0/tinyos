@@ -1,0 +1,31 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-uefi, x86_64-unknown-none
+
+      - name: Build kernel
+        run: cargo build -p kernel --release --target x86_64-unknown-uefi
+
+      - name: Build emulator
+        run: cargo build -p emu --release
+
+      - name: Build user ELF
+        working-directory: user
+        run: cargo rustc --release --target x86_64-unknown-none -- -C link-arg=-Tlinker.ld -C relocation-model=static -C link-arg=-no-pie
+
+      - name: Install QEMU
+        run: choco install qemu -y --no-progress
+
+      - name: Smoke test
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-test.ps1
