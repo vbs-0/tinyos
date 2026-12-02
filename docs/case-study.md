@@ -370,6 +370,33 @@ serial until then.
 `make image` builds the kernel and user ELF, packs `kernel.efi`, `disk.img`, a one-click
 `run.ps1` and the README into `release/tinyos.zip` (about 20 KB).
 
+## M5 — emulator
+
+### M5 step 1 — WHPX partition (2026-12-02)
+
+`emu --whpx` loads `WinHvPlatform.dll` dynamically (no import library needed), confirms a
+hypervisor is present, creates a partition, sets the processor count and calls
+`WHvSetupPartition`, then deletes the partition.
+
+Verified:
+
+```
+whpx: hypervisor present, partition created and set up
+```
+
+Failures on the way:
+
+1. **`WHvSetupPartition` failed `0x80370304`** with no properties set. The partition needs
+   a processor count first.
+2. **`WHvSetPartitionProperty` failed `0x80070032`** (not supported) with property code
+   `0x0C`. Probing codes 1-16 showed only `0x03`/`0x04` accepted; the real value is not in
+   that range.
+3. Microsoft's enumeration documents `WHvPartitionPropertyCodeProcessorCount = 0x00001FFF`.
+   With that code and a `UINT32` value of 1, setup succeeds.
+
+Next: `WHvMapGpaRange` for guest memory, `WHvCreateVirtualProcessor`, register setup, the
+run loop, and an exit handler for port I/O (serial).
+
 ## Verification commands
 
 ```

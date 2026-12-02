@@ -2,12 +2,27 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
+mod whpx;
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        println!("tinyos-emu — TinyOS emulator (M0)");
+        println!("tinyos-emu — TinyOS emulator (M5)");
         println!("usage: emu [--check] <kernel.efi|kernel.elf>");
+        println!("       emu --whpx    probe Windows Hypervisor Platform");
         return ExitCode::SUCCESS;
+    }
+    if args[0] == "--whpx" {
+        return match whpx::probe() {
+            Ok(message) => {
+                println!("whpx: {message}");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("whpx: {message}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let mut path = None;
     for arg in &args {

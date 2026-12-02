@@ -135,6 +135,9 @@ Screenshot: docs/evidence/gui.png
 
 # M6: release image
 make image   -> release/tinyos.zip (kernel.efi + disk.img + run.ps1)
+
+# M5: emulator
+emu --whpx   -> whpx: hypervisor present, partition created and set up
 ```
 
 ## Case study

@@ -83,7 +83,10 @@ Updated: 2026-12-02
 7. **M4 partial:** framebuffer desktop with four panels and a live console mirror
    (`docs/evidence/gui.png`). Input devices and per-app windows pending.
 8. **M6 done:** `make image` produces `release/tinyos.zip` with kernel, disk and run script.
-9. **M5 next:** emulator WHPX probe, then memory/vCPU and devices.
+9. **M5 step 1 done:** `emu --whpx` loads `WinHvPlatform.dll`, confirms the hypervisor,
+   creates a partition, sets `ProcessorCount` (property code `0x1FFF`), sets it up and
+   deletes it. Next: map guest memory, create a vCPU, load a direct-boot image, handle
+   exits (serial port first).
 
 ## Verified Commands
 
