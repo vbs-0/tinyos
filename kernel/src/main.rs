@@ -14,6 +14,7 @@ mod interrupts;
 mod keyboard;
 mod memory;
 mod paging;
+mod persist;
 mod pci;
 mod serial;
 mod syscall;
@@ -80,6 +81,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system_table: *mut uefi::Syste
     serial::write_str("boot ok\n");
     match unsafe { elf::load_from_disk() } {
         Some(image) => unsafe {
+            persist::replay();
             syscall::init();
             serial::write_str("elf: entering user program at ");
             serial::write_hex(image.entry);
@@ -120,6 +122,7 @@ fn direct_boot(info: *const direct::BootInfo) -> usize {
     serial::write_str("boot ok\n");
     match unsafe { elf::load_from_disk() } {
         Some(image) => unsafe {
+            persist::replay();
             syscall::init();
             serial::write_str("elf: entering user program at ");
             serial::write_hex(image.entry);

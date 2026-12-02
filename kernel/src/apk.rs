@@ -490,6 +490,7 @@ unsafe fn install_one(name: &str, record: &[u8]) -> i64 {
                     serial::write_dec(skipped as u64);
                     serial::write_str(" links skipped\n");
                     installed = true;
+                    crate::persist::snapshot();
                     serial::write_str("apk: after extract ");
                     serial::write_dec(crate::fs::overlay_count() as u64);
                     serial::write_str("\n");

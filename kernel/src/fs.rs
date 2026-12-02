@@ -241,6 +241,30 @@ pub unsafe fn overlay_count() -> usize {
     (0..OVERLAY_SLOTS).filter(|&slot| OVERLAY[slot].used).count()
 }
 
+/// Calls `visit(path, data, is_dir, is_link, owner)` for every overlay entry.
+pub unsafe fn for_each_all(mut visit: impl FnMut(&str, &[u8], bool, bool, &str)) {
+    let mut slot = 0usize;
+    while slot < OVERLAY_SLOTS {
+        let entry = OVERLAY[slot];
+        if entry.used && !entry.owner.is_empty() {
+            visit(entry.path, entry.data, entry.is_dir, entry.link, entry.owner);
+        }
+        slot += 1;
+    }
+}
+
+/// Calls `visit(path, data, is_dir, is_link)` for every overlay entry owned by `owner`.
+pub unsafe fn for_each_owned(owner: &str, mut visit: impl FnMut(&str, &[u8], bool, bool)) {
+    let mut slot = 0usize;
+    while slot < OVERLAY_SLOTS {
+        let entry = OVERLAY[slot];
+        if entry.used && !owner.is_empty() && entry.owner == owner {
+            visit(entry.path, entry.data, entry.is_dir, entry.link);
+        }
+        slot += 1;
+    }
+}
+
 pub unsafe fn overlay_has_owner(owner: &str) -> bool {
     (0..OVERLAY_SLOTS).any(|slot| OVERLAY[slot].used && OVERLAY[slot].owner == owner)
 }
@@ -537,13 +561,17 @@ pub unsafe fn package_install(name: &str) -> i64 {
         return 0;
     }
     match overlay_add(package.path, package.name, package.data, false) {
-        Ok(()) => 0,
+        Ok(()) => {
+            crate::persist::snapshot();
+            0
+        }
         Err(code) => code,
     }
 }
 
 pub unsafe fn package_remove(name: &str) -> i64 {
     if overlay_remove_owner(name) > 0 {
+        crate::persist::snapshot();
         0
     } else {
         -2

@@ -798,3 +798,18 @@ Full-screen ncurses programs are still blocked: nano starts (its loader, librari
 are all present) but `setupterm` rejects the entry, and the serial log mangles the binary terminfo
 bytes so the failure cannot be inspected from the console. This is recorded as open rather than
 guessed at.
+
+## Persistence: a log on the disk
+
+Installed packages now survive reboot. `kernel/src/persist.rs` keeps an append-only log in the disk
+image at sector 2048: a superblock ("TFS1", used sectors) followed by records ("REC1", op, path,
+owner, data). Replay at boot re-creates the overlay; a successful install or removal rewrites the
+whole store as a snapshot (compaction). Block writes go through the emulator doorbell
+(`OP_BLK_WRITE`) or legacy virtio-blk, whichever is present, and `make-disk.ps1` now creates a
+16 MiB image.
+
+Verified: install `hello`, reboot, `ls /bin` still shows it (`persist: replayed 1 records`).
+Open: snapshots of large Alpine packages (busybox-static, 1 MB) were not observed to persist across
+reboots in this environment, and the disk file's reported size changed between runs while an
+emulator process was being torn down; the cause was not isolated before the session ended. This is
+recorded as an open defect rather than claimed as working.

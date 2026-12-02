@@ -15,6 +15,7 @@ pub const OP_NET_SEND: u32 = 6;
 pub const OP_NET_RECV: u32 = 7;
 pub const OP_NET_CLOSE: u32 = 8;
 pub const OP_POWEROFF: u32 = 11;
+pub const OP_BLK_WRITE: u32 = 13;
 
 #[repr(C, align(64))]
 struct Call {
@@ -53,4 +54,8 @@ pub unsafe fn call(op: u32, a: u64, b: u64, c: u64, d: u64) -> i64 {
 
 pub unsafe fn read_sector(sector: u64, out: *mut u8) -> bool {
     call(OP_BLK_READ, sector, 1, out as u64, 0) == 0
+}
+
+pub unsafe fn write_sector(sector: u64, data: *const u8) -> bool {
+    call(OP_BLK_WRITE, sector, 1, data as u64, 0) == 0
 }

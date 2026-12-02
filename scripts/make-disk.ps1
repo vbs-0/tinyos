@@ -24,7 +24,8 @@ $magic.CopyTo($header, 0)
 [BitConverter]::GetBytes([uint64]$elf.Length).CopyTo($header, 16)
 
 $sectors = [math]::Ceiling($elf.Length / 512)
-$disk = [byte[]]::new(512 * (1 + [int]$sectors))
+$total = 16MB
+$disk = [byte[]]::new($total)
 $header.CopyTo($disk, 0)
 $elf.CopyTo($disk, 512)
 [IO.File]::WriteAllBytes((Join-Path $root 'disk.img'), $disk)

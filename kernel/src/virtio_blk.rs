@@ -1,4 +1,4 @@
-﻿//! Legacy virtio-pci block driver.
+//! Legacy virtio-pci block driver.
 //!
 //! QEMU q35 has no virtio-mmio, so this uses legacy virtio-pci: a PCI scan finds
 //! vendor 0x1AF4 / device 0x1001, BAR0 is an I/O BAR, and the legacy registers drive a
@@ -158,6 +158,41 @@ pub unsafe fn init(device: &PciDevice) -> bool {
     serial::write_hex(BAR as u64);
     serial::write_str("\n");
     queue_init(true)
+}
+
+/// Writes one 512-byte sector (virtio request type 1).
+pub unsafe fn write_sector(sector: u64, data: *const u8) -> bool {
+    let mut request = [0u8; 16];
+    request[0..4].copy_from_slice(&1u32.to_le_bytes());
+    request[8..16].copy_from_slice(&sector.to_le_bytes());
+    let mut status: u8 = 0xFF;
+    write_desc(0, request.as_ptr() as u64, 16, VIRTQ_DESC_F_NEXT, 1);
+    write_desc(1, data as u64, SECTOR_BYTES as u32, VIRTQ_DESC_F_NEXT, 2);
+    write_desc(2, &mut status as *mut u8 as u64, 1, VIRTQ_DESC_F_WRITE, 0);
+
+    let avail = QUEUE.0.as_mut_ptr().add(AVAIL_OFFSET);
+    let size = QUEUE_SIZE_ACTUAL as u16;
+    let slot = (AVAIL_IDX % size) as usize;
+    core::ptr::write_volatile(avail.add(4 + slot * 2) as *mut u16, 0);
+    AVAIL_IDX = AVAIL_IDX.wrapping_add(1);
+    core::ptr::write_volatile(avail.add(2) as *mut u16, AVAIL_IDX);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    outw(BAR + QUEUE_NOTIFY, 0);
+
+    let used = QUEUE.0.as_mut_ptr().add(USED_OFFSET);
+    let mut spins = 0u64;
+    loop {
+        let used_idx = core::ptr::read_volatile(used.add(2) as *const u16);
+        if used_idx >= AVAIL_IDX {
+            USED_IDX = used_idx;
+            break;
+        }
+        spins += 1;
+        if spins > 50_000_000 {
+            return false;
+        }
+    }
+    status == 0
 }
 
 pub unsafe fn read_sector(sector: u64, out: *mut u8) -> bool {

@@ -379,6 +379,17 @@ impl Devices {
                     | (MOUSE_Y.load(Ordering::SeqCst) as i64) << 24
                     | wheel << 40
             }
+            13 => {
+                eprintln!("emu: write sector {a}");
+                let Some(buffer) = self.slice(c, b as usize * 512) else { return -14 };
+                let Some(file) = self.disk.as_mut() else { return -5 };
+                use std::io::{Seek, SeekFrom, Write};
+                if file.seek(SeekFrom::Start(a * 512)).is_err() || file.write_all(buffer).is_err() {
+                    return -5;
+                }
+                let _ = file.flush();
+                0
+            }
             11 => {
                 self.poweroff = true;
                 0
@@ -420,7 +431,7 @@ pub struct Options {
 pub fn run(options: Options) -> Result<(), String> {
     let pe = std::fs::read(&options.kernel).map_err(|e| format!("cannot read {}: {e}", options.kernel))?;
     let disk = match &options.disk {
-        Some(path) => Some(std::fs::File::open(path).map_err(|e| format!("cannot open {path}: {e}"))?),
+        Some(path) => Some(std::fs::OpenOptions::new().read(true).write(true).open(path).map_err(|e| format!("cannot open {path}: {e}"))?),
         None => None,
     };
 

@@ -6,7 +6,7 @@ param(
 $root = Split-Path -Parent $PSScriptRoot
 $psi = New-Object Diagnostics.ProcessStartInfo
 $psi.FileName = Join-Path $root 'target\release\emu.exe'
-$psi.Arguments = "--boot target\x86_64-unknown-uefi\release\kernel.efi --disk disk.img --headless"
+$psi.Arguments = "--boot `"$root\target\x86_64-unknown-uefi\release\kernel.efi`" --disk `"$root\disk.img`" --headless"
 $psi.WorkingDirectory = $root
 $psi.RedirectStandardInput = $true
 $psi.RedirectStandardOutput = $true
