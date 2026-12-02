@@ -500,3 +500,20 @@ bin
 ```
 
 The keyboard is wired into `run-disk`, `make-image`, the release runner and the smoke test.
+
+## virtio-net: first packets
+
+`kernel/src/virtio_net.rs` is a modern virtio-pci driver with rx queue 0 and tx queue 1,
+polled. It negotiates VIRTIO_F_VERSION_1 and the MAC feature, reads the MAC from the device
+config capability, and posts 16 receive buffers. The 12-byte `virtio_net_hdr` precedes each
+frame. The proof is a hand-built DHCP discover (Ethernet + IPv4 + UDP + BOOTP, IP header
+checksum computed in the kernel) against QEMU user-mode networking:
+
+```
+virtio-net: ready mac=0x52:0x54:0x0:0x12:0x34:0x56
+net: dhcp discover sent
+net: dhcp offer yiaddr=10.0.2.15
+```
+
+Both checks are in `make test`. The run scripts now attach `virtio-net-pci` on a user-mode
+netdev.

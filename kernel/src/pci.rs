@@ -137,6 +137,10 @@ pub fn find_virtio_blk() -> Option<PciDevice> {
 pub fn find_virtio_input() -> Option<PciDevice> {
     find_virtio(&[0x1012, 0x1052], false)
 }
+
+pub fn find_virtio_net() -> Option<PciDevice> {
+    find_virtio(&[0x1000, 0x1041], false)
+}
 fn find_virtio(products: &[u16], require_io: bool) -> Option<PciDevice> {
     let mut device = 0u8;
     while device < 32 {

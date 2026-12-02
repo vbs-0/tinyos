@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
@@ -22,4 +22,6 @@ if (-not (Test-Path 'disk.img')) {
     -drive "file=$root\disk.img,format=raw,if=none,id=disk0" `
     -device "virtio-blk-pci,drive=disk0,disable-modern=on" `
     -device "virtio-keyboard-pci" `
-    -serial stdio -display gtk -net none
+    -serial stdio -display gtk -netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-legacy=on
+
+

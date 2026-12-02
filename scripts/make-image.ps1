@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
@@ -27,7 +27,7 @@ if (-not (Test-Path "$here\edk2-vars.fd")) { Copy-Item 'C:\Program Files\qemu\sh
     -drive "file=$here\disk.img,format=raw,if=none,id=disk0" `
     -device "virtio-blk-pci,drive=disk0,disable-modern=on" `
     -device "virtio-keyboard-pci" `
-    -serial stdio -display gtk -net none
+    -serial stdio -display gtk -netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-legacy=on
 '@
 Set-Content -Path (Join-Path $release 'run.ps1') -Value $runScript -Encoding UTF8
 
@@ -36,3 +36,5 @@ if (Test-Path $zip) { Remove-Item $zip -Force }
 Compress-Archive -Path (Join-Path $release 'kernel.efi'), (Join-Path $release 'disk.img'), (Join-Path $release 'run.ps1'), (Join-Path $release 'README.md') -DestinationPath $zip
 
 Get-Item $zip | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize
+
+

@@ -30,7 +30,7 @@ Commits: 12 on `master`, working tree clean.
 2. Run the "HI" guest (`emu --guest`), then add virtio-mmio devices and a direct-boot
    loader for the TinyOS kernel.
 3. GUI input (virtio-input or PS/2) and per-app windows.
-4. Network stack (virtio-net + smoltcp) so `pkg` can use an Alpine mirror.
+4. virtio-net driver done (DHCP offer 10.0.2.15 verified). Next: ARP/IP/UDP/TCP, DNS, HTTP so `pkg` can use an Alpine mirror.
 5. Higher-half relocation (M2 deferred item) and per-process address spaces.
 
 ## Current Stage
@@ -136,6 +136,7 @@ cargo build -p kernel --release --target x86_64-unknown-uefi
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-ovmf.ps1
 cargo +stable-x86_64-pc-windows-gnu build -p emu --release
 ```
+
 
 
 

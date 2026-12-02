@@ -21,6 +21,7 @@ mod syscall;
 mod uefi;
 mod virtio_blk;
 mod virtio_input;
+mod virtio_net;
 
 /// UEFI application entry point. OVMF (QEMU) or real firmware loads this PE
 /// from the EFI System Partition and calls `efi_main` in long mode.
@@ -56,6 +57,11 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system_table: *mut uefi::Syste
                     }
                     if let Some(device) = pci::find_virtio_input() {
                         virtio_input::init(&device);
+                    }
+                    if let Some(device) = pci::find_virtio_net() {
+                        if virtio_net::init(&device) {
+                            virtio_net::dhcp_probe();
+                        }
                     }
                     memory::self_test();
                 }
