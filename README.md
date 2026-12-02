@@ -56,19 +56,18 @@ boot ok
 
 ## Status
 
-M0 done (UEFI boot, serial). M1 in progress:
-
-| Task | State |
+| Milestone | State |
 |---|---|
-| 1. ExitBootServices | done — `ExitBootServices: 0x0` |
-| 2. Frame allocator | done — 52,656 free frames (205 MiB), 1000-frame self-test |
-| 3. Page tables, W^X | done — `paging: enabled, cr3=0xde23000` (identity W^X) |
-| 4. IDT + exceptions | done — `exception 3` → `int3 returned` |
-| 5. APIC timer | done — 100 Hz, `timer: 100/200/300 ticks` |
-| 6. Console (serial + GOP) | done — framebuffer owned, color bars verified (text font in M4) |
-| 7. virtio-blk | done — block 0 reads `TINYOS` |
-| 8. `make run-disk` | done — end-to-end block read |
-| M1 | **complete** |
+| M0 — UEFI boot | done — 27.5 KB kernel, serial console |
+| M1 — memory, paging, IDT, timer, framebuffer, virtio-blk | done — block 0 reads `TINYOS` |
+| M2 — GDT/TSS, syscalls, ring 3, ELF loader, shell | done — `ls`, `cat`, `ps` |
+| M3 — package repo | done — `pkg install` / `remove` with overlay |
+| M4 — GUI desktop | partial — four panels + console, display only |
+| M5 — emulator | partial — WHPX partition and a real 16-bit guest (`HI`) |
+| M6 — release image | done — `release/tinyos.zip` (17 KB) |
+| Verification | `make test` — 10 boot checks + WHPX probe, all pass |
+
+Full detail, evidence and open items: `PROGRESS.md` and `docs/case-study.md`.
 
 Latest verified serial output:
 
