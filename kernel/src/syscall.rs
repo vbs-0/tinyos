@@ -214,7 +214,8 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
         1 => {
             if crate::pipe::capturing() {
                 let bytes = core::slice::from_raw_parts(arg2 as *const u8, arg3 as usize);
-                crate::pipe::write(bytes) as u64
+                let n = crate::pipe::write(bytes);
+                n as u64
             } else {
                 do_write(arg2 as *const u8, arg3 as usize) as u64
             }
