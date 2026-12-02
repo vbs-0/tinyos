@@ -94,9 +94,11 @@ exception 3 err=0 rip=0xdde6171
 int3 returned
 self-test: allocated 1000 frames, distinct=yes, free before/alloc/free: 52630/51630/52630
 boot ok
-timer: 100 ticks
-timer: 200 ticks
-timer: 300 ticks
+paging: user bit set for kernel region (temporary)
+syscall: MSRs configured
+ring3: entering user mode
+hello from ring 3
+ring3: exit syscall
 ```
 
 ## Case study

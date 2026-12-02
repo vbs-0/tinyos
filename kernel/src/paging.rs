@@ -23,6 +23,7 @@ static mut PD: [PageTable; 4] = [PageTable { entries: [0; 512] }; 4];
 
 const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
+const USER: u64 = 1 << 2;
 const HUGE: u64 = 1 << 7;
 const NX: u64 = 1 << 63;
 const PAGE_2MIB: u64 = 0x20_0000;
@@ -87,4 +88,22 @@ pub unsafe fn init(image_start: u64, image_end: u64) {
     serial::write_str("paging: enabled, cr3=");
     serial::write_hex(cr3);
     serial::write_str(", 4 GiB identity, NX default\n");
+}
+
+/// Temporary M2 scaffolding: marks the 2 MiB region containing the kernel image as
+/// user-accessible so the ring-3 hello test can run. Per-process mappings replace this.
+pub unsafe fn make_user_region(start: u64, end: u64) {
+    // Every level must allow user access, not just the leaf.
+    PML4.entries[0] |= USER;
+    let mut address = start & !(PAGE_2MIB - 1);
+    while address < end {
+        let gib = (address / ONE_GIB) as usize;
+        let slot = ((address % ONE_GIB) / PAGE_2MIB) as usize;
+        PDPT.entries[gib] |= USER;
+        PD[gib].entries[slot] |= USER;
+        address += PAGE_2MIB;
+    }
+    let cr3 = &PML4 as *const PageTable as u64;
+    asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+    serial::write_str("paging: user bit set for kernel region (temporary)\n");
 }

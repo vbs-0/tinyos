@@ -74,8 +74,9 @@ Updated: 2026-12-02
 ## M2 Next
 
 1. ~~GDT + TSS (kernel/user segments, RSP0).~~ done: `gdt: loaded, tss rsp0=0xddee060`.
-2. Syscall table (Linux numbers) + `syscall` entry stub.
-3. ELF64 loader + ring-3 entry + per-process page tables.
+2. ~~Syscall table (Linux numbers) + `syscall` entry stub + ring-3 test.~~ done:
+   `hello from ring 3` / `ring3: exit syscall`.
+3. ELF64 loader + per-process page tables (replaces the temporary user-bit region).
 4. `init` as PID 1, `sh`, coreutils subset.
 5. Test: shell runs `ls`, `cat`, `ps` on the real kernel.
 

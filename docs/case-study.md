@@ -215,6 +215,29 @@ self-test), so the new selectors and the IDT rebuilt with CS=0x08 are consistent
 Failure on the way: `retfq` is not accepted by LLVM's assembler; `lretq` is the correct
 mnemonic for a 64-bit far return.
 
+### M2 step 2 — ring 3 and syscalls (2026-12-02)
+
+Configured SYSCALL/SYSRET MSRs (`EFER.SCE`, `STAR` with kernel CS 0x08 and user CS 0x23,
+`LSTAR` = entry stub, `SFMASK` clears IF), added a `syscall` entry stub that switches to a
+dedicated kernel stack and returns with `iretq`, and implemented three Linux-numbered
+calls: `write` (1), `getpid` (39), `exit` (60).
+
+Verified output:
+
+```
+ring3: entering user mode
+hello from ring 3
+ring3: exit syscall
+```
+
+Failure on the way: the first ring-3 entry died with page fault `err=0x15` (user
+instruction fetch, protection violation). Cause: only the leaf PD entry had the user bit;
+the PML4 and PDPT entries were still supervisor-only. x86 requires U/S=1 at every level.
+Fix: set the user bit on PML4[0], the PDPT entry and the PD entry, then reload CR3.
+
+Temporary scaffolding: the kernel image's 2 MiB region is marked user-accessible so the
+test program can run. Per-process page tables replace this in the ELF-loader step.
+
 ## Verification commands
 
 ```
