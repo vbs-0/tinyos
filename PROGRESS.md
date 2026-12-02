@@ -115,12 +115,10 @@ Commits: 12 on `master`, working tree clean.
 9. **M5 step 1 done:** `emu --whpx` loads `WinHvPlatform.dll`, confirms the hypervisor,
    creates a partition, sets `ProcessorCount` (property code `0x1FFF`), sets it up and
    deletes it.
-10. **M5 step 2 in progress:** 1 MiB guest memory, `WHvMapGpaRange`, `WHvCreateVirtualProcessor`,
-   16-bit test guest ("HI" on port 0x3F8), `WHvRunVirtualProcessor` loop and IoPortAccess
-   exit handling are implemented. **Blocked:** `WHvSetVirtualProcessorRegisters` returns
-   `0x80070057` (E_INVALIDARG) for the 8-register set and for a single RIP write.
-   Next: verify the binding against the Microsoft `windows` crate or the SDK header, and
-   check whether `ProcessorFeatures` must be set before register access.
+10. **M5 step 2 done:** 1 MiB guest memory, `WHvMapGpaRange`, `WHvCreateVirtualProcessor`,
+    a 16-bit guest, `WHvRunVirtualProcessor` loop and IoPortAccess exits. The guest writes
+    `HI\n` to COM1; `emu --guest` prints it. Next: virtio-mmio devices and a direct-boot
+    loader for the TinyOS kernel.
 
 ## Verified Commands
 

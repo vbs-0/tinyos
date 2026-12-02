@@ -23,7 +23,9 @@ type MapGpaRangeFn =
     unsafe extern "system" fn(Partition, *const c_void, u64, u64, u32) -> Hresult;
 type CreateVirtualProcessorFn = unsafe extern "system" fn(Partition, u32, u32) -> Hresult;
 type SetVirtualProcessorRegistersFn =
-    unsafe extern "system" fn(Partition, u32, *const u32, *const [u8; 16], u32) -> Hresult;
+    unsafe extern "system" fn(Partition, u32, *const u32, u32, *const [u8; 16]) -> Hresult;
+type GetVirtualProcessorRegistersFn =
+    unsafe extern "system" fn(Partition, u32, *const u32, u32, *mut [u8; 16]) -> Hresult;
 type RunVirtualProcessorFn =
     unsafe extern "system" fn(Partition, u32, *mut c_void, u32) -> Hresult;
 type DeleteVirtualProcessorFn = unsafe extern "system" fn(Partition, u32) -> Hresult;
@@ -159,6 +161,11 @@ pub fn run_test_guest() -> Result<String, String> {
             "WHvSetVirtualProcessorRegisters",
         )
         .ok_or("WHvSetVirtualProcessorRegisters missing")?;
+        let get_registers: GetVirtualProcessorRegistersFn = symbol(
+            module,
+            "WHvGetVirtualProcessorRegisters",
+        )
+        .ok_or("WHvGetVirtualProcessorRegisters missing")?;
         let run_vp: RunVirtualProcessorFn =
             symbol(module, "WHvRunVirtualProcessor").ok_or("WHvRunVirtualProcessor missing")?;
         let delete_vp: DeleteVirtualProcessorFn = symbol(module, "WHvDeleteVirtualProcessor")
@@ -180,6 +187,25 @@ pub fn run_test_guest() -> Result<String, String> {
         }
 
         let processors: u32 = 1;
+
+        // WHPX expects the host processor features to be published before a vCPU exists.
+        let mut features: u64 = 0;
+        let mut features_written: u32 = 0;
+        let capability = get_capability(
+            0x0000_1001, // WHvCapabilityCodeProcessorFeatures
+            &mut features as *mut u64 as *mut c_void,
+            8,
+            &mut features_written,
+        );
+        if capability >= 0 {
+            let _ = set_property(
+                partition,
+                0x0000_1001, // WHvPartitionPropertyCodeProcessorFeatures
+                &features as *const u64 as *const c_void,
+                8,
+            );
+        }
+
         let status = set_property(
             partition,
             0x0000_1FFF,
@@ -256,8 +282,8 @@ pub fn run_test_guest() -> Result<String, String> {
             partition,
             0,
             names.as_ptr(),
-            values.as_ptr() as *const [u8; 16],
             names.len() as u32,
+            values.as_ptr() as *const [u8; 16],
         );
         if status < 0 {
             // Narrow down: try RIP alone and report both results.
@@ -268,13 +294,22 @@ pub fn run_test_guest() -> Result<String, String> {
                 partition,
                 0,
                 single_names.as_ptr(),
-                single_values.as_ptr() as *const [u8; 16],
                 1,
+                single_values.as_ptr() as *const [u8; 16],
             );
+            let mut read_values = [RegisterValue([0u8; 16]); 1];
+            let read = get_registers(
+                partition,
+                0,
+                single_names.as_ptr(),
+                1,
+                read_values.as_ptr() as *mut [u8; 16],
+            );
+            let value = u64::from_le_bytes(read_values[0].0[0..8].try_into().unwrap());
             delete_vp(partition, 0);
             delete_partition(partition);
             return Err(format!(
-                "WHvSetVirtualProcessorRegisters failed (full 0x{status:08X}, rip-only 0x{single:08X})"
+                "WHvSetVirtualProcessorRegisters failed (full 0x{status:08X}, rip-only 0x{single:08X}); read 0x{read:08X} rip=0x{value:X}"
             ));
         }
 
@@ -321,8 +356,8 @@ pub fn run_test_guest() -> Result<String, String> {
                 partition,
                 0,
                 advance_names.as_ptr(),
-                advance_values.as_ptr() as *const [u8; 16],
                 1,
+                advance_values.as_ptr() as *const [u8; 16],
             );
 
             if steps > 1000 {

@@ -410,6 +410,19 @@ Blocked: `WHvSetVirtualProcessorRegisters` returns `0x80070057` (E_INVALIDARG) f
 match `WinHvPlatformDefs.h`. Next: compare against the Microsoft `windows` crate bindings or
 the SDK header, and check whether `ProcessorFeatures` must be set before register access.
 
+Resolved: the documented signature is
+`WHvSetVirtualProcessorRegisters(Partition, VpIndex, RegisterNames, RegisterCount, RegisterValues)`
+— count **before** values. The implementation had count and values swapped, so both get and
+set returned E_INVALIDARG. With the order fixed:
+
+```
+HI
+emu: guest output: "HI\n"
+```
+
+That is a real 16-bit guest executing under WHPX: memory mapped, vCPU created, registers
+set, port-0x3F8 writes trapped and printed, then `hlt` exits cleanly.
+
 ## Verification commands
 
 ```
