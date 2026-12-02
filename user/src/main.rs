@@ -165,6 +165,16 @@ fn cat(path: &[u8]) {
         write(b"cat: usage: cat <file>\n");
         return;
     }
+    let mut info = [0u8; 144];
+    let mut resolved = [0u8; 128];
+    let target = resolve_path(path, &mut resolved);
+    if syscall3(4, target.as_ptr() as u64, info.as_mut_ptr() as u64, 0) as i64 >= 0 {
+        let mode = u32::from_le_bytes(info[24..28].try_into().unwrap());
+        if mode & 0o040000 != 0 {
+            write(b"cat: is a directory\n");
+            return;
+        }
+    }
     let fd = open(path);
     if fd < 0 {
         write(b"cat: no such file\n");
@@ -764,6 +774,18 @@ fn remove_file(path: &[u8], recursive: bool) {
     if path.is_empty() {
         write(b"rm: usage: rm [-r] <path>\n");
         return;
+    }
+    if !recursive {
+        let mut info = [0u8; 144];
+        let mut resolved = [0u8; 128];
+        let target = resolve_path(path, &mut resolved);
+        if syscall3(4, target.as_ptr() as u64, info.as_mut_ptr() as u64, 0) as i64 >= 0 {
+            let mode = u32::from_le_bytes(info[24..28].try_into().unwrap());
+            if mode & 0o040000 != 0 {
+                write(b"rm: is a directory (use rm -r)\n");
+                return;
+            }
+        }
     }
     let mut resolved = [0u8; 128];
     let target = resolve_path(path, &mut resolved);
