@@ -20,6 +20,7 @@ mod serial;
 mod syscall;
 mod uefi;
 mod virtio_blk;
+mod virtio_input;
 
 /// UEFI application entry point. OVMF (QEMU) or real firmware loads this PE
 /// from the EFI System Partition and calls `efi_main` in long mode.
@@ -52,6 +53,9 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system_table: *mut uefi::Syste
                         virtio_blk::read_block0(&device);
                     } else {
                         serial::write_str("virtio-blk: not found\n");
+                    }
+                    if let Some(device) = pci::find_virtio_input() {
+                        virtio_input::init(&device);
                     }
                     memory::self_test();
                 }

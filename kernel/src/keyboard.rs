@@ -138,6 +138,10 @@ pub unsafe fn handle() {
     }
 }
 
+pub unsafe fn push_byte(byte: u8) {
+    push(byte);
+}
+
 pub unsafe fn read_byte() -> Option<u8> {
     if TAIL == HEAD {
         return None;

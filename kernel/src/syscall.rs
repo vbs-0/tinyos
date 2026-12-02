@@ -79,6 +79,7 @@ pub extern "sysv64" fn syscall_dispatch(number: u64, arg1: u64, arg2: u64, arg3:
                 let length = arg3 as usize;
                 let mut count = 0usize;
                 while count < length {
+                    unsafe { crate::virtio_input::poll() };
                     let byte = match unsafe { crate::keyboard::read_byte() } {
                         Some(byte) => Some(byte),
                         None => serial::read_byte(),

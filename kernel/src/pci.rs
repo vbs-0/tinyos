@@ -45,15 +45,23 @@ fn config_write32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
 
 /// Finds a virtio block device (legacy 0x1001 or modern 0x1042) on bus 0.
 pub fn find_virtio_blk() -> Option<PciDevice> {
+    find_virtio(&[0x1001, 0x1042])
+}
+
+/// Finds a virtio input device (legacy 0x1012 or modern 0x1052) on bus 0.
+pub fn find_virtio_input() -> Option<PciDevice> {
+    find_virtio(&[0x1012, 0x1052])
+}
+
+fn find_virtio(products: &[u16]) -> Option<PciDevice> {
     let mut device = 0u8;
     while device < 32 {
         let id = config_read32(0, device, 0, 0x00);
         let vendor = (id & 0xFFFF) as u16;
         let product = (id >> 16) as u16;
-        if vendor == 0x1AF4 && (product == 0x1001 || product == 0x1042) {
+        if vendor == 0x1AF4 && products.contains(&product) {
             let bar = config_read32(0, device, 0, 0x10);
             if bar & 1 == 1 {
-                // Enable I/O space and bus mastering.
                 let command = config_read32(0, device, 0, 0x04);
                 config_write32(0, device, 0, 0x04, command | 0x5);
                 return Some(PciDevice {
