@@ -15,6 +15,7 @@ mod keyboard;
 mod memory;
 mod paging;
 mod persist;
+mod pipe;
 mod pci;
 mod serial;
 mod syscall;

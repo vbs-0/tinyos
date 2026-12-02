@@ -211,7 +211,14 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
                 fs::read(arg1 as usize, arg2 as *mut u8, arg3 as usize) as u64
             }
         }
-        1 => do_write(arg2 as *const u8, arg3 as usize) as u64,
+        1 => {
+            if crate::pipe::capturing() {
+                let bytes = core::slice::from_raw_parts(arg2 as *const u8, arg3 as usize);
+                crate::pipe::write(bytes) as u64
+            } else {
+                do_write(arg2 as *const u8, arg3 as usize) as u64
+            }
+        }
         20 => {
             // writev(fd, iov, count)
             let mut total = 0u64;
@@ -291,6 +298,27 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
                 Some(_) => 0,
                 None => (-2i64) as u64,
             }
+        }
+        40 => {
+            // sendfile(out_fd, in_fd, offset, count)
+            let count = arg4 as usize;
+            let mut buffer = [0u8; 4096];
+            let mut total = 0usize;
+            while total < count {
+                let want = (count - total).min(buffer.len());
+                let read = fs::read(arg2 as usize, buffer.as_mut_ptr(), want);
+                if read <= 0 {
+                    break;
+                }
+                let bytes = &buffer[..read as usize];
+                if crate::pipe::capturing() {
+                    crate::pipe::write(bytes);
+                } else {
+                    do_write(bytes.as_ptr(), bytes.len());
+                }
+                total += read as usize;
+            }
+            total as u64
         }
         39 | 186 | 218 => if child { 2 } else { 1 },
         59 => sys_spawn(arg1, arg2),
@@ -391,6 +419,18 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
                 core::ptr::copy_nonoverlapping((&raw const BLOB as *const u8).add(offset), arg2 as *mut u8, count);
                 count as u64
             }
+        }
+        514 => {
+            crate::pipe::capture(arg1 != 0);
+            0
+        }
+        516 => {
+            crate::pipe::stdin_mode(arg1 != 0);
+            0
+        }
+        515 => {
+            crate::pipe::reset();
+            0
         }
         509 => match read_path(arg1 as *const u8) {
             Some(path) => fs::remove_path(path) as u64,

@@ -274,7 +274,6 @@ pub unsafe fn run(elf: &[u8], args: &[&[u8]]) -> i64 {
     BRK_MAPPED = BRK_BASE;
     MMAP_NEXT = MMAP_BASE;
     LOAD_PAGES = 0;
-
     let result = match load(elf) {
         Ok(loaded) => {
             LOAD_PAGES = loaded.pages;

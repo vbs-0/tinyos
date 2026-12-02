@@ -294,6 +294,66 @@ fn external(command: &[u8], argument: &[u8]) -> bool {
     true
 }
 
+fn trim_spaces(line: &[u8]) -> &[u8] {
+    let mut start = 0usize;
+    let mut end = line.len();
+    while start < end && line[start] == b' ' {
+        start += 1;
+    }
+    while end > start && line[end - 1] == b' ' {
+        end -= 1;
+    }
+    &line[start..end]
+}
+
+fn run_segment(line: &[u8]) {
+    let line = trim_spaces(line);
+    if line.is_empty() {
+        return;
+    }
+    let (command, argument) = split_words(line);
+    if command == b"ls" {
+        list_dir(if argument.is_empty() { b"/" } else { argument });
+        return;
+    }
+    if command == b"cat" && !argument.is_empty() {
+        cat(argument);
+        return;
+    }
+    if command == b"ps" {
+        ps();
+        return;
+    }
+    if command == b"help" {
+        write(b"[help] ls, cat <file>, ps, fetch <host>/<path>, mkdir, rm, cp, mv, pkg, help, exit\n");
+        return;
+    }
+    if !external(command, argument) {
+        write(command);
+        write(b": command not found\n");
+    }
+}
+
+fn run_pipeline(line: &[u8]) {
+    let at = match line.iter().position(|byte| *byte == b'|') {
+        Some(at) => at,
+        None => {
+            run_segment(line);
+            return;
+        }
+    };
+    let left = &line[..at];
+    let right = &line[at + 1..];
+    syscall3(515, 0, 0, 0);
+    syscall3(514, 1, 0, 0);
+    run_segment(left);
+    syscall3(514, 0, 0, 0);
+    syscall3(516, 1, 0, 0);
+    run_segment(right);
+    syscall3(516, 0, 0, 0);
+    syscall3(515, 0, 0, 0);
+}
+
 fn split_words(argument: &[u8]) -> (&[u8], &[u8]) {
     match argument.iter().position(|byte| *byte == b' ') {
         Some(at) => (&argument[..at], &argument[at + 1..]),
