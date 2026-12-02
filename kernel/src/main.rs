@@ -12,6 +12,7 @@ mod fs;
 mod gdt;
 mod gui;
 mod interrupts;
+mod keyboard;
 mod memory;
 mod paging;
 mod pci;

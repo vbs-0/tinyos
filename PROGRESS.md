@@ -111,6 +111,9 @@ Commits: 12 on `master`, working tree clean.
    with a writable overlay and installed markers. Network mirror still pending.
 7. **M4 partial:** framebuffer desktop with four panels and a live console mirror
    (`docs/evidence/gui.png`). Input devices and per-app windows pending.
+   PS/2 keyboard driver added (i8042, scancode set 1, IDT 33, ring buffer), but unmasking
+   IRQ1 causes a `#DB` at boot, so the unmask is disabled and the shell stays serial-driven.
+   Next: debug the PIC/vector-33 path or switch to virtio-input.
 8. **M6 done:** `make image` produces `release/tinyos.zip` with kernel, disk and run script.
 9. **M5 step 1 done:** `emu --whpx` loads `WinHvPlatform.dll`, confirms the hypervisor,
    creates a partition, sets `ProcessorCount` (property code `0x1FFF`), sets it up and

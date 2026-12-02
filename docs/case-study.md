@@ -363,6 +363,16 @@ user `write` output. Screenshot: `docs/evidence/gui.png`.
 Input devices and per-app windows are the next GUI step; the shell remains driven over
 serial until then.
 
+### M4 step 2 — PS/2 keyboard (2026-12-02)
+
+Added an i8042 scancode-set-1 driver (ring buffer, IDT vector 33 stub, PIC IRQ1 unmask)
+and wired it into `read(0)` ahead of serial input.
+
+Finding: unmasking IRQ1 produces a `#DB` (vector 1) immediately after `sti` at boot, before
+any key is pressed. The driver code is committed, but the unmask is disabled, so boot and
+the shell stay stable. Next: inspect the PIC initialization state and the vector-33 IDT
+entry, or move to a virtio-input device, which avoids the legacy PIC entirely.
+
 ## M6 — image
 
 ### M6 step 1 — release packaging (2026-12-02)

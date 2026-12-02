@@ -55,6 +55,7 @@ ISR_ERR   29
 ISR_ERR   30
 ISR_NOERR 31
 ISR_NOERR 32
+ISR_NOERR 33
 
 isr_common:
     push %rax
@@ -100,4 +101,5 @@ isr_table:
     .quad isr_16, isr_17, isr_18, isr_19, isr_20, isr_21, isr_22, isr_23
     .quad isr_24, isr_25, isr_26, isr_27, isr_28, isr_29, isr_30, isr_31
     .quad isr_32
+    .quad isr_33
     .quad isr_default

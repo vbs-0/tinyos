@@ -41,7 +41,7 @@ const EMPTY_ENTRY: IdtEntry = IdtEntry {
 static mut IDT: [IdtEntry; 256] = [EMPTY_ENTRY; 256];
 
 extern "C" {
-    static isr_table: [u64; 34];
+    static isr_table: [u64; 35];
 }
 
 fn gate(handler: u64, selector: u16) -> IdtEntry {
@@ -60,11 +60,11 @@ pub unsafe fn init() {
     let code_selector: u16;
     asm!("mov {0:x}, cs", out(reg) code_selector, options(nomem, nostack));
 
-    let handlers = &isr_table as *const [u64; 34] as *const u64;
-    let default_handler = *handlers.add(33);
+    let handlers = &isr_table as *const [u64; 35] as *const u64;
+    let default_handler = *handlers.add(34);
 
     let mut vector = 0usize;
-    while vector < 33 {
+    while vector < 34 {
         IDT[vector] = gate(*handlers.add(vector), code_selector);
         vector += 1;
     }
@@ -95,6 +95,14 @@ pub extern "sysv64" fn isr_dispatch(frame: *mut u64) {
         unsafe {
             crate::apic::tick();
             crate::apic::eoi();
+        }
+        return;
+    }
+
+    if vector == 33 {
+        unsafe {
+            crate::keyboard::handle();
+            core::arch::asm!("out dx, al", in("dx") 0x20u16, in("al") 0x20u8, options(nomem, nostack, preserves_flags));
         }
         return;
     }

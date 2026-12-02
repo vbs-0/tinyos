@@ -79,7 +79,11 @@ pub extern "sysv64" fn syscall_dispatch(number: u64, arg1: u64, arg2: u64, arg3:
                 let length = arg3 as usize;
                 let mut count = 0usize;
                 while count < length {
-                    match serial::read_byte() {
+                    let byte = match unsafe { crate::keyboard::read_byte() } {
+                        Some(byte) => Some(byte),
+                        None => serial::read_byte(),
+                    };
+                    match byte {
                         Some(byte) => {
                             unsafe { core::ptr::write_volatile(buffer.add(count), byte) };
                             serial::write_byte(byte);
