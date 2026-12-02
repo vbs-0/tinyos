@@ -72,6 +72,10 @@ fn list_dir(path: &[u8]) {
 }
 
 fn cat(path: &[u8]) {
+    if path.is_empty() {
+        write(b"cat: usage: cat <file>\n");
+        return;
+    }
     let fd = open(path);
     if fd < 0 {
         write(b"cat: no such file\n");
@@ -106,6 +110,10 @@ fn pkg(argument: &[u8]) {
         return;
     }
     if let Some(name) = argument.strip_prefix(b"install ") {
+        if name.is_empty() {
+            write(b"pkg: usage: pkg install <name>\n");
+            return;
+        }
         let result = pkg_call(502, name);
         if result == 0 {
             write(b"[pkg] installed\n");
@@ -115,6 +123,10 @@ fn pkg(argument: &[u8]) {
         return;
     }
     if let Some(name) = argument.strip_prefix(b"remove ") {
+        if name.is_empty() {
+            write(b"pkg: usage: pkg remove <name>\n");
+            return;
+        }
         let result = pkg_call(503, name);
         if result == 0 {
             write(b"[pkg] removed\n");
