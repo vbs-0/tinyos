@@ -1035,7 +1035,6 @@ unsafe fn draw_software(cx: i32, cy: i32, cw: i32, ch: i32) {
     button(cx + 110, cy + 84, 92, 26, "Files", 0x0022_9B5A);
     button(cx + 210, cy + 84, 92, 26, "Editor", 0x0022_9B5A);
     button(cx + 310, cy + 84, 92, 26, "Browser", 0x0022_9B5A);
-    say(cx + 10, cy + 118, MUTED, format_args!("Alpine packages below: install, then run them from the Terminal."));
     if apk::package_count() == 0 {
         say(cx + 24, cy + 130, MUTED, format_args!("Click 'Update index' to download the Alpine package list."));
         say(cx + 24, cy + 152, MUTED, format_args!("Then type a name above, e.g. busybox, curl, nano."));
@@ -1166,12 +1165,12 @@ unsafe fn draw_monitor(cx: i32, cy: i32, cw: i32, ch: i32) {
     crate::pci::for_each(|slot, vendor, device| {
         devices += 1;
         if listed < 3 {
-            say(cx + 16, cy + 182 + listed as i32 * 14, MUTED, format_args!("PCI {} {:04X}:{:04X}", slot, vendor, device));
+            say(cx + 16, cy + 206 + listed as i32 * 14, MUTED, format_args!("PCI {} {:04X}:{:04X}", slot, vendor, device));
             listed += 1;
         }
     });
-    say(cx + 16, cy + 168, ACCENT, format_args!("{} PCI DEVICES", devices));
-    say(cx + 16, cy + 198, TEXT, format_args!("Memory use, last minute"));
+    say(cx + 16, cy + 190, ACCENT, format_args!("{} PCI DEVICES", devices));
+    say(cx + 16, cy + 254, TEXT, format_args!("Memory use, last minute"));
     let base = cy + ch - 20;
     let mut i = 0;
     while i < 60 {
