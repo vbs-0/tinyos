@@ -2,6 +2,35 @@
 
 Updated: 2026-12-02
 
+## Session Summary (2026-12-02)
+
+Verified on this machine, in order:
+
+* **M0** — no_std Rust UEFI kernel boots under OVMF (2048 bytes), prints to COM1.
+* **M1** — memory map, `ExitBootServices`, frame allocator (52,656 free frames, 1000-frame
+  self-test), own page tables with NX/W^X, IDT + 32 exception stubs, APIC timer at 100 Hz,
+  GOP framebuffer, legacy virtio-pci block read (`block 0: TINYOS`), `make run-disk`.
+* **M2** — GDT/TSS, SYSCALL/SYSRET, ring 3, ELF64 loader from disk, interactive shell,
+  ramfs with `ls`, `cat`, `ps`.
+* **M3** — local package repo with install/remove and installed markers.
+* **M4** — framebuffer desktop (four panels + console strip), screenshot in
+  `docs/evidence/gui.png`.
+* **M6** — `make image` produces `release/tinyos.zip`.
+* **M5** — `emu --whpx` proves hypervisor presence and partition setup; guest memory,
+  vCPU creation and the run loop are implemented but register setup is blocked.
+
+Commits: 12 on `master`, working tree clean.
+
+## Immediate Next Actions
+
+1. Fix `WHvSetVirtualProcessorRegisters` (`0x80070057`): compare the binding with the
+   Microsoft `windows` crate, and try setting `ProcessorFeatures` before creating the vCPU.
+2. Run the "HI" guest (`emu --guest`), then add virtio-mmio devices and a direct-boot
+   loader for the TinyOS kernel.
+3. GUI input (virtio-input or PS/2) and per-app windows.
+4. Network stack (virtio-net + smoltcp) so `pkg` can use an Alpine mirror.
+5. Higher-half relocation (M2 deferred item) and per-process address spaces.
+
 ## Current Stage
 
 **M0 complete; M1 planned in detail, implementation starting.**
