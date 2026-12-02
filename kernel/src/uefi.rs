@@ -48,6 +48,8 @@ type FreePoolFn = unsafe extern "efiapi" fn(*mut c_void) -> EfiStatus;
 type ExitBootServicesFn = unsafe extern "efiapi" fn(EfiHandle, usize) -> EfiStatus;
 type HandleProtocolFn =
     unsafe extern "efiapi" fn(EfiHandle, *const Guid, *mut *mut c_void) -> EfiStatus;
+type LocateProtocolFn =
+    unsafe extern "efiapi" fn(*const Guid, *mut c_void, *mut *mut c_void) -> EfiStatus;
 
 #[repr(C)]
 pub struct Guid {
@@ -63,6 +65,97 @@ const LOADED_IMAGE_GUID: Guid = Guid {
     data3: 0x11D2,
     data4: [0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B],
 };
+
+#[repr(C)]
+pub struct GraphicsOutputProtocol {
+    pub query_mode: *mut c_void,
+    pub set_mode: *mut c_void,
+    pub blt: *mut c_void,
+    pub mode: *mut GraphicsOutputMode,
+}
+
+#[repr(C)]
+pub struct GraphicsOutputMode {
+    pub max_mode: u32,
+    pub mode: u32,
+    pub info: *mut GraphicsOutputModeInfo,
+    pub size_of_info: u64,
+    pub frame_buffer_base: u64,
+    pub frame_buffer_size: u64,
+}
+
+#[repr(C)]
+pub struct GraphicsOutputModeInfo {
+    pub version: u32,
+    pub horizontal_resolution: u32,
+    pub vertical_resolution: u32,
+    pub pixel_format: u32,
+    pub pixel_information: [u32; 4],
+    pub pixels_per_scan_line: u32,
+}
+
+const GOP_GUID: Guid = Guid {
+    data1: 0x9042_A9DE,
+    data2: 0x23DC,
+    data3: 0x4A38,
+    data4: [0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A],
+};
+
+#[derive(Clone, Copy)]
+pub struct GopInfo {
+    pub base: u64,
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: u32,
+}
+
+/// Captures the Graphics Output Protocol before boot services are exited.
+pub unsafe fn gop(system_table: *mut SystemTable) -> Option<GopInfo> {
+    if system_table.is_null() {
+        return None;
+    }
+    let boot_services = (*system_table).boot_services;
+    if boot_services.is_null() {
+        return None;
+    }
+    let mut interface: *mut c_void = ptr::null_mut();
+    let status = ((*boot_services).locate_protocol)(&GOP_GUID, ptr::null_mut(), &mut interface);
+    if status != 0 || interface.is_null() {
+        serial::write_str("gop: not found, status=");
+        serial::write_hex(status as u64);
+        serial::write_str("\n");
+        return None;
+    }
+    let gop = interface as *const GraphicsOutputProtocol;
+    let mode = (*gop).mode;
+    if mode.is_null() {
+        return None;
+    }
+    let info = (*mode).info;
+    if info.is_null() {
+        return None;
+    }
+    let captured = GopInfo {
+        base: (*mode).frame_buffer_base,
+        size: (*mode).frame_buffer_size,
+        width: (*info).horizontal_resolution,
+        height: (*info).vertical_resolution,
+        stride: (*info).pixels_per_scan_line,
+        format: (*info).pixel_format,
+    };
+    serial::write_str("gop: ");
+    serial::write_dec(captured.width as u64);
+    serial::write_str("x");
+    serial::write_dec(captured.height as u64);
+    serial::write_str(", stride=");
+    serial::write_dec(captured.stride as u64);
+    serial::write_str(", format=");
+    serial::write_dec(captured.format as u64);
+    serial::write_str("\n");
+    Some(captured)
+}
 
 #[repr(C)]
 pub struct LoadedImage {
@@ -144,6 +237,17 @@ pub struct BootServices {
     pub exit: *mut c_void,
     pub unload_image: *mut c_void,
     pub exit_boot_services: ExitBootServicesFn,
+    pub get_next_monotonic_count: *mut c_void,
+    pub stall: *mut c_void,
+    pub set_watchdog_timer: *mut c_void,
+    pub connect_controller: *mut c_void,
+    pub disconnect_controller: *mut c_void,
+    pub open_protocol: *mut c_void,
+    pub close_protocol: *mut c_void,
+    pub open_protocol_information: *mut c_void,
+    pub protocols_per_handle: *mut c_void,
+    pub locate_handle_buffer: *mut c_void,
+    pub locate_protocol: LocateProtocolFn,
 }
 
 #[repr(C)]

@@ -21,6 +21,9 @@ Updated: 2026-12-02
   `exception 3 err=0 rip=0xddf8c4b` → `int3 returned`.
 * **M1 task 5 done:** local APIC enabled and calibrated against PIT channel 2.
   `apic: 62695120 ticks/s, initial=626951`, 100 Hz on vector 32, ticks at 1 s intervals.
+* **M1 task 6 done (framebuffer):** GOP captured before exit (`1280x800, stride=1280,
+  format=1, base=0x80000000`), framebuffer owned after paging, color-bar test pattern
+  verified on screen. Text rendering needs a font asset; deferred to the GUI milestone.
 * M1 plan: design doc §9 (8 tasks with files and acceptance).
 
 ## EGM Pipeline
@@ -59,8 +62,8 @@ Updated: 2026-12-02
 3. ~~Task 3: higher-half page tables, W^X (identity-mapped W^X done; higher-half deferred).~~
 4. ~~Task 4: IDT + exception handlers.~~ done
 5. ~~Task 5: APIC timer at 100 Hz.~~ done
-6. Task 6: console abstraction (serial + GOP) (next).
-7. Task 7: virtio-mmio probe + virtio-blk, read block 0.
+6. ~~Task 6: console abstraction (serial + GOP).~~ framebuffer done; text font deferred.
+7. Task 7: virtio-mmio probe + virtio-blk, read block 0 (next).
 8. Task 8: `make run-microvm` target.
 
 ## Verified Commands

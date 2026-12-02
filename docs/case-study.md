@@ -157,6 +157,16 @@ Failure on the way: every tick printed `exception 32` because the dispatcher wro
 exception line before checking for the timer vector. Fix: handle vector 32 first, then
 print for real exceptions. The tick counter then advanced silently at 100 Hz.
 
+### M1 task 6 — framebuffer ownership (2026-12-02)
+
+Captured the Graphics Output Protocol before `ExitBootServices` (`1280x800, stride=1280,
+format=1, base=0x80000000`, 3 MiB), then wrote pixels through the linear framebuffer after
+the page-table switch. A color-bar test pattern was verified by capturing the QEMU window:
+red, green, blue, yellow, magenta, cyan.
+
+Text rendering needs a font asset, so the boot log stays on serial until the GUI milestone
+provides the font. The framebuffer path itself is proven.
+
 ## Verification commands
 
 ```

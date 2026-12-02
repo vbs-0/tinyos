@@ -65,8 +65,8 @@ M0 done (UEFI boot, serial). M1 in progress:
 | 3. Page tables, W^X | done — `paging: enabled, cr3=0xde23000` (identity W^X) |
 | 4. IDT + exceptions | done — `exception 3` → `int3 returned` |
 | 5. APIC timer | done — 100 Hz, `timer: 100/200/300 ticks` |
-| 6. Console (serial + GOP) | next |
-| 7. virtio-mmio + virtio-blk | pending |
+| 6. Console (serial + GOP) | done — framebuffer owned, color bars verified (text font in M4) |
+| 7. virtio-mmio + virtio-blk | next |
 | 8. `make run-microvm` | pending |
 
 Latest verified serial output:
@@ -79,6 +79,9 @@ ExitBootServices: 0x0
 boot services exited
 frames free: 52656 (205 MiB)
 paging: enabled, cr3=0xde22000, 4 GiB identity, NX default
+gop: 1280x800, stride=1280, format=1
+fb: 1280x800 at 0x80000000, 3 MiB
+fb: test pattern drawn
 idt: loaded 256 vectors
 apic: 62695120 ticks/s, initial=626951
 timer: 100 Hz on vector 32
