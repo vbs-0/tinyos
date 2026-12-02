@@ -397,6 +397,19 @@ Failures on the way:
 Next: `WHvMapGpaRange` for guest memory, `WHvCreateVirtualProcessor`, register setup, the
 run loop, and an exit handler for port I/O (serial).
 
+### M5 step 2 — memory, vCPU and run loop (2026-12-02)
+
+Implemented: 1 MiB page-aligned guest memory, `WHvMapGpaRange` with read/write/execute,
+`WHvCreateVirtualProcessor`, a 16-bit test guest that writes `HI\n` to port `0x3F8` and
+halts, the `WHvRunVirtualProcessor` loop, and `IoPortAccess` exit handling (access info at
+offset 68, port at 72, RAX at 80, RIP advance from the instruction length at exit[10]).
+
+Blocked: `WHvSetVirtualProcessorRegisters` returns `0x80070057` (E_INVALIDARG) for the
+8-register set and for a single RIP write. The signature, the 16-byte aligned
+`WHV_REGISTER_VALUE` array and the register names (RIP `0x10`, RFLAGS `0x11`, CS `0x13`)
+match `WinHvPlatformDefs.h`. Next: compare against the Microsoft `windows` crate bindings or
+the SDK header, and check whether `ProcessorFeatures` must be set before register access.
+
 ## Verification commands
 
 ```

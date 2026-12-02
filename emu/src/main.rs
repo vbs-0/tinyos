@@ -12,6 +12,18 @@ fn main() -> ExitCode {
         println!("       emu --whpx    probe Windows Hypervisor Platform");
         return ExitCode::SUCCESS;
     }
+    if args[0] == "--guest" {
+        return match whpx::run_test_guest() {
+            Ok(output) => {
+                println!("\nemu: guest output: {:?}", output);
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("emu: {message}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args[0] == "--whpx" {
         return match whpx::probe() {
             Ok(message) => {

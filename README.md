@@ -138,6 +138,7 @@ make image   -> release/tinyos.zip (kernel.efi + disk.img + run.ps1)
 
 # M5: emulator
 emu --whpx   -> whpx: hypervisor present, partition created and set up
+emu --guest  -> in progress: memory, vCPU and run loop ready; register binding blocked
 ```
 
 ## Case study

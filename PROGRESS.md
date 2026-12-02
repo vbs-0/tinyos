@@ -85,8 +85,13 @@ Updated: 2026-12-02
 8. **M6 done:** `make image` produces `release/tinyos.zip` with kernel, disk and run script.
 9. **M5 step 1 done:** `emu --whpx` loads `WinHvPlatform.dll`, confirms the hypervisor,
    creates a partition, sets `ProcessorCount` (property code `0x1FFF`), sets it up and
-   deletes it. Next: map guest memory, create a vCPU, load a direct-boot image, handle
-   exits (serial port first).
+   deletes it.
+10. **M5 step 2 in progress:** 1 MiB guest memory, `WHvMapGpaRange`, `WHvCreateVirtualProcessor`,
+   16-bit test guest ("HI" on port 0x3F8), `WHvRunVirtualProcessor` loop and IoPortAccess
+   exit handling are implemented. **Blocked:** `WHvSetVirtualProcessorRegisters` returns
+   `0x80070057` (E_INVALIDARG) for the 8-register set and for a single RIP write.
+   Next: verify the binding against the Microsoft `windows` crate or the SDK header, and
+   check whether `ProcessorFeatures` must be set before register access.
 
 ## Verified Commands
 
