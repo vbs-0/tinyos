@@ -84,17 +84,18 @@ release/   tinyos.zip (kernel, emu.exe, disk image, launchers)
 
 ## Honest limits
 
-- The Editor opens from the start menu (and edits `/notes.txt`); clicking a file in Files selects it`n  but does not open it yet.
-  or external commands, and there is no `/proc`.
+- No `fork`/`clone`/`execve` inside programs: busybox applets and pipelines work, but `sh` cannot
+  run external commands or scripts.
 - One address space shared with the kernel (programs live in a separate virtual range, but there
   is no per-process page table or scheduler yet).
 - Network is plain HTTP. No TLS, and package signatures (RSA) are not verified; only the
   SHA-1 from the index is checked, and the index itself arrives over HTTP.
-- Package installation resolves `so:` dependencies from the index. Files and packages persist in a 15 MiB log on the disk image.
-- The emulator supports one vCPU and the devices listed above; the keyboard goes through the
-  serial path, there is no mouse.
-- Memory: the kernel image reserves ~48 MiB of static buffers (download, index, scratch and
-  package store). The desktop plus four programs fit comfortably under the 1 GiB goal, but the
+- The Editor opens from the start menu (and edits `/notes.txt`); clicking a file in Files selects
+  it but does not open it yet.
+- The emulator supports one vCPU with keyboard and mouse. Under QEMU the keyboard works but the
+  PS/2 mouse delivers no packets, so the desktop there is keyboard-only.
+- Memory: the kernel image reserves ~57 MiB of static buffers (download, index, scratch, store,
+  replay, back buffer). The desktop plus several programs fit well under the 1 GiB goal, but the
   image is not yet the minimal size it could be.
 
 Details, evidence and the failures that shaped each step: `docs/case-study.md`,
