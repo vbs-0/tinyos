@@ -1,156 +1,105 @@
-?# TinyOS
+# TinyOS
 
-A from-scratch tiny x86_64 operating system and its own emulator, written in Rust and
-assembly. Keeps the two useful properties of TinyOS v1 — a tiny image and Alpine package
-compatibility — without depending on a prebuilt distro.
+A from-scratch x86_64 operating system and its own tiny Windows emulator, written in Rust and
+a little assembly. It boots to a desktop, downloads real Alpine Linux packages, verifies them,
+and runs the programs inside them. The whole system, emulator included, is a 0.25 MB zip.
 
-## Layout
+![TinyOS desktop running in the TinyOS emulator](docs/evidence/emu-gui.png)
+
+## Try it (Windows, no QEMU)
+
+Requirements: Windows 10/11 with the "Windows Hypervisor Platform" feature enabled.
 
 ```
-kernel/    no_std Rust UEFI kernel (efi_main, serial, memory map)
-emu/       Rust emulator (WHPX / KVM / HVF backends)
-userland/  init, shell, coreutils subset        (planned crate)
-pkg/       apk v2 package client                (planned crate)
-gui/       framebuffer compositor and apps      (planned crate)
-docs/      design documents (EGM artifacts)
+unzip release/tinyos.zip
+run.cmd
+```
+
+`run.cmd` starts `emu.exe`, a ~450 KB Rust program that talks to the Windows Hypervisor
+Platform directly. A window opens with the TinyOS desktop; click it and type.
+
+```
+tinyos> pkg update
+tinyos> pkg install busybox-static
+tinyos> echo hello from busybox
+tinyos> seq 1 5
+tinyos> wc -c /bin/busybox.static
+```
+
+`pkg install` downloads the real `.apk` from the Alpine CDN, checks its SHA-1 against the
+repository index, extracts it, and the shell then runs its binaries as ordinary Linux programs.
+
+## What exists (all verified by `make test`)
+
+| Area | State |
+|---|---|
+| Kernel | `no_std` Rust UEFI image: memory map, frame allocator, NX page tables, IDT, GDT/TSS, APIC timer, ring 3, syscalls |
+| Boot paths | UEFI (QEMU + OVMF, real firmware) and direct boot under the TinyOS emulator |
+| Emulator | WHPX partition, PE loader with relocations, long-mode vCPU, 16550 serial, paravirtual disk and sockets, Win32 framebuffer window, `--shot` PNG capture |
+| Drivers | virtio-blk, virtio-net (modern, smoltcp), virtio-input keyboard, paravirtual doorbell |
+| Network | DHCP, DNS, TCP, HTTP/1.0 (smoltcp) on QEMU; host sockets via the emulator |
+| Packages | Alpine `APKINDEX` (5,964 packages), search, SHA-1 verified install and remove |
+| Programs | static-PIE Linux ELF in ring 3 with a ~35-call Linux syscall subset; busybox applets run |
+| Desktop | file manager, task manager, monitor, network panel, console; live from kernel state |
+
+## Run under QEMU instead
+
+```
+make run-disk        # or: release/run-qemu.ps1
 ```
 
 ## Build
 
 ```
 rustup target add x86_64-unknown-uefi
-cargo build -p kernel --release --target x86_64-unknown-uefi
+rustup target add x86_64-unknown-uefi --toolchain stable-x86_64-pc-windows-gnu
+cargo +stable-x86_64-pc-windows-gnu build -p kernel --release --target x86_64-unknown-uefi
 cargo +stable-x86_64-pc-windows-gnu build -p emu --release
+scripts/make-image.ps1      # builds everything and writes release/tinyos.zip
 ```
 
-Kernel image: `target/x86_64-unknown-uefi/release/kernel.efi`
+The GNU host toolchain is used because the MSVC linker is not installed here and smoltcp and
+miniz_oxide pull in build scripts that need a host linker.
 
-The emulator uses the GNU host toolchain because the MSVC linker is not installed on this
-machine.
-
-## Run (QEMU + OVMF)
+## Test
 
 ```
-make run
+make test    # scripts/smoke-test.ps1
 ```
 
-Equivalent manual command:
+Boots under QEMU and drives the shell over a socket serial (ls, cat, ps, pkg, fetch against the
+real internet, install and run busybox, a failing host, an unknown package), then boots under
+the TinyOS emulator and repeats the core flow. Everything must pass.
+
+## Layout
 
 ```
-qemu-system-x86_64 -machine q35 -m 256 ^
-  -drive if=pflash,format=raw,readonly=on,file="C:\Program Files\qemu\share\edk2-x86_64-code.fd" ^
-  -drive if=pflash,format=raw,file=edk2-vars.fd ^
-  -drive format=raw,file=fat:rw:<repo>\esp -serial stdio -display none -net none
+kernel/    no_std Rust kernel: boot, memory, paging, interrupts, drivers, net, apk, exec, gui
+user/      ring-3 shell (loaded from the disk image)
+emu/       Windows emulator: WHPX boot, devices, window, screenshot
+scripts/   build, disk image, release and test harnesses
+docs/      design (EGM), drift reports, reviews, case study, evidence images
+release/   tinyos.zip (kernel, emu.exe, disk image, launchers)
 ```
 
-`edk2-x86_64-code.fd` with `edk2-i386-vars.fd` is the standard OVMF pairing; the vars
-store is architecture-neutral.
+## Honest limits
 
-Expected serial output:
+- No `fork`/`clone`/`execve` inside programs: busybox applets run, but `sh` cannot run pipelines
+  or external commands, and there is no `/proc`.
+- One address space shared with the kernel (programs live in a separate virtual range, but there
+  is no per-process page table or scheduler yet).
+- Network is plain HTTP. No TLS, and package signatures (RSA) are not verified; only the
+  SHA-1 from the index is checked, and the index itself arrives over HTTP.
+- Packages install one at a time with no dependency resolution. The package store lives in RAM.
+- The emulator supports one vCPU and the devices listed above; the keyboard goes through the
+  serial path, there is no mouse.
+- Memory: the kernel image reserves ~48 MiB of static buffers (download, index, scratch and
+  package store). The desktop plus four programs fit comfortably under the 1 GiB goal, but the
+  image is not yet the minimal size it could be.
 
-```
-TinyOS kernel (UEFI)
-memory map: 98 entries, 12803 MiB
-boot ok
-```
+Details, evidence and the failures that shaped each step: `docs/case-study.md`,
+`PROGRESS.md`, and the design and review documents under `docs/designs/`.
 
-## Status
+## License
 
-| Milestone | State |
-|---|---|
-| M0 — UEFI boot | done — 27.5 KB kernel, serial console |
-| M1 — memory, paging, IDT, timer, framebuffer, virtio-blk | done — block 0 reads `TINYOS` |
-| M2 — GDT/TSS, syscalls, ring 3, ELF loader, shell | done — `ls`, `cat`, `ps` |
-| M3 — package repo | done — `pkg install` / `remove` with overlay |
-| M4 — GUI desktop | partial — four panels + console; virtio-input keyboard drives the shell |
-| M5 — emulator | partial — WHPX partition and a real 16-bit guest (`HI`) |
-| M6 — release image | done — `release/tinyos.zip` (17 KB) |
-| Verification | `make test` — 10 boot checks + WHPX probe, all pass |
-
-Full detail, evidence and open items: `PROGRESS.md` and `docs/case-study.md`.
-
-Latest verified serial output:
-
-```
-TinyOS kernel (UEFI)
-image: 0xde00000 + 155648 bytes
-memory map: 99 entries, 12803 MiB
-ExitBootServices: 0x0
-boot services exited
-frames free: 52656 (205 MiB)
-paging: enabled, cr3=0xde22000, 4 GiB identity, NX default
-gop: 1280x800, stride=1280, format=1
-fb: 1280x800 at 0x80000000, 3 MiB
-fb: test pattern drawn
-idt: loaded 256 vectors
-virtio-blk: pci 2 bar0=0x6000
-virtio-blk: queue ready, size=256 avail@4096 used@8192
-virtio-blk: block 0: 0x54 0x49 0x4e 0x59 0x4f 0x53 0x0 ...
-virtio-blk: ascii: TINYOS..........
-apic: 62646860 ticks/s, initial=626468
-timer: 100 Hz on vector 32
-exception 3 err=0 rip=0xdde6171
-int3 returned
-self-test: allocated 1000 frames, distinct=yes, free before/alloc/free: 52630/51630/52630
-boot ok
-paging: user bit set for kernel region (temporary)
-syscall: MSRs configured
-ring3: entering user mode
-hello from ring 3
-ring3: exit syscall
-
-# M2: ELF from disk + shell
-elf: 9360 bytes from sector 1
-elf: entering user program at 0x400000
-TinyOS user shell
-tinyos> ls
-README
-etc
-bin
-tinyos> cat /README
-TinyOS ramfs
-Every file here is read-only for now.
-tinyos> ps
-  PID  STATE  NAME
-    1  run    sh
-tinyos> exit
-[bye]
-ring3: exit syscall
-
-# M3: packages (local repo)
-tinyos> pkg install hello
-[pkg] installed
-tinyos> ls /bin
-hello
-tinyos> cat /bin/hello
-#!/bin/sh
-echo hello from a TinyOS package
-tinyos> pkg remove hello
-[pkg] removed
-
-# M4: framebuffer desktop
-Four panels (file manager, task manager, monitor, network) plus a console strip.
-Screenshot: docs/evidence/gui.png
-
-# M6: release image
-make image   -> release/tinyos.zip (kernel.efi + disk.img + run.ps1)
-
-# M5: emulator
-emu --whpx   -> whpx: hypervisor present, partition created and set up
-emu --guest  -> HI   (real 16-bit guest under WHPX, serial via port 0x3F8)
-
-# Verify everything
-make test    -> 10 boot checks + WHPX probe, all PASS
-```
-
-## Case study
-
-The full build log — decisions, failures, fixes and evidence — is in
-[`docs/case-study.md`](docs/case-study.md). It is updated at every milestone.
-
-## Repository
-
-Local git repository. Build artifacts (`target/`, `esp/`, `*.efi`, `edk2-vars.fd`) are
-ignored. See `PROGRESS.md` for the current state and `docs/designs/` for the EGM artifacts
-and review reports.
-
+MIT

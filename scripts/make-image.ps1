@@ -1,20 +1,26 @@
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
-$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+$env:Path = "$env:USERPROFILE\.cargo\bin;C:\mingw64\bin;$env:Path"
 
-$env:Path = "C:\mingw64\bin;$env:Path"
 cargo +stable-x86_64-pc-windows-gnu build -p kernel --release --target x86_64-unknown-uefi
+cargo +stable-x86_64-pc-windows-gnu build -p emu --release
 & (Join-Path $PSScriptRoot 'make-disk.ps1')
 
 $release = Join-Path $root 'release'
 New-Item -ItemType Directory -Force -Path $release | Out-Null
 
 Copy-Item 'target\x86_64-unknown-uefi\release\kernel.efi' (Join-Path $release 'kernel.efi') -Force
+Copy-Item 'target\release\emu.exe' (Join-Path $release 'emu.exe') -Force
 Copy-Item 'disk.img' (Join-Path $release 'disk.img') -Force
 Copy-Item 'README.md' (Join-Path $release 'README.md') -Force
 
-$runScript = @'
+# Default launcher: the TinyOS emulator. Needs only Windows Hypervisor Platform.
+$runCmd = '@echo off' + "`r`n" + '"%~dp0emu.exe" --boot "%~dp0kernel.efi" --disk "%~dp0disk.img"' + "`r`n"
+[IO.File]::WriteAllText((Join-Path $release 'run.cmd'), $runCmd, (New-Object Text.ASCIIEncoding))
+
+# Optional launcher: QEMU + OVMF.
+$qemuScript = @'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $qemu = 'C:\Program Files\qemu\qemu-system-x86_64.exe'
 if (-not (Test-Path $qemu)) { throw 'QEMU not found: install it first (winget install SoftwareFreedomConservancy.QEMU)' }
@@ -30,13 +36,11 @@ if (-not (Test-Path "$here\edk2-vars.fd")) { Copy-Item 'C:\Program Files\qemu\sh
     -device "virtio-keyboard-pci" `
     -serial stdio -display gtk -netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-legacy=on
 '@
-Set-Content -Path (Join-Path $release 'run.ps1') -Value $runScript -Encoding UTF8
+Set-Content -Path (Join-Path $release 'run-qemu.ps1') -Value $qemuScript -Encoding UTF8
 
 $zip = Join-Path $release 'tinyos.zip'
 if (Test-Path $zip) { Remove-Item $zip -Force }
-Compress-Archive -Path (Join-Path $release 'kernel.efi'), (Join-Path $release 'disk.img'), (Join-Path $release 'run.ps1'), (Join-Path $release 'README.md') -DestinationPath $zip
+$files = 'kernel.efi', 'emu.exe', 'disk.img', 'run.cmd', 'run-qemu.ps1', 'README.md' | ForEach-Object { Join-Path $release $_ }
+Compress-Archive -Path $files -DestinationPath $zip
 
 Get-Item $zip | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize
-
-
-

@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use crate::shot;
 use crate::window;
 
 type Hresult = i32;
@@ -401,6 +402,7 @@ pub struct Options {
     pub kernel: String,
     pub disk: Option<String>,
     pub headless: bool,
+    pub shot: Option<(String, u64)>,
 }
 
 pub fn run(options: Options) -> Result<(), String> {
@@ -411,6 +413,20 @@ pub fn run(options: Options) -> Result<(), String> {
     };
 
     let headless = options.headless;
+    if let Some((path, seconds)) = options.shot.clone() {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(seconds));
+            let pointer = FB_POINTER.load(Ordering::SeqCst);
+            if pointer != 0 {
+                let bytes = unsafe { std::slice::from_raw_parts(pointer as *const u8, (FB_WIDTH * FB_HEIGHT * 4) as usize) };
+                match shot::write_png(&path, bytes, FB_WIDTH, FB_HEIGHT) {
+                    Ok(()) => eprintln!("emu: framebuffer saved to {path}"),
+                    Err(error) => eprintln!("emu: screenshot failed: {error}"),
+                }
+            }
+            QUIT.store(true, Ordering::SeqCst);
+        });
+    }
     let worker = std::thread::spawn(move || run_vm(pe, disk));
     std::thread::spawn(|| {
         let mut byte = [0u8; 1];

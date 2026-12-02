@@ -1,4 +1,4 @@
-﻿?# TinyOS â€” Working State
+?# TinyOS â€” Working State
 
 Updated: 2026-12-02
 
@@ -31,6 +31,7 @@ Commits: 12 on `master`, working tree clean.
    loader for the TinyOS kernel.
 3. GUI input (virtio-input or PS/2) and per-app windows.
 4. Network done through plain HTTP: virtio-net + smoltcp 0.14 (DHCP, DNS, TCP) fetches from dl-cdn.alpinelinux.org (HTTP/1.1 200 OK). Shell `fetch <host>/<path>` downloads over HTTP via syscalls 504/505 (528,796-byte APKINDEX.tar.gz verified). `scripts/shell-test.ps1` types commands into the guest over a socket serial. `pkg update` downloads and inflates the real Alpine main index (5,964 packages) in-kernel with miniz_oxide; `pkg search` queries it. `pkg install busybox-static` downloads the real .apk (641,479 bytes), verifies the control-segment SHA-1 against the index, and extracts 1,038,696 bytes into /bin via an arena-backed overlay (512 entries, 16 MiB). The installed ELF runs: syscall 59 spawns a static-PIE Linux child in ring 3 (high virtual range, Linux auxv stack, ~35 Linux syscalls) and the shell falls back to busybox applets (echo, seq, expr, wc, sha256sum, sh, ...). Next: fork/pipe/wait for ash pipelines, /proc, dependency resolution, TLS, RSA signature verification, persistence.
+10. **Emulator boots TinyOS (no QEMU):** `emu --boot kernel.efi --disk disk.img` loads the kernel PE, relocates it, enters long mode and calls `efi_main` with a null system table and a BootInfo block. WHPX provides the xAPIC; the emulator provides a 16550 serial port, a paravirtual doorbell (port 0x600) for disk reads and host TCP sockets, and a Win32 framebuffer window whose keystrokes arrive over the serial path. Release zip is 0.25 MB (kernel 150 KB, emu 463 KB).
 5. Higher-half relocation (M2 deferred item) and per-process address spaces.
 
 ## Current Stage

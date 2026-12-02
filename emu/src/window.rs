@@ -76,6 +76,7 @@ extern "system" {
     fn EndPaint(hwnd: Hwnd, paint: *const [u64; 16]) -> i32;
     fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
     fn LoadCursorW(instance: *mut c_void, name: usize) -> *mut c_void;
+    fn SetForegroundWindow(hwnd: Hwnd) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -196,6 +197,7 @@ pub fn run() {
             return;
         }
         ShowWindow(hwnd, 5);
+        SetForegroundWindow(hwnd);
         SetTimer(hwnd, 1, 33, null_mut());
         let mut message = Msg { hwnd: null_mut(), message: 0, wparam: 0, lparam: 0, time: 0, x: 0, y: 0 };
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {

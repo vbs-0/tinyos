@@ -657,3 +657,45 @@ and uptime froze because the APIC timer only ticks in user mode while the shell 
 Uptime now uses the TSC, the duplicate directory is skipped, and the monitor reports the 48 MiB kernel
 image separately from page allocations. The idle loop also does `sti; pause; cli` so timer interrupts
 are no longer starved while waiting for a key.
+
+## The TinyOS emulator boots TinyOS
+
+QEMU is no longer required. `emu --boot` does the firmware's job in about 600 lines:
+
+1. Load the kernel's PE image at 2 MiB, copy sections, apply the 508 `DIR64` base relocations.
+2. Build identity page tables (4 GiB, 2 MiB pages), a three-entry GDT, a one-entry memory map
+   (1 MiB to the end of 256 MiB RAM) and a `BootInfo` block (framebuffer, map, image range, APIC clock).
+3. Create a WHPX partition with `LocalApicEmulationMode = xAPIC` (property `0x1005`), map RAM and a
+   4 MiB framebuffer, set CR0/CR3/CR4/EFER and segment registers for 64-bit mode, and call `efi_main`
+   with a null system table. The kernel treats a null table as "direct boot" and takes its memory map,
+   framebuffer and APIC frequency from `BootInfo`; with a known frequency it skips PIT calibration.
+4. Handle I/O-port exits: a 16550 on `0x3F8`, and a paravirtual doorbell on `0x600`. The kernel writes
+   a call record (op, arguments) in its own memory and writes the record's address to the port; the
+   emulator performs the operation synchronously and writes the result back. Operations: block read,
+   DNS resolve, TCP connect/send/recv/close, power off. There are no queues, interrupts, or PCI.
+5. Present the framebuffer in a Win32 window (`StretchDIBits`, 30 Hz) and push `WM_CHAR` bytes into the
+   same queue the serial port reads, so the kernel needed no new input driver.
+
+It worked on the first boot attempt:
+
+```
+TinyOS kernel (direct boot)
+apic: 200000000 ticks/s, initial=2000000
+net: host sockets via emulator
+elf: entering user program at 0x40008b
+tinyos> ls
+README
+etc
+bin
+```
+
+and the whole package flow (`pkg update`, SHA-1 verified `pkg install busybox-static`, `echo`, `fetch`)
+runs the same under the emulator, using host sockets instead of a NIC. The release zip is
+kernel 150 KB + emu 463 KB + disk image 15 KB = 0.25 MB.
+
+Notes and gotchas: the WHPX exit context carries the I/O access size in bytes (not a shift); a
+halt with interrupts enabled is idle, with interrupts disabled it means the guest died, and the
+run loop reports it; the hypervisor reports the APIC clock as 200 MHz here. A capture of the host
+screen taken while testing the window included unrelated personal content; it was deleted before
+being committed, and the screenshot path is now `emu --shot <png> <seconds>`, which only reads guest
+framebuffer memory.

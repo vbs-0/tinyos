@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
@@ -7,6 +7,7 @@ Write-Output '== build =='
 $ErrorActionPreference = 'Continue'
 $env:Path = "C:\mingw64\bin;$env:Path"
 cargo +stable-x86_64-pc-windows-gnu build -p kernel --release --target x86_64-unknown-uefi 2>&1 | Out-Null
+cargo +stable-x86_64-pc-windows-gnu build -p emu --release 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'kernel build failed' }
 & (Join-Path $PSScriptRoot 'make-disk.ps1') 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'user build failed' }
@@ -80,6 +81,27 @@ foreach ($name in $checks.Keys) {
         Write-Output ("PASS  {0}" -f $name)
     } else {
         Write-Output ("FAIL  {0} (missing: {1})" -f $name, $checks[$name])
+        $failed++
+    }
+}
+
+Write-Output '== tinyos emulator (no QEMU) =='
+$emuLog = & (Join-Path $PSScriptRoot 'emu-test.ps1') -Commands @('ls', 'pkg update', 'pkg install busybox-static', 'echo hello from the emulator', 'pkg remove busybox-static') | Out-String
+$emuChecks = [ordered]@{
+    'emu direct boot'      = 'TinyOS kernel (direct boot)'
+    'emu APIC timer'       = 'timer: 100 Hz on vector 32'
+    'emu paravirt disk'    = 'elf: entering user program'
+    'emu ring-3 shell'     = 'TinyOS user shell'
+    'emu shell ls'         = 'README'
+    'emu pkg update'       = '[pkg] index loaded: '
+    'emu apk sha1'         = 'apk: control sha1 verified'
+    'emu busybox exec'     = 'hello from the emulator'
+}
+foreach ($name in $emuChecks.Keys) {
+    if ($emuLog.Contains($emuChecks[$name])) {
+        Write-Output ("PASS  {0}" -f $name)
+    } else {
+        Write-Output ("FAIL  {0} (missing: {1})" -f $name, $emuChecks[$name])
         $failed++
     }
 }
