@@ -61,7 +61,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system_table: *mut uefi::Syste
                     }
                     if let Some(device) = pci::find_virtio_net() {
                         if virtio_net::init(&device) {
-                            net::http_probe("dl-cdn.alpinelinux.org", "/alpine/latest-stable/main/x86_64/APKINDEX.tar.gz");
+                            net::init();
                         }
                     }
                     memory::self_test();
@@ -97,5 +97,6 @@ fn panic(_info: &PanicInfo) -> ! {
     serial::write_str("PANIC\n");
     halt()
 }
+
 
 

@@ -1,4 +1,4 @@
-#![no_std]
+﻿#![no_std]
 #![no_main]
 
 use core::arch::asm;
@@ -138,6 +138,48 @@ fn pkg(argument: &[u8]) {
     write(b"pkg: list | install <name> | remove <name>\n");
 }
 
+fn write_dec(mut value: u64) {
+    let mut digits = [0u8; 20];
+    let mut index = digits.len();
+    loop {
+        index -= 1;
+        digits[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    write(&digits[index..]);
+}
+
+fn fetch(url: &[u8]) {
+    if url.is_empty() {
+        write(b"fetch: usage: fetch <host>/<path>\n");
+        return;
+    }
+    let mut buffer = [0u8; 128];
+    let length = url.len().min(127);
+    buffer[..length].copy_from_slice(&url[..length]);
+    let result = syscall3(504, buffer.as_ptr() as u64, 0, 0) as i64;
+    if result < 0 {
+        write(b"fetch: failed (is the network up?)\n");
+        return;
+    }
+    write(b"HTTP ");
+    write_dec((result as u64) >> 32);
+    write(b", ");
+    write_dec((result as u64) & 0xFFFF_FFFF);
+    write(b" bytes\n");
+    let mut preview = [0u8; 200];
+    let count = syscall3(505, 0, preview.as_mut_ptr() as u64, preview.len() as u64) as usize;
+    let mut printable = 0;
+    while printable < count && (preview[printable] == b'\n' || (preview[printable] >= 0x20 && preview[printable] < 0x7F)) {
+        printable += 1;
+    }
+    write(&preview[..printable]);
+    write(b"\n");
+}
+
 fn pkg_call(number: u64, name: &[u8]) -> i64 {
     let mut buffer = [0u8; 64];
     let length = name.len().min(63);
@@ -174,7 +216,7 @@ pub extern "C" fn _start() -> ! {
             break;
         }
         if command == b"help" {
-            write(b"[help] ls, cat <file>, ps, pkg list|install|remove, help, exit\n");
+            write(b"[help] ls, cat <file>, ps, fetch <host>/<path>, pkg list|install|remove, help, exit\n");
             continue;
         }
         if command == b"ls" {
@@ -187,6 +229,10 @@ pub extern "C" fn _start() -> ! {
         }
         if command == b"ps" {
             ps();
+            continue;
+        }
+        if command == b"fetch" {
+            fetch(argument);
             continue;
         }
         if command == b"pkg" {
@@ -211,3 +257,4 @@ fn panic(_info: &PanicInfo) -> ! {
         unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) }
     }
 }
+

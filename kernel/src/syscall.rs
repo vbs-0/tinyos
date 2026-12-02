@@ -1,4 +1,4 @@
-//! SYSCALL/SYSRET setup, entry stub and the first syscall table.
+﻿//! SYSCALL/SYSRET setup, entry stub and the first syscall table.
 //!
 //! Linux-compatible numbers: 1 write, 39 getpid, 60 exit. The entry stub returns with
 //! `iretq` so it works from ring 0 and ring 3; `sysret` becomes a fast path later.
@@ -11,6 +11,8 @@ use crate::serial;
 global_asm!(include_str!("syscall.s"));
 
 static mut PATH_BUFFER: [u8; 128] = [0; 128];
+static mut BLOB: [u8; 2 * 1024 * 1024] = [0; 2 * 1024 * 1024];
+static mut BLOB_LEN: usize = 0;
 
 unsafe fn read_path(pointer: *const u8) -> Option<&'static str> {
     let mut length = 0usize;
@@ -144,6 +146,40 @@ pub extern "sysv64" fn syscall_dispatch(number: u64, arg1: u64, arg2: u64, arg3:
             Some(name) => unsafe { fs::package_remove(name) as u64 },
             None => (-2i64) as u64,
         },
+        504 => match unsafe { read_path(arg1 as *const u8) } {
+            Some(url) => {
+                let url = url.strip_prefix("http://").unwrap_or(url);
+                let (host, path) = match url.find('/') {
+                    Some(i) => (&url[..i], &url[i..]),
+                    None => (url, "/"),
+                };
+                let blob = unsafe { core::slice::from_raw_parts_mut((&raw mut BLOB) as *mut u8, 2 * 1024 * 1024) };
+                match unsafe { crate::net::get(host, path, blob) } {
+                    Ok((status, length)) => {
+                        unsafe { BLOB_LEN = length };
+                        ((status as u64) << 32) | length as u64
+                    }
+                    Err(reason) => {
+                        serial::write_str("net: ");
+                        serial::write_str(reason);
+                        serial::write_str("\n");
+                        (-5i64) as u64
+                    }
+                }
+            }
+            None => (-2i64) as u64,
+        },
+        505 => unsafe {
+            let offset = arg1 as usize;
+            if offset >= BLOB_LEN {
+                0
+            } else {
+                let count = (arg3 as usize).min(BLOB_LEN - offset);
+                core::ptr::copy_nonoverlapping((&raw const BLOB as *const u8).add(offset), arg2 as *mut u8, count);
+                count as u64
+            }
+        },
         _ => (-38i64) as u64, // ENOSYS
     }
 }
+

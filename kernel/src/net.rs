@@ -1,4 +1,6 @@
-﻿//! smoltcp-backed network stack over virtio-net: DHCP, DNS, and a plain-HTTP fetch.
+﻿//! smoltcp-backed network stack over virtio-net: DHCP, DNS and plain-HTTP GET.
+//!
+//! The stack lives in statics and is polled from syscalls; nothing here uses interrupts.
 
 use core::arch::x86_64::_rdtsc;
 
@@ -13,17 +15,13 @@ use crate::virtio_net;
 
 const TSC_PER_MS: u64 = 2_000_000;
 
-fn now(start: u64) -> Instant {
-    Instant::from_millis(((unsafe { _rdtsc() } - start) / TSC_PER_MS) as i64)
-}
-
 struct Nic;
-struct Rx(([u8; 1536], usize));
+struct Rx([u8; 1536], usize);
 struct Tx;
 
 impl RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
-        f(&self.0.0[..self.0.1])
+        f(&self.0[..self.1])
     }
 }
 
@@ -38,7 +36,7 @@ impl Device for Nic {
     type TxToken<'a> = Tx;
 
     fn receive(&mut self, _: Instant) -> Option<(Rx, Tx)> {
-        let mut frame = ([0u8; 1536], 0usize);
+        let mut frame = Rx([0u8; 1536], 0);
         let got = unsafe {
             virtio_net::receive(|data| {
                 let n = data.len().min(1536);
@@ -46,7 +44,7 @@ impl Device for Nic {
                 frame.1 = n;
             })
         };
-        if got && frame.1 > 0 { Some((Rx(frame), Tx)) } else { None }
+        if got && frame.1 > 0 { Some((frame, Tx)) } else { None }
     }
 
     fn transmit(&mut self, _: Instant) -> Option<Tx> {
@@ -61,58 +59,43 @@ impl Device for Nic {
     }
 }
 
-static mut TCP_RX: [u8; 16384] = [0; 16384];
+struct Stack {
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    dhcp: SocketHandle,
+    dns: SocketHandle,
+    tcp: SocketHandle,
+    start: u64,
+    configured: bool,
+    port: u16,
+}
+
+static mut STACK: Option<Stack> = None;
+static mut SOCKET_STORAGE: [SocketStorage<'static>; 4] = [SocketStorage::EMPTY; 4];
+static mut DNS_QUERIES: [Option<dns::DnsQuery>; 1] = [None];
+static mut TCP_RX: [u8; 32768] = [0; 32768];
 static mut TCP_TX: [u8; 2048] = [0; 2048];
 
 fn print_ip(octets: [u8; 4]) {
     for (i, o) in octets.iter().enumerate() {
         serial::write_dec(*o as u64);
-        serial::write_str(if i < 3 { "." } else { "" });
+        if i < 3 {
+            serial::write_str(".");
+        }
     }
 }
 
-/// Brings the link up via DHCP, resolves `host`, and fetches `path` over HTTP/1.0.
-/// Prints the status line. Returns true when a status line was received.
-pub unsafe fn http_probe(host: &str, path: &str) -> bool {
-    if !virtio_net::ready() {
-        return false;
+impl Stack {
+    fn now(&self) -> Instant {
+        Instant::from_millis(((unsafe { _rdtsc() } - self.start) / TSC_PER_MS) as i64)
     }
-    let start = _rdtsc();
-    let mut nic = Nic;
-    let mac = virtio_net::MAC;
-    let mut iface = Interface::new(
-        Config::new(HardwareAddress::Ethernet(EthernetAddress(mac))),
-        &mut nic,
-        now(start),
-    );
 
-    let mut storage = [SocketStorage::EMPTY; 4];
-    let mut sockets = SocketSet::new(&mut storage[..]);
-    let dhcp = sockets.add(dhcpv4::Socket::new());
-    let mut dns_queries = [None; 1];
-    let dns_handle = sockets.add(dns::Socket::new(&[], &mut dns_queries[..]));
-    let tcp_handle = sockets.add(tcp::Socket::new(
-        tcp::SocketBuffer::new(core::slice::from_raw_parts_mut((&raw mut TCP_RX) as *mut u8, 16384)),
-        tcp::SocketBuffer::new(core::slice::from_raw_parts_mut((&raw mut TCP_TX) as *mut u8, 2048)),
-    ));
+    unsafe fn poll(&mut self) {
+        let now = self.now();
+        let mut nic = Nic;
+        self.iface.poll(now, &mut nic, &mut self.sockets);
 
-    let mut configured = false;
-    let mut query = None;
-    let mut remote = None;
-    let mut sent = false;
-    let mut status = [0u8; 64];
-    let mut status_len = 0usize;
-    let mut connecting = false;
-
-    loop {
-        let t = now(start);
-        if t.total_millis() > 15_000 {
-            serial::write_str("net: timeout\n");
-            return false;
-        }
-        iface.poll(t, &mut nic, &mut sockets);
-
-        let lease = match sockets.get_mut::<dhcpv4::Socket>(dhcp).poll() {
+        let lease = match self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp).poll() {
             Some(dhcpv4::Event::Configured(cfg)) => {
                 let mut servers = [IpAddress::Ipv4(Ipv4Address::UNSPECIFIED); 3];
                 let mut count = 0;
@@ -125,94 +108,150 @@ pub unsafe fn http_probe(host: &str, path: &str) -> bool {
             _ => None,
         };
         if let Some((address, router, servers, count)) = lease {
-            iface.update_ip_addrs(|addrs| {
+            self.iface.update_ip_addrs(|addrs| {
                 addrs.clear();
                 let _ = addrs.push(IpCidr::Ipv4(address));
             });
             if let Some(router) = router {
-                let _ = iface.routes_mut().add_default_ipv4_route(router);
+                let _ = self.iface.routes_mut().add_default_ipv4_route(router);
             }
-            sockets.get_mut::<dns::Socket>(dns_handle).update_servers(&servers[..count]);
+            self.sockets.get_mut::<dns::Socket>(self.dns).update_servers(&servers[..count]);
             serial::write_str("net: dhcp configured ");
             print_ip(address.address().octets());
             serial::write_str("\n");
-            configured = true;
-        }
-
-        if configured && query.is_none() && remote.is_none() {
-            let cx = iface.context();
-            query = sockets.get_mut::<dns::Socket>(dns_handle).start_query(cx, host, DnsQueryType::A).ok();
-            if query.is_none() {
-                serial::write_str("net: dns query failed to start\n");
-                return false;
-            }
-        }
-        if let Some(handle) = query {
-            match sockets.get_mut::<dns::Socket>(dns_handle).get_query_result(handle) {
-                Ok(addrs) => {
-                    if let Some(IpAddress::Ipv4(ip)) = addrs.first() {
-                        serial::write_str("net: dns ");
-                        serial::write_str(host);
-                        serial::write_str(" = ");
-                        print_ip(ip.octets());
-                        serial::write_str("\n");
-                        remote = Some(*ip);
-                    }
-                    query = None;
-                }
-                Err(dns::GetQueryResultError::Pending) => {}
-                Err(_) => {
-                    serial::write_str("net: dns failed\n");
-                    return false;
-                }
-            }
-        }
-
-        if let Some(ip) = remote {
-            if !connecting {
-                let cx = iface.context();
-                let socket = sockets.get_mut::<tcp::Socket>(tcp_handle);
-                if socket.connect(cx, (IpAddress::Ipv4(ip), 80), 49152).is_err() {
-                    serial::write_str("net: tcp connect failed\n");
-                    return false;
-                }
-                connecting = true;
-            }
-            let socket = sockets.get_mut::<tcp::Socket>(tcp_handle);
-            if socket.may_send() && !sent {
-                let _ = socket.send_slice(b"GET ");
-                let _ = socket.send_slice(path.as_bytes());
-                let _ = socket.send_slice(b" HTTP/1.0\r\nHost: ");
-                let _ = socket.send_slice(host.as_bytes());
-                let _ = socket.send_slice(b"\r\nConnection: close\r\n\r\n");
-                sent = true;
-            }
-            if socket.can_recv() {
-                let _ = socket.recv(|data| {
-                    let mut i = 0;
-                    while i < data.len() && status_len < status.len() {
-                        status[status_len] = data[i];
-                        status_len += 1;
-                        i += 1;
-                    }
-                    (data.len(), ())
-                });
-                if status[..status_len].contains(&b'\n') {
-                    let line_end = status[..status_len].iter().position(|b| *b == b'\r' || *b == b'\n').unwrap_or(status_len);
-                    serial::write_str("net: http ");
-                    serial::write_str(core::str::from_utf8(&status[..line_end]).unwrap_or("?"));
-                    serial::write_str("\n");
-                    socket.abort();
-                    return true;
-                }
-            }
-            if sent && !socket.is_active() && status_len == 0 {
-                serial::write_str("net: connection closed without response\n");
-                return false;
-            }
+            self.configured = true;
         }
     }
 }
 
+/// Creates the stack and waits (up to 8 s) for a DHCP lease.
+pub unsafe fn init() -> bool {
+    if !virtio_net::ready() {
+        return false;
+    }
+    let mut nic = Nic;
+    let start = _rdtsc();
+    let now = Instant::from_millis(0);
+    let iface = Interface::new(
+        Config::new(HardwareAddress::Ethernet(EthernetAddress(virtio_net::MAC))),
+        &mut nic,
+        now,
+    );
+    let storage = core::slice::from_raw_parts_mut((&raw mut SOCKET_STORAGE) as *mut SocketStorage<'static>, 4);
+    let mut sockets = SocketSet::new(storage);
+    let dhcp = sockets.add(dhcpv4::Socket::new());
+    let queries = core::slice::from_raw_parts_mut((&raw mut DNS_QUERIES) as *mut Option<dns::DnsQuery>, 1);
+    let dns = sockets.add(dns::Socket::new(&[], queries));
+    let tcp = sockets.add(tcp::Socket::new(
+        tcp::SocketBuffer::new(core::slice::from_raw_parts_mut((&raw mut TCP_RX) as *mut u8, 32768)),
+        tcp::SocketBuffer::new(core::slice::from_raw_parts_mut((&raw mut TCP_TX) as *mut u8, 2048)),
+    ));
+    STACK = Some(Stack { iface, sockets, dhcp, dns, tcp, start, configured: false, port: 49152 });
 
+    let stack = (*(&raw mut STACK)).as_mut().unwrap();
+    while !stack.configured {
+        if stack.now().total_millis() > 8_000 {
+            serial::write_str("net: dhcp timeout\n");
+            return false;
+        }
+        stack.poll();
+    }
+    true
+}
 
+pub fn is_up() -> bool {
+    unsafe { (*(&raw const STACK)).as_ref().map_or(false, |s| s.configured) }
+}
+
+/// Plain-HTTP GET. Writes the response body to `out` and returns (status, body length).
+pub unsafe fn get(host: &str, path: &str, out: &mut [u8]) -> Result<(u16, usize), &'static str> {
+    let stack = match (*(&raw mut STACK)).as_mut() {
+        Some(stack) if stack.configured => stack,
+        _ => return Err("network is down"),
+    };
+    let deadline = stack.now().total_millis() + 60_000;
+
+    let handle = {
+        let cx = stack.iface.context();
+        stack
+            .sockets
+            .get_mut::<dns::Socket>(stack.dns)
+            .start_query(cx, host, DnsQueryType::A)
+            .map_err(|_| "dns query could not start")?
+    };
+    let remote = loop {
+        if stack.now().total_millis() > deadline {
+            return Err("dns timeout");
+        }
+        stack.poll();
+        match stack.sockets.get_mut::<dns::Socket>(stack.dns).get_query_result(handle) {
+            Ok(addrs) => match addrs.first() {
+                Some(IpAddress::Ipv4(ip)) => break *ip,
+                _ => return Err("dns returned no address"),
+            },
+            Err(dns::GetQueryResultError::Pending) => {}
+            Err(_) => return Err("dns failed"),
+        }
+    };
+
+    stack.port = if stack.port >= 65000 { 49152 } else { stack.port + 1 };
+    {
+        let cx = stack.iface.context();
+        let socket = stack.sockets.get_mut::<tcp::Socket>(stack.tcp);
+        socket.abort();
+        socket.connect(cx, (IpAddress::Ipv4(remote), 80), stack.port).map_err(|_| "tcp connect failed")?;
+    }
+
+    let mut sent = false;
+    let mut length = 0usize;
+    loop {
+        if stack.now().total_millis() > deadline {
+            return Err("http timeout");
+        }
+        stack.poll();
+        let socket = stack.sockets.get_mut::<tcp::Socket>(stack.tcp);
+        if socket.may_send() && !sent {
+            for part in [&b"GET "[..], path.as_bytes(), &b" HTTP/1.0\r\nHost: "[..], host.as_bytes(), &b"\r\nUser-Agent: tinyos\r\nConnection: close\r\n\r\n"[..]] {
+                let _ = socket.send_slice(part);
+            }
+            sent = true;
+        }
+        while socket.can_recv() {
+            let space = out.len() - length;
+            if space == 0 {
+                socket.abort();
+                return Err("response larger than buffer");
+            }
+            let taken = socket
+                .recv(|data| {
+                    let n = data.len().min(space);
+                    out[length..length + n].copy_from_slice(&data[..n]);
+                    (n, n)
+                })
+                .unwrap_or(0);
+            length += taken;
+            if taken == 0 {
+                break;
+            }
+        }
+        if sent && !socket.may_recv() && !socket.can_recv() {
+            break;
+        }
+        if !socket.is_active() && !sent {
+            return Err("connection refused");
+        }
+    }
+    stack.sockets.get_mut::<tcp::Socket>(stack.tcp).abort();
+
+    let response = &out[..length];
+    let header_end = response.windows(4).position(|w| w == b"\r\n\r\n").ok_or("malformed response")? + 4;
+    let status = {
+        let line = &response[..response.iter().position(|b| *b == b'\r').unwrap_or(0)];
+        let mut parts = line.split(|b| *b == b' ');
+        parts.next();
+        parts.next().and_then(|code| core::str::from_utf8(code).ok()).and_then(|code| code.parse().ok()).unwrap_or(0)
+    };
+    let body = length - header_end;
+    out.copy_within(header_end..length, 0);
+    Ok((status, body))
+}

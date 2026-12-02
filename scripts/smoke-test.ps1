@@ -14,19 +14,17 @@ $ErrorActionPreference = 'Stop'
 Copy-Item 'target\x86_64-unknown-uefi\release\kernel.efi' 'esp\EFI\BOOT\BOOTX64.EFI' -Force
 
 Write-Output '== boot =='
-Get-Process qemu-system-x86_64 -ErrorAction SilentlyContinue | Stop-Process -Force
-if (Test-Path 'smoke.log') { Remove-Item 'smoke.log' -Force }
-$qemu = 'C:\Program Files\qemu\qemu-system-x86_64.exe'
-$firmware = Join-Path $root 'edk2-code.fd'
-if (-not (Test-Path $firmware)) { Copy-Item 'C:\Program Files\qemu\share\edk2-x86_64-code.fd' $firmware }
-$argLine = "-machine q35 -m 256 -drive if=pflash,format=raw,readonly=on,file=$firmware -drive if=pflash,format=raw,file=$root\edk2-vars.fd -drive format=raw,file=fat:rw:$root\esp -drive file=$root\disk.img,format=raw,if=none,id=disk0 -device virtio-blk-pci,drive=disk0,disable-modern=on -device virtio-keyboard-pci -serial file:$root\smoke.log -netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-legacy=on -display none"
-Start-Process -FilePath $qemu -ArgumentList $argLine -WindowStyle Hidden
-Start-Sleep -Seconds 25
-Get-Process qemu-system-x86_64 -ErrorAction SilentlyContinue | Stop-Process -Force
-
-if (-not (Test-Path 'smoke.log')) { throw 'no serial log produced' }
-$log = Get-Content 'smoke.log' -Raw
-
+$log = & (Join-Path $PSScriptRoot 'shell-test.ps1') -Log 'smoke.log' -Commands @(
+    'ls',
+    'cat /README',
+    'ps',
+    'pkg install hello',
+    'ls /bin',
+    'pkg remove hello',
+    'cat',
+    'fetch dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/latest-releases.yaml',
+    'fetch example.invalid/x'
+) | Out-String
 $checks = [ordered]@{
     'boot services exited'   = 'boot services exited'
     'frame allocator'        = 'self-test: allocated 1000 frames, distinct=yes'
@@ -39,9 +37,15 @@ $checks = [ordered]@{
     'ring-3 shell'           = 'TinyOS user shell'
     'virtio keyboard'        = 'virtio-input: modern ready'
     'net DHCP'               = 'net: dhcp configured 10.0.2.15'
-    'net DNS'                = 'net: dns dl-cdn.alpinelinux.org = '
-    'net HTTP (internet)'    = 'net: http HTTP/1.1 200 OK'
-    'shell prompt'           = 'tinyos>'
+    'shell ls'               = 'README'
+    'shell cat'              = 'TinyOS ramfs'
+    'shell ps'               = 'PID  STATE  NAME'
+    'pkg install'            = '[pkg] installed'
+    'pkg overlay'            = 'hello'
+    'pkg remove'             = '[pkg] removed'
+    'cat usage'              = 'cat: usage: cat <file>'
+    'fetch (internet)'       = 'HTTP 200, '
+    'fetch bad host'         = 'fetch: failed'
 }
 
 $failed = 0
@@ -63,5 +67,7 @@ if ($failed -gt 0) {
     exit 1
 }
 Write-Output 'SMOKE TEST PASSED'
+
+
 
 

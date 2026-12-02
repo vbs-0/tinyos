@@ -538,3 +538,23 @@ host has no `link.exe`, so the kernel now builds with the GNU toolchain
 (`cargo +stable-x86_64-pc-windows-gnu build -p kernel --target x86_64-unknown-uefi`),
 the same one used for the emulator. Makefile and scripts were updated; the smoke test adds
 DHCP, DNS and internet HTTP checks.
+
+## fetch: network from the shell
+
+The stack became persistent (`net::init()` at boot leases DHCP; `net::get()` resolves, connects
+and returns the body). Syscall 504 takes `host/path`, downloads into a 2 MiB kernel blob and
+returns `status << 32 | length`; syscall 505 copies the blob out in chunks. The shell command
+`fetch` prints status, size and a printable preview:
+
+```
+tinyos> fetch dl-cdn.alpinelinux.org/alpine/latest-stable/main/x86_64/APKINDEX.tar.gz
+HTTP 200, 528796 bytes
+tinyos> fetch example.invalid/x
+net: dns failed
+fetch: failed (is the network up?)
+```
+
+`scripts/shell-test.ps1` runs QEMU with a socket chardev (`logfile=` records output), waits for
+each prompt and types commands, so the smoke test now drives `ls`, `cat`, `ps`, `pkg`, and
+`fetch` against the real internet. An early run split commands because `powershell -File`
+flattens string arrays; the script is invoked in-process instead.
