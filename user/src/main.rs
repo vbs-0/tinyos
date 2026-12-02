@@ -713,6 +713,7 @@ static mut TOKEN_STORE: [[u8; 96]; 16] = [[0; 96]; 16];
 fn tokenize(argument: &[u8]) -> ([&'static [u8]; 16], usize) {
     let store = unsafe { &mut *(&raw mut TOKEN_STORE) };
     let mut count = 0usize;
+    let mut lengths = [0usize; 16];
     let mut at = 0usize;
     while at < argument.len() && count < 16 {
         while at < argument.len() && argument[at] == b' ' {
@@ -741,11 +742,12 @@ fn tokenize(argument: &[u8]) -> ([&'static [u8]; 16], usize) {
                 at += 1;
             }
         }
+        lengths[count] = used;
         count += 1;
     }
     let mut words: [&'static [u8]; 16] = [&[]; 16];
     for index in 0..count {
-        words[index] = unsafe { core::slice::from_raw_parts(store[index].as_ptr(), store[index].len()) };
+        words[index] = unsafe { core::slice::from_raw_parts(store[index].as_ptr(), lengths[index]) };
     }
     (words, count)
 }
