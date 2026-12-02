@@ -1,4 +1,4 @@
-#![no_std]
+﻿#![no_std]
 #![no_main]
 
 use core::ffi::c_void;
@@ -90,3 +90,4 @@ fn panic(_info: &PanicInfo) -> ! {
     serial::write_str("PANIC\n");
     halt()
 }
+

@@ -117,7 +117,7 @@ Commits: 12 on `master`, working tree clean.
    (0x20/0x28) removes the boot `#DB`; IRQ1 still delivers no keys through the PIC, an
    IOAPIC GSI1 entry, the i8042 enable command (0xAE), or after enabling IRQ1 in the
    controller command byte. Init is disabled; the shell stays serial-driven.
-   Next: virtio-input. Driver written (legacy event queue, key translation); QEMU's virtio-keyboard-pci with disable-modern=on is not detected on bus 0 yet, so the device id/BAR path still needs verification.
+   Next: virtio-input. Driver written (legacy event queue, key translation); QEMU exposes it as modern-only device 0x1AF4:0x1052 (memory BAR) even with disable-modern=on, so the legacy driver cannot bind. Next: modern virtio-pci capability parsing.
 8. **M6 done:** `make image` produces `release/tinyos.zip` with kernel, disk and run script.
 9. **M5 step 1 done:** `emu --whpx` loads `WinHvPlatform.dll`, confirms the hypervisor,
    creates a partition, sets `ProcessorCount` (property code `0x1FFF`), sets it up and
@@ -135,5 +135,6 @@ cargo build -p kernel --release --target x86_64-unknown-uefi
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-ovmf.ps1
 cargo +stable-x86_64-pc-windows-gnu build -p emu --release
 ```
+
 
 

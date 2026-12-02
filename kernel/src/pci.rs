@@ -2,6 +2,8 @@
 
 use core::arch::asm;
 
+use crate::serial;
+
 fn outl(port: u16, value: u32) {
     unsafe {
         asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags));
@@ -44,6 +46,24 @@ fn config_write32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
 }
 
 /// Finds a virtio block device (legacy 0x1001 or modern 0x1042) on bus 0.
+pub fn dump_devices() {
+    let mut device = 0u8;
+    while device < 32 {
+        let id = config_read32(0, device, 0, 0x00);
+        let vendor = (id & 0xFFFF) as u16;
+        if vendor != 0xFFFF {
+            serial::write_str("pci ");
+            serial::write_dec(device as u64);
+            serial::write_str(": ");
+            serial::write_hex(vendor as u64);
+            serial::write_str(":");
+            serial::write_hex((id >> 16) as u64);
+            serial::write_str("\n");
+        }
+        device += 1;
+    }
+}
+
 pub fn find_virtio_blk() -> Option<PciDevice> {
     find_virtio(&[0x1001, 0x1042])
 }
