@@ -1,22 +1,14 @@
-//! Legacy virtio-input keyboard driver (virtio-keyboard-pci).
+﻿//! Modern virtio-pci keyboard driver (virtio-keyboard-pci, device 0x1052).
 //!
-//! Event queue 0 receives 8-byte events: type u16, code u16, value u32. Key presses
-//! (type 1, value 1) are translated from Linux key codes to ASCII and pushed into the
-//! keyboard ring buffer. Polled from the `read` syscall; no interrupts required.
+//! Parses the PCI capability list to find the common/notify config structures, programs
+//! queue 0 (eventq), and polls completed events. Key presses are translated to ASCII and
+//! pushed into the keyboard ring buffer.
 
 use core::arch::asm;
 
 use crate::keyboard;
-use crate::pci::PciDevice;
+use crate::pci;
 use crate::serial;
-
-const HOST_FEATURES: u16 = 0x00;
-const GUEST_FEATURES: u16 = 0x04;
-const QUEUE_PFN: u16 = 0x08;
-const QUEUE_SIZE: u16 = 0x0C;
-const QUEUE_SELECT: u16 = 0x0E;
-const QUEUE_NOTIFY: u16 = 0x10;
-const STATUS: u16 = 0x12;
 
 const BUFFERS: usize = 16;
 const DESC_SIZE: usize = 16;
@@ -32,53 +24,36 @@ static mut AVAIL_OFFSET: usize = 0;
 static mut USED_OFFSET: usize = 0;
 static mut AVAIL_IDX: u16 = 0;
 static mut USED_IDX: u16 = 0;
-static mut BAR: u16 = 0;
 static mut READY: bool = false;
 
-fn outb(port: u16, value: u8) {
-    unsafe {
-        asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags));
-    }
-}
-
-fn inb(port: u16) -> u8 {
-    let value: u8;
-    unsafe {
-        asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags));
-    }
-    value
-}
-
-fn outw(port: u16, value: u16) {
-    unsafe {
-        asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags));
-    }
-}
-
-fn inw(port: u16) -> u16 {
-    let value: u16;
-    unsafe {
-        asm!("in ax, dx", in("dx") port, out("ax") value, options(nomem, nostack, preserves_flags));
-    }
-    value
-}
-
-fn outl(port: u16, value: u32) {
-    unsafe {
-        asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags));
-    }
-}
-
-fn inl(port: u16) -> u32 {
-    let value: u32;
-    unsafe {
-        asm!("in eax, dx", in("dx") port, out("eax") value, options(nomem, nostack, preserves_flags));
-    }
-    value
-}
+static mut COMMON: u64 = 0;
+static mut NOTIFY: u64 = 0;
+static mut NOTIFY_MULT: u32 = 0;
 
 fn align_up(value: usize, alignment: usize) -> usize {
     (value + alignment - 1) & !(alignment - 1)
+}
+
+unsafe fn mmio_read8(addr: u64) -> u8 {
+    core::ptr::read_volatile(addr as *const u8)
+}
+unsafe fn mmio_read16(addr: u64) -> u16 {
+    core::ptr::read_volatile(addr as *const u16)
+}
+unsafe fn mmio_read32(addr: u64) -> u32 {
+    core::ptr::read_volatile(addr as *const u32)
+}
+unsafe fn mmio_write8(addr: u64, value: u8) {
+    core::ptr::write_volatile(addr as *mut u8, value)
+}
+unsafe fn mmio_write16(addr: u64, value: u16) {
+    core::ptr::write_volatile(addr as *mut u16, value)
+}
+unsafe fn mmio_write32(addr: u64, value: u32) {
+    core::ptr::write_volatile(addr as *mut u32, value)
+}
+unsafe fn mmio_write64(addr: u64, value: u64) {
+    core::ptr::write_volatile(addr as *mut u64, value)
 }
 
 unsafe fn write_desc(index: usize, addr: u64, len: u32, flags: u16) {
@@ -103,16 +78,83 @@ fn translate(code: u16) -> u8 {
     }
 }
 
-pub unsafe fn init(device: &PciDevice) -> bool {
-    BAR = device.bar0;
-    outb(BAR + STATUS, 0);
-    outb(BAR + STATUS, 1);
-    outb(BAR + STATUS, 3);
-    let _host = inl(BAR + HOST_FEATURES);
-    outl(BAR + GUEST_FEATURES, 0);
+unsafe fn map_region(base: u64, len: u64) {
+    let start = base & !0xFFF;
+    let end = (base + len + 0xFFF) & !0xFFF;
+    let mut addr = start;
+    while addr < end {
+        crate::paging::map_page(addr, addr, true, false);
+        addr += 4096;
+    }
+}
 
-    outw(BAR + QUEUE_SELECT, 0);
-    let size = inw(BAR + QUEUE_SIZE) as usize;
+pub unsafe fn init(device: &pci::PciDevice) -> bool {
+    serial::write_str("virtio-input: probe\n");
+    let (bar, offset, _length) = match pci::find_capability(device.device, 1) {
+        Some(cap) => cap,
+        None => {
+            serial::write_str("virtio-input: no common cap\n");
+            return false;
+        }
+    };
+    serial::write_str("virtio-input: cap bar=");
+    serial::write_dec(bar as u64);
+    serial::write_str(" off=");
+    serial::write_hex(offset as u64);
+    serial::write_str("\n");
+    serial::write_str("virtio-input: bar4=");
+    serial::write_hex(pci::config_read32(0, device.device, 0, 0x20) as u64);
+    serial::write_str(" bar5=");
+    serial::write_hex(pci::config_read32(0, device.device, 0, 0x24) as u64);
+    serial::write_str("\n");
+    let common = match pci::bar_address(device.device, bar) {
+        Some(base) => base + offset as u64,
+        None => return false,
+    };
+    let (nbar, noffset, _) = match pci::find_capability(device.device, 2) {
+        Some(cap) => cap,
+        None => {
+            serial::write_str("virtio-input: no notify cap\n");
+            return false;
+        }
+    };
+    let notify = match pci::bar_address(device.device, nbar) {
+        Some(base) => base + noffset as u64,
+        None => return false,
+    };
+    COMMON = common;
+    NOTIFY = notify;
+    if common >= 0x1_0000_0000 || notify >= 0x1_0000_0000 {
+        serial::write_str("virtio-input: BAR above 4 GiB, needs high mapping\n");
+        return false;
+    }
+    map_region(common, 0x1000);
+    map_region(notify, 0x1000);
+    NOTIFY_MULT = pci::notify_multiplier(device.device);
+
+    // Reset, ACK, DRIVER.
+    mmio_write8(common + 20, 0);
+    let mut spins = 0u32;
+    while mmio_read8(common + 20) != 0 && spins < 1_000_000 {
+        spins += 1;
+    }
+    mmio_write8(common + 20, 1);
+    mmio_write8(common + 20, 3);
+
+    // No optional features.
+    mmio_write32(common + 0, 0);
+    let _features_low = mmio_read32(common + 4);
+    mmio_write32(common + 8, 0);
+    mmio_write32(common + 12, 0);
+
+    mmio_write8(common + 20, 3 | 8); // FEATURES_OK
+    if mmio_read8(common + 20) & 8 == 0 {
+        serial::write_str("virtio-input: features rejected\n");
+        return false;
+    }
+
+    mmio_write16(common + 22, 0); // queue_select
+    let size = mmio_read16(common + 24) as usize;
     if size < BUFFERS {
         serial::write_str("virtio-input: queue too small\n");
         return false;
@@ -127,12 +169,15 @@ pub unsafe fn init(device: &PciDevice) -> bool {
     core::ptr::write_bytes(QUEUE.0.as_mut_ptr().add(USED_OFFSET), 0, 6 + 8 * size);
 
     let base = QUEUE.0.as_mut_ptr() as u64;
-    outl(BAR + QUEUE_PFN, (base >> 12) as u32);
-    outb(BAR + STATUS, 7);
+    mmio_write64(common + 32, base);
+    mmio_write64(common + 40, base + AVAIL_OFFSET as u64);
+    mmio_write64(common + 48, base + USED_OFFSET as u64);
+    mmio_write16(common + 28, 1); // queue_enable
+    mmio_write8(common + 20, 3 | 8 | 4); // DRIVER_OK
 
     let mut index = 0usize;
     while index < BUFFERS {
-        write_desc(index, EVENTS[index].as_mut_ptr() as u64, 8, 2); // writable
+        write_desc(index, EVENTS[index].as_mut_ptr() as u64, 8, 2);
         index += 1;
     }
     let avail = QUEUE.0.as_mut_ptr().add(AVAIL_OFFSET);
@@ -143,14 +188,16 @@ pub unsafe fn init(device: &PciDevice) -> bool {
     }
     AVAIL_IDX = BUFFERS as u16;
     core::ptr::write_volatile(avail.add(2) as *mut u16, AVAIL_IDX);
-    outw(BAR + QUEUE_NOTIFY, 0);
+
+    let notify_off = mmio_read16(common + 30) as u64;
+    let notify_addr = NOTIFY + notify_off * NOTIFY_MULT as u64;
+    mmio_write16(notify_addr, 0);
 
     READY = true;
-    serial::write_str("virtio-input: ready\n");
+    serial::write_str("virtio-input: modern ready\n");
     true
 }
 
-/// Drains completed events and queues decoded characters.
 pub unsafe fn poll() {
     if !READY {
         return;
@@ -177,9 +224,13 @@ pub unsafe fn poll() {
             core::ptr::write_volatile(avail.add(4 + avail_slot * 2) as *mut u16, id as u16);
             AVAIL_IDX = AVAIL_IDX.wrapping_add(1);
             core::ptr::write_volatile(avail.add(2) as *mut u16, AVAIL_IDX);
-            outw(BAR + QUEUE_NOTIFY, 0);
+            let notify_off = mmio_read16(COMMON + 30) as u64;
+            let notify_addr = NOTIFY + notify_off * NOTIFY_MULT as u64;
+            mmio_write16(notify_addr, 0);
         }
         USED_IDX = USED_IDX.wrapping_add(1);
         used_idx = core::ptr::read_volatile(used.add(2) as *const u16);
     }
 }
+
+
