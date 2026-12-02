@@ -40,6 +40,7 @@ repository index, extracts it, and the shell then runs its binaries as ordinary 
 | Network | DHCP, DNS, TCP, HTTP/1.0 (smoltcp) on QEMU; host sockets via the emulator |
 | Packages | Alpine `APKINDEX` (5,964 packages), search, SHA-1 verified install and remove, dependencies, persistent store on disk |
 | Programs | static-PIE Linux ELF in ring 3 with a ~35-call Linux syscall subset; busybox applets run |
+| Shell | `echo ls -l cat ps free df mkdir rm rm -r cp cp -r mv cd pwd fetch pkg sh`, busybox applets, pipelines, scripts |
 | Desktop | windows, pointer, taskbar, start menu, seven apps: Terminal, Files, Editor (writes files), Software (installs packages), Monitor, Tasks, Network |
 
 ## Run under QEMU instead
@@ -84,16 +85,17 @@ release/   tinyos.zip (kernel, emu.exe, disk image, launchers)
 
 ## Honest limits
 
-- No `fork`/`clone`/`execve` inside programs: busybox applets and pipelines work, but `sh` cannot
-  run external commands or scripts.
+- No `fork`/`clone`/`execve` inside programs: busybox applets and pipelines work, and `sh <file>`
+  runs scripts through our own shell, but ash itself cannot spawn external commands.
 - One address space shared with the kernel (programs live in a separate virtual range, but there
   is no per-process page table or scheduler yet).
 - Network is plain HTTP. No TLS, and package signatures (RSA) are not verified; only the
   SHA-1 from the index is checked, and the index itself arrives over HTTP.
-- The Editor opens from the start menu (and edits `/notes.txt`); clicking a file in Files selects
-  it but does not open it yet.
+- The Editor opens from the start menu, and double-clicking a file in Files opens it there.
 - The emulator supports one vCPU with keyboard and mouse. Under QEMU the keyboard works but the
   PS/2 mouse delivers no packets, so the desktop there is keyboard-only.
+- Interactive `nano` is blocked: ncurses refuses the terminal even though the xterm terminfo entry
+  (4,156 bytes) is present and `TERM`/`TERMINFO` reach the program.
 - Memory: the kernel image reserves ~57 MiB of static buffers (download, index, scratch, store,
   replay, back buffer). The desktop plus several programs fit well under the 1 GiB goal, but the
   image is not yet the minimal size it could be.
@@ -103,4 +105,4 @@ Details, evidence and the failures that shaped each step: `docs/case-study.md`,
 
 ## License
 
-MIT
+Apache License 2.0. See `LICENSE`.

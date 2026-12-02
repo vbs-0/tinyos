@@ -74,6 +74,8 @@ fn app_size(app: App) -> (i32, i32) {
 struct Win {
     open: bool,
     min: bool,
+    max: bool,
+    restore: (i32, i32, i32, i32),
     app: App,
     x: i32,
     y: i32,
@@ -81,7 +83,7 @@ struct Win {
     h: i32,
 }
 
-const NO_WIN: Win = Win { open: false, min: false, app: App::Terminal, x: 0, y: 0, w: 0, h: 0 };
+const NO_WIN: Win = Win { open: false, min: false, max: false, restore: (0, 0, 0, 0), app: App::Terminal, x: 0, y: 0, w: 0, h: 0 };
 
 static mut BACK: [u32; (SW * SH) as usize] = [0; (SW * SH) as usize];
 static mut FB: *mut u32 = core::ptr::null_mut();
@@ -107,6 +109,7 @@ static mut LAST_CLICK_AT: (i32, i32) = (0, 0);
 static mut DIRTY: bool = true;
 static mut LAST_TICK: u64 = 0;
 static mut LAST_SECOND: u64 = 0;
+static mut LAST_HOVER: u64 = 0;
 static mut BOOT_TSC: u64 = 0;
 static mut BOOT_FRAMES: u64 = 0;
 pub static mut SYSCALLS: u64 = 0;
@@ -266,9 +269,9 @@ pub unsafe fn init(info: GopInfo) {
     FILE_DIR_LEN = 1;
     BOOT_FRAMES = memory::free_frames();
     let (w, h) = app_size(App::Terminal);
-    WINS[0] = Win { open: true, min: false, app: App::Terminal, x: 112, y: 24, w, h };
+    WINS[0] = Win { open: true, min: false, max: false, restore: (0, 0, 0, 0), app: App::Terminal, x: 112, y: 24, w, h };
     let (w, h) = app_size(App::Monitor);
-    WINS[1] = Win { open: true, min: false, app: App::Monitor, x: SW - w - 20, y: 24, w, h };
+    WINS[1] = Win { open: true, min: false, max: false, restore: (0, 0, 0, 0), app: App::Monitor, x: SW - w - 20, y: 24, w, h };
     Z[0] = 1;
     Z[1] = 0;
     ZN = 2;
@@ -1043,10 +1046,29 @@ unsafe fn open_app(app: App) {
     if let Some(slot) = (0..8).find(|&i| !WINS[i].open) {
         let (w, h) = app_size(app);
         let n = ZN as i32;
-        WINS[slot] = Win { open: true, min: false, app, x: 60 + 28 * n, y: 40 + 24 * n, w, h };
+        WINS[slot] = Win { open: true, min: false, max: false, restore: (0, 0, 0, 0), app, x: 60 + 28 * n, y: 40 + 24 * n, w, h };
         Z[ZN] = slot as u8;
         ZN += 1;
         raise(slot);
+    }
+    DIRTY = true;
+}
+
+unsafe fn toggle_max(index: usize) {
+    let w = WINS[index];
+    if w.max {
+        WINS[index].x = w.restore.0;
+        WINS[index].y = w.restore.1;
+        WINS[index].w = w.restore.2;
+        WINS[index].h = w.restore.3;
+        WINS[index].max = false;
+    } else {
+        WINS[index].restore = (w.x, w.y, w.w, w.h);
+        WINS[index].x = 0;
+        WINS[index].y = 0;
+        WINS[index].w = SW;
+        WINS[index].h = SH - BAR;
+        WINS[index].max = true;
     }
     DIRTY = true;
 }
@@ -1077,13 +1099,18 @@ unsafe fn draw_window(index: usize, top: bool) {
     say(w.x + 12, w.y + 6, TEXT, format_args!("{}", app_name(w.app)));
     let over_close = hover(w.x + w.w - 30, w.y + 4, 24, 20);
     let over_min = hover(w.x + w.w - 58, w.y + 4, 24, 20);
+    let over_max = hover(w.x + w.w - 86, w.y + 4, 24, 20);
     if over_close {
         rect(w.x + w.w - 30, w.y + 4, 24, 20, RED);
     }
     if over_min {
         rect(w.x + w.w - 58, w.y + 4, 24, 20, 0x0040_4D66);
     }
+    if over_max {
+        rect(w.x + w.w - 86, w.y + 4, 24, 20, 0x0040_4D66);
+    }
     text(w.x + w.w - 24, w.y + 6, b"x", TEXT);
+    text(w.x + w.w - 80, w.y + 6, if w.max { b"o" } else { b"[]" }, TEXT);
     text(w.x + w.w - 52, w.y + 4, b"_", TEXT);
     let (cx, cy, cw, ch) = content(&w);
     match w.app {
@@ -1285,6 +1312,8 @@ unsafe fn on_press(double: bool) {
         DIRTY = true;
         if inside(x, y, w.x + w.w - 30, w.y + 4, 24, 20) {
             close_win(index);
+        } else if inside(x, y, w.x + w.w - 86, w.y + 4, 24, 20) {
+            toggle_max(index);
         } else if inside(x, y, w.x + w.w - 58, w.y + 4, 24, 20) {
             WINS[index].min = true;
         } else if y < w.y + TITLE {
@@ -1337,9 +1366,9 @@ unsafe fn poll_mouse() {
             WINS[index].x = (x - dx).clamp(-WINS[index].w + 80, SW - 80);
             WINS[index].y = (y - dy).clamp(0, SH - BAR - TITLE);
             DIRTY = true;
-        } else if inside(x, y, 0, 0, SW, SH) {
-            DIRTY = DIRTY || (BUTTONS != 0) || MENU || true;
         }
+        // Moving the pointer only blits the cursor; hover changes are picked up by the
+        // periodic refresh in 	ick.
     }
     if buttons & 1 != 0 && BUTTONS & 1 == 0 && clock.wrapping_sub(RELEASED_AT) > 40 * CYCLES_PER_MS {
         let now = _rdtsc();
@@ -1446,6 +1475,10 @@ pub unsafe fn tick(force: bool) {
     }
     LAST_TICK = now;
     poll_mouse();
+    if now.wrapping_sub(LAST_HOVER) > 100 * CYCLES_PER_MS {
+        LAST_HOVER = now;
+        DIRTY = true;
+    }
     if now.wrapping_sub(LAST_SECOND) > 1000 * CYCLES_PER_MS {
         LAST_SECOND = now;
         let (total, used, _) = memory_numbers();
