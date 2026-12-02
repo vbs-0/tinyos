@@ -100,6 +100,7 @@ release/   tinyos.zip (kernel, emu.exe, disk image, launchers)
   replay, back buffer). The desktop plus several programs fit well under the 1 GiB goal, but the
   image is not yet the minimal size it could be.
 
+The plan for the browser, store, plug and play, dual boot and mobile: `docs/designs/0005-roadmap.md`.
 Details, evidence and the failures that shaped each step: `docs/case-study.md`,
 `PROGRESS.md`, and the design and review documents under `docs/designs/`.
 
