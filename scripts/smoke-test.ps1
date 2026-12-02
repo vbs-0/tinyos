@@ -66,7 +66,7 @@ foreach ($name in $checks.Keys) {
 }
 
 Write-Output '== tinyos emulator (no QEMU) =='
-$emuLog = & (Join-Path $PSScriptRoot 'emu-test.ps1') -Commands @('ls', 'pkg update', 'pkg install busybox-static', 'echo hello from the emulator', 'free', 'cat /proc/version', 'ls / | wc -l', 'cat /README | wc -c', 'pkg remove busybox-static') | Out-String
+$emuLog = & (Join-Path $PSScriptRoot 'emu-test.ps1') -Commands @('ls', 'pkg update', 'pkg install busybox-static', 'echo hello from the emulator', 'free', 'cat /proc/version', 'ls / | wc -l', 'cat /README | wc -c', 'echo builtin echo', 'free', 'df', 'pkg remove busybox-static') | Out-String
 Remove-Item 'disk.img' -Force -ErrorAction SilentlyContinue
 & (Join-Path $PSScriptRoot 'make-disk.ps1') 2>&1 | Out-Null
 $emuLog += & (Join-Path $PSScriptRoot 'emu-test.ps1') -Commands @('pkg update', 'pkg install nano', 'nano --version') | Out-String
@@ -80,6 +80,9 @@ $emuChecks = [ordered]@{
     'emu apk sha1'         = 'apk: control sha1 verified'
     'emu busybox exec'     = 'hello from the emulator'
     'emu pipeline wc'      = '4'
+    'emu echo builtin'     = 'builtin echo'
+    'emu free builtin'     = 'Mem: '
+    'emu df builtin'       = 'ramfs'
     'emu proc meminfo'     = 'Mem: '
     'emu proc version'     = 'Linux version 6.0.0-tinyos'
     'emu dependencies'     = 'apk: libncursesw'

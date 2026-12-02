@@ -382,6 +382,78 @@ fn change_dir(path: &[u8]) {
     }
 }
 
+fn read_file(path: &[u8], out: &mut [u8]) -> usize {
+    let fd = open(path);
+    if fd < 0 {
+        return 0;
+    }
+    let mut length = 0usize;
+    loop {
+        let count = syscall3(0, fd as u64, out[length..].as_mut_ptr() as u64, (out.len() - length) as u64) as i64;
+        if count <= 0 || length >= out.len() {
+            break;
+        }
+        length += count as usize;
+    }
+    close(fd as u64);
+    length
+}
+
+fn number_after(text: &[u8], key: &[u8]) -> u64 {
+    let mut at = 0usize;
+    while at + key.len() <= text.len() {
+        if &text[at..at + key.len()] == key {
+            let mut value = 0u64;
+            let mut i = at + key.len();
+            while i < text.len() && text[i].is_ascii_digit() {
+                value = value * 10 + (text[i] - b'0') as u64;
+                i += 1;
+            }
+            return value;
+        }
+        at += 1;
+    }
+    0
+}
+
+fn free_command() {
+    let mut text = [0u8; 512];
+    let length = read_file(b"/proc/meminfo", &mut text);
+    let total = number_after(&text[..length], b"MemTotal: ");
+    let free = number_after(&text[..length], b"MemFree: ");
+    let used = total.saturating_sub(free);
+    write(b"              total        used        free\n");
+    write(b"Mem:   ");
+    write_dec(total);
+    write(b" kB   ");
+    write_dec(used);
+    write(b" kB   ");
+    write_dec(free);
+    write(b" kB\n");
+}
+
+fn df_command() {
+    let mut info = [0u8; 88];
+    let result = syscall3(137, 0, info.as_mut_ptr() as u64, 0) as i64;
+    if result < 0 {
+        write(b"df: not supported\n");
+        return;
+    }
+    let block = u64::from_le_bytes(info[0..8].try_into().unwrap());
+    let blocks = u64::from_le_bytes(info[16..24].try_into().unwrap());
+    let free_blocks = u64::from_le_bytes(info[24..32].try_into().unwrap());
+    write(b"Filesystem     1K-blocks      Used Available Use%\n");
+    write(b"ramfs         ");
+    write_dec(blocks * block / 1024);
+    write(b"  ");
+    write_dec((blocks - free_blocks) * block / 1024);
+    write(b"  ");
+    write_dec(free_blocks * block / 1024);
+    write(b"    ");
+    write_dec(if blocks > 0 { (blocks - free_blocks) * 100 / blocks } else { 0 });
+    write(b"%\n");
+}
+
 fn trim_spaces(line: &[u8]) -> &[u8] {
     let mut start = 0usize;
     let mut end = line.len();
@@ -400,6 +472,19 @@ fn run_segment(line: &[u8]) {
         return;
     }
     let (command, argument) = split_words(line);
+    if command == b"echo" {
+        write(argument);
+        write(b"\n");
+        return;
+    }
+    if command == b"free" {
+        free_command();
+        return;
+    }
+    if command == b"df" {
+        df_command();
+        return;
+    }
     if command == b"cd" {
         change_dir(argument);
         return;
@@ -579,7 +664,20 @@ pub extern "C" fn _start() -> ! {
             break;
         }
         if command == b"help" {
-            write(b"[help] ls, cat <file>, ps, fetch <host>/<path>, cd, pwd, mkdir, rm, cp, mv, pkg list|update|search|install|remove, help, exit\n");
+            write(b"[help] ls, cat <file>, echo, ls, cat, ps, free, df, fetch <host>/<path>, cd, pwd, mkdir, rm, cp, mv, pkg list|update|search|install|remove, help, exit\n");
+            continue;
+        }
+        if command == b"echo" {
+            write(argument);
+            write(b"\n");
+            continue;
+        }
+        if command == b"free" {
+            free_command();
+            continue;
+        }
+        if command == b"df" {
+            df_command();
             continue;
         }
         if command == b"cd" {
