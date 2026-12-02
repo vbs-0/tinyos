@@ -109,6 +109,35 @@ fn pkg(argument: &[u8]) {
         }
         return;
     }
+    if argument == b"update" {
+        write(b"[pkg] updating from dl-cdn.alpinelinux.org (main)...\n");
+        let count = syscall3(506, 0, 0, 0) as i64;
+        if count < 0 {
+            write(b"[pkg] update failed (is the network up?)\n");
+        } else {
+            write(b"[pkg] index loaded: ");
+            write_dec(count as u64);
+            write(b" packages\n");
+        }
+        return;
+    }
+    if let Some(term) = argument.strip_prefix(b"search ") {
+        if term.is_empty() {
+            write(b"pkg: usage: pkg search <term>\n");
+            return;
+        }
+        let mut name = [0u8; 64];
+        let length = term.len().min(63);
+        name[..length].copy_from_slice(&term[..length]);
+        let mut results = [0u8; 1024];
+        let count = syscall3(507, name.as_ptr() as u64, results.as_mut_ptr() as u64, results.len() as u64) as i64;
+        if count <= 0 {
+            write(b"[pkg] no matches (run pkg update first)\n");
+        } else {
+            write(&results[..count as usize]);
+        }
+        return;
+    }
     if let Some(name) = argument.strip_prefix(b"install ") {
         if name.is_empty() {
             write(b"pkg: usage: pkg install <name>\n");
@@ -135,7 +164,7 @@ fn pkg(argument: &[u8]) {
         }
         return;
     }
-    write(b"pkg: list | install <name> | remove <name>\n");
+    write(b"pkg: list | update | search <term> | install <name> | remove <name>\n");
 }
 
 fn write_dec(mut value: u64) {
@@ -216,7 +245,7 @@ pub extern "C" fn _start() -> ! {
             break;
         }
         if command == b"help" {
-            write(b"[help] ls, cat <file>, ps, fetch <host>/<path>, pkg list|install|remove, help, exit\n");
+            write(b"[help] ls, cat <file>, ps, fetch <host>/<path>, pkg list|update|search|install|remove, help, exit\n");
             continue;
         }
         if command == b"ls" {
@@ -257,4 +286,5 @@ fn panic(_info: &PanicInfo) -> ! {
         unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) }
     }
 }
+
 

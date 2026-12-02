@@ -30,7 +30,7 @@ Commits: 12 on `master`, working tree clean.
 2. Run the "HI" guest (`emu --guest`), then add virtio-mmio devices and a direct-boot
    loader for the TinyOS kernel.
 3. GUI input (virtio-input or PS/2) and per-app windows.
-4. Network done through plain HTTP: virtio-net + smoltcp 0.14 (DHCP, DNS, TCP) fetches from dl-cdn.alpinelinux.org (HTTP/1.1 200 OK). Shell `fetch <host>/<path>` downloads over HTTP via syscalls 504/505 (528,796-byte APKINDEX.tar.gz verified). `scripts/shell-test.ps1` types commands into the guest over a socket serial. Next: gzip inflate + tar parse of APKINDEX, `pkg search/install` from Alpine, TLS, signature verification.
+4. Network done through plain HTTP: virtio-net + smoltcp 0.14 (DHCP, DNS, TCP) fetches from dl-cdn.alpinelinux.org (HTTP/1.1 200 OK). Shell `fetch <host>/<path>` downloads over HTTP via syscalls 504/505 (528,796-byte APKINDEX.tar.gz verified). `scripts/shell-test.ps1` types commands into the guest over a socket serial. `pkg update` downloads and inflates the real Alpine main index (5,964 packages) in-kernel with miniz_oxide; `pkg search` queries it. Next: `pkg install` from Alpine (download .apk, SHA verify, extract), TLS, signature verification.
 5. Higher-half relocation (M2 deferred item) and per-process address spaces.
 
 ## Current Stage
@@ -136,6 +136,7 @@ cargo build -p kernel --release --target x86_64-unknown-uefi
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-ovmf.ps1
 cargo +stable-x86_64-pc-windows-gnu build -p emu --release
 ```
+
 
 
 

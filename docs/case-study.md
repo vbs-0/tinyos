@@ -558,3 +558,20 @@ fetch: failed (is the network up?)
 each prompt and types commands, so the smoke test now drives `ls`, `cat`, `ps`, `pkg`, and
 `fetch` against the real internet. An early run split commands because `powershell -File`
 flattens string arrays; the script is invoked in-process instead.
+
+## pkg update / pkg search against the real Alpine index
+
+`kernel/src/apk.rs` adds gzip (miniz_oxide 0.9.1, `default-features = false`, core API only, no heap),
+a tar walker, and APKINDEX record parsing. The first attempt inflated one gzip member and found no
+`APKINDEX`: the Alpine file is **two concatenated gzip members** (a signature tar, then the index tar),
+so `update()` loops over members until `tar_find` locates `APKINDEX`. Result:
+
+```
+tinyos> pkg update
+apk: index 5964 packages, 2371872 bytes
+tinyos> pkg search busybox
+busybox 1.37.0-r32  Size optimized toolbox of many common UNIX utilities
+busybox-static 1.37.0-r32  Statically linked Busybox
+```
+
+The index lives in an 8 MiB static buffer; the 2 MiB download blob is shared with `fetch`.

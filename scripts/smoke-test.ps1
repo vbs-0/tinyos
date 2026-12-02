@@ -23,7 +23,9 @@ $log = & (Join-Path $PSScriptRoot 'shell-test.ps1') -Log 'smoke.log' -Commands @
     'pkg remove hello',
     'cat',
     'fetch dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/latest-releases.yaml',
-    'fetch example.invalid/x'
+    'fetch example.invalid/x',
+    'pkg update',
+    'pkg search busybox-static'
 ) | Out-String
 $checks = [ordered]@{
     'boot services exited'   = 'boot services exited'
@@ -46,6 +48,8 @@ $checks = [ordered]@{
     'cat usage'              = 'cat: usage: cat <file>'
     'fetch (internet)'       = 'HTTP 200, '
     'fetch bad host'         = 'fetch: failed'
+    'pkg update (Alpine)'    = '[pkg] index loaded: '
+    'pkg search (Alpine)'    = 'busybox-static '
 }
 
 $failed = 0
@@ -67,6 +71,7 @@ if ($failed -gt 0) {
     exit 1
 }
 Write-Output 'SMOKE TEST PASSED'
+
 
 
 

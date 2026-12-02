@@ -11,8 +11,7 @@ use crate::serial;
 global_asm!(include_str!("syscall.s"));
 
 static mut PATH_BUFFER: [u8; 128] = [0; 128];
-static mut BLOB: [u8; 2 * 1024 * 1024] = [0; 2 * 1024 * 1024];
-static mut BLOB_LEN: usize = 0;
+use crate::apk::{BLOB, BLOB_LEN, BLOB_SIZE};
 
 unsafe fn read_path(pointer: *const u8) -> Option<&'static str> {
     let mut length = 0usize;
@@ -153,7 +152,7 @@ pub extern "sysv64" fn syscall_dispatch(number: u64, arg1: u64, arg2: u64, arg3:
                     Some(i) => (&url[..i], &url[i..]),
                     None => (url, "/"),
                 };
-                let blob = unsafe { core::slice::from_raw_parts_mut((&raw mut BLOB) as *mut u8, 2 * 1024 * 1024) };
+                let blob = unsafe { core::slice::from_raw_parts_mut((&raw mut BLOB) as *mut u8, BLOB_SIZE) };
                 match unsafe { crate::net::get(host, path, blob) } {
                     Ok((status, length)) => {
                         unsafe { BLOB_LEN = length };
@@ -179,7 +178,27 @@ pub extern "sysv64" fn syscall_dispatch(number: u64, arg1: u64, arg2: u64, arg3:
                 count as u64
             }
         },
+        506 => unsafe {
+            match crate::apk::update("dl-cdn.alpinelinux.org", "/alpine/latest-stable/main/x86_64/APKINDEX.tar.gz") {
+                Ok(count) => count as u64,
+                Err(reason) => {
+                    serial::write_str("apk: ");
+                    serial::write_str(reason);
+                    serial::write_str("\n");
+                    (-5i64) as u64
+                }
+            }
+        },
+        507 => match unsafe { read_path(arg1 as *const u8) } {
+            Some(term) => unsafe {
+                let out = core::slice::from_raw_parts_mut(arg2 as *mut u8, arg3 as usize);
+                crate::apk::search(term.as_bytes(), out) as u64
+            },
+            None => (-2i64) as u64,
+        },
         _ => (-38i64) as u64, // ENOSYS
     }
 }
+
+
 
