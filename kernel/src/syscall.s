@@ -12,31 +12,67 @@ enter_user:
     iretq
 
 # SYSCALL entry: RCX = return RIP, R11 = RFLAGS, RSP = user stack.
+# The Rust dispatcher clobbers caller-saved registers, so the stub saves and restores
+# every register the syscall ABI requires to survive (all except RAX/RCX/R11).
 .global syscall_entry
 syscall_entry:
     mov %rsp, syscall_user_rsp(%rip)
     lea syscall_stack_top(%rip), %rsp
 
-    # Build an IRET frame: SS, RSP, RFLAGS, CS, RIP.
+    # IRET frame: SS, RSP, RFLAGS, CS, RIP.
     push $0x1B
     push syscall_user_rsp(%rip)
     push %r11
     push $0x23
     push %rcx
 
-    # Shift the Linux argument order (num, a1, a2, a3) into the SysV order.
-    mov %rdx, %r8
-    mov %rsi, %rdx
-    mov %rdi, %rsi
-    mov %rax, %rdi
-    mov %r8, %rcx
+    # Save registers: rax, rdi, rsi, rdx, r8, r9, r10, rbx, rbp, r12-r15.
+    push %rax
+    push %rdi
+    push %rsi
+    push %rdx
+    push %r8
+    push %r9
+    push %r10
+    push %rbx
+    push %rbp
+    push %r12
+    push %r13
+    push %r14
+    push %r15
+
+    # Arguments: num=[rsp+96], a1=[rsp+88], a2=[rsp+80], a3=[rsp+72].
+    mov 96(%rsp), %rdi
+    mov 88(%rsp), %rsi
+    mov 80(%rsp), %rdx
+    mov 72(%rsp), %rcx
 
     call syscall_dispatch
+    mov %rax, syscall_result(%rip)
+
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbp
+    pop %rbx
+    pop %r10
+    pop %r9
+    pop %r8
+    pop %rdx
+    pop %rsi
+    pop %rdi
+    pop %rax
+    mov syscall_result(%rip), %rax
+
     iretq
 
 .section .bss
 .align 16
 syscall_user_rsp:
+    .quad 0
+.align 16
+syscall_result:
     .quad 0
 .align 16
 syscall_stack:

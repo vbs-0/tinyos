@@ -101,9 +101,15 @@ hello from ring 3
 ring3: exit syscall
 
 # M2: ELF from disk
-elf: 9312 bytes from sector 1
+elf: 9496 bytes from sector 1
 elf: entering user program at 0x400000
-user elf: hello from 0x400000
+TinyOS user shell
+tinyos> help
+[help] commands: help, exit
+tinyos> hello world
+[cmd:hello world]
+tinyos> exit
+[bye]
 ring3: exit syscall
 ```
 

@@ -271,6 +271,29 @@ Failures on the way, in order:
 6. **#GP from a non-canonical address.** Masking a huge-page base with `!0x1F_FFFF` kept
    the NX bit (bit 63), producing `0x8000...`. Fix: mask `0x000F_FFFF_FFE0_0000`.
 
+### M2 step 4 — interactive user shell (2026-12-02)
+
+Added serial input (`read` syscall 0, blocking with echo), and replaced the test program
+with a shell loop: prompt, line input, `help`, `exit`, and an echo command.
+
+Verified over a TCP serial chardev:
+
+```
+tinyos> help
+[help] commands: help, exit
+tinyos> hello world
+[cmd:hello world]
+tinyos> exit
+[bye]
+```
+
+Failure on the way: the shell's output was mangled (`[cmd:[cmd]`) even though literal
+writes worked. Cause: the kernel's Rust syscall dispatcher clobbers caller-saved registers
+(`rdi`, `rsi`, `rdx`, `r8`-`r10`), but the Linux syscall ABI requires all registers except
+`rax`, `rcx` and `r11` to survive. The user compiler kept the buffer pointer in `rsi`
+across the first write, so the next write used a garbage pointer. Fix: the entry stub now
+saves and restores every register around `syscall_dispatch`.
+
 ## Verification commands
 
 ```

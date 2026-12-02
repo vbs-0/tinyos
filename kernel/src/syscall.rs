@@ -55,6 +55,29 @@ pub unsafe fn enter(entry: u64, stack_top: u64) {
 #[no_mangle]
 pub extern "sysv64" fn syscall_dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
     match number {
+        0 => {
+            // read(0, buf, len): blocking serial input, echoes bytes.
+            if arg1 != 0 {
+                return (-9i64) as u64; // EBADF
+            }
+            let buffer = arg2 as *mut u8;
+            let length = arg3 as usize;
+            let mut count = 0usize;
+            while count < length {
+                match serial::read_byte() {
+                    Some(byte) => {
+                        unsafe { core::ptr::write_volatile(buffer.add(count), byte) };
+                        serial::write_byte(byte);
+                        count += 1;
+                        if byte == b'\n' {
+                            break;
+                        }
+                    }
+                    None => unsafe { asm!("pause", options(nomem, nostack)) },
+                }
+            }
+            count as u64
+        }
         1 => {
             // write(fd, buf, len)
             let pointer = arg2 as *const u8;

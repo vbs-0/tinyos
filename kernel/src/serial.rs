@@ -77,3 +77,14 @@ pub fn write_dec(mut value: u64) {
         write_byte(byte);
     }
 }
+
+/// Non-blocking read from COM1. Returns None when no byte is waiting.
+pub fn read_byte() -> Option<u8> {
+    unsafe {
+        if inb(COM1 + 5) & 1 != 0 {
+            Some(inb(COM1))
+        } else {
+            None
+        }
+    }
+}
