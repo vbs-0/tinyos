@@ -1,4 +1,4 @@
-﻿//! Read-only ramfs, a writable overlay for installed packages, and a small package repo.
+//! Read-only ramfs, a writable overlay for installed packages, and a small package repo.
 //!
 //! The repo is local (design fallback for M3): `pkg install <name>` copies a package's
 //! file into the overlay, `pkg remove` deletes it. A network mirror replaces this later.
@@ -93,10 +93,8 @@ unsafe fn overlay_find(path: &str) -> Option<usize> {
 
 /// Adds or replaces an overlay entry, copying path, owner and data into the arena.
 pub unsafe fn overlay_add(path: &str, owner: &str, data: &[u8], is_dir: bool) -> Result<(), i64> {
-    if let Some(slot) = overlay_find(path) {
-        if OVERLAY[slot].is_dir && is_dir {
-            return Ok(());
-        }
+    if is_dir && find(path).is_some() {
+        return Ok(());
     }
     let slot = match overlay_find(path) {
         Some(slot) => slot,
@@ -400,4 +398,21 @@ pub unsafe fn lseek(fd: usize, offset: i64, whence: u64) -> i64 {
     }
     FDS[fd].offset = target as usize;
     target
+}
+
+/// Calls `visit(name, is_dir)` for each direct child of `directory`.
+pub unsafe fn list_dir(directory: &str, mut visit: impl FnMut(&str, bool)) {
+    for entry in ENTRIES.iter() {
+        if parent_matches(directory, entry.path) {
+            visit(entry.path.rsplit('/').next().unwrap_or(""), entry.is_dir);
+        }
+    }
+    let mut slot = 0usize;
+    while slot < OVERLAY_SLOTS {
+        let entry = OVERLAY[slot];
+        if entry.used && parent_matches(directory, entry.path) {
+            visit(entry.path.rsplit('/').next().unwrap_or(""), entry.is_dir);
+        }
+        slot += 1;
+    }
 }

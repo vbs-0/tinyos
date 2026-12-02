@@ -1,4 +1,4 @@
-﻿//! SYSCALL/SYSRET setup, entry stub and the first syscall table.
+//! SYSCALL/SYSRET setup, entry stub and the first syscall table.
 //!
 //! Linux-compatible numbers: 1 write, 39 getpid, 60 exit. The entry stub returns with
 //! `iretq` so it works from ring 0 and ring 3; `sysret` becomes a fast path later.
@@ -151,6 +151,8 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> u
                 let buffer = arg2 as *mut u8;
                 let length = arg3 as usize;
                 let mut count = 0usize;
+                crate::gui::refresh_if_due(true);
+                crate::gui::refresh_if_due(true);
                 while count < length {
                     crate::virtio_input::poll();
                     let byte = match crate::keyboard::read_byte() {
@@ -158,18 +160,30 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> u
                         None => serial::read_byte(),
                     };
                     match byte {
+                        Some(byte) if byte == 8 || byte == 0x7F => {
+                            if count > 0 {
+                                count -= 1;
+                                for echo in [8u8, b' ', 8u8] {
+                                    serial::write_byte(echo);
+                                    crate::gui::console_write(&[echo]);
+                                }
+                            }
+                        }
                         Some(byte) => {
                             core::ptr::write_volatile(buffer.add(count), byte);
                             serial::write_byte(byte);
+                            crate::gui::console_write(&[byte]);
                             count += 1;
                             if byte == b'\n' {
                                 break;
                             }
                         }
-                        None => asm!("pause", options(nomem, nostack)),
+                        None => {
+                            asm!("sti", "nop", "pause", "cli", options(nomem, nostack));
+                            crate::gui::refresh_if_due(false);
+                        }
                     }
-                }
-                count as u64
+                }                count as u64
             } else {
                 fs::read(arg1 as usize, arg2 as *mut u8, arg3 as usize) as u64
             }

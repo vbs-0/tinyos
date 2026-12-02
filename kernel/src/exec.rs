@@ -31,7 +31,13 @@ static mut LOAD_PAGES: u64 = 0;
 static mut BRK_CUR: u64 = BRK_BASE;
 static mut BRK_MAPPED: u64 = BRK_BASE;
 static mut MMAP_NEXT: u64 = MMAP_BASE;
+static mut NAME: [u8; 24] = [0; 24];
+static mut NAME_LEN: usize = 0;
 static mut RANDOM: u64 = 0x2545_F491_4F6C_DD1D;
+
+pub fn name() -> &'static [u8] {
+    unsafe { if ACTIVE { core::slice::from_raw_parts((&raw const NAME) as *const u8, NAME_LEN) } else { &[] } }
+}
 
 pub fn active() -> bool {
     unsafe { ACTIVE }
@@ -241,6 +247,8 @@ pub unsafe fn run(elf: &[u8], args: &[&[u8]]) -> i64 {
     if args.is_empty() {
         return -22;
     }
+    NAME_LEN = args[0].len().min(24);
+    core::slice::from_raw_parts_mut((&raw mut NAME) as *mut u8, NAME_LEN).copy_from_slice(&args[0][..NAME_LEN]);
     BRK_CUR = BRK_BASE;
     BRK_MAPPED = BRK_BASE;
     MMAP_NEXT = MMAP_BASE;

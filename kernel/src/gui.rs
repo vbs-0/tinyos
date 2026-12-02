@@ -70,9 +70,46 @@ unsafe fn panel(x: u32, y: u32, width: u32, height: u32, title: &[u8]) {
     draw_text(x + 14, y + 12, title, 2, ACCENT);
 }
 
+static mut PANELS: [(u32, u32, u32, u32); 4] = [(0, 0, 0, 0); 4];
+static mut BOOT_FRAMES: u64 = 0;
+static mut LAST_REFRESH: u64 = 0;
+static mut BOOT_TSC: u64 = 0;
+
+struct Line {
+    data: [u8; 64],
+    length: usize,
+}
+
+impl core::fmt::Write for Line {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        for byte in text.bytes() {
+            if self.length < self.data.len() {
+                self.data[self.length] = byte;
+                self.length += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+unsafe fn row(panel: usize, line: usize, color: u32, args: core::fmt::Arguments) {
+    use core::fmt::Write;
+    let mut text = Line { data: [0; 64], length: 0 };
+    let _ = text.write_fmt(args);
+    let (x, y, _, _) = PANELS[panel];
+    draw_text(x + 14, y + 40 + line as u32 * 22, &text.data[..text.length], 2, color);
+}
+
+unsafe fn clear_body(panel: usize) {
+    let (x, y, width, height) = PANELS[panel];
+    framebuffer::fill_rect(x + 4, y + 36, width - 8, height - 40, PANEL);
+}
+
 pub unsafe fn init(info: GopInfo) {
     WIDTH = info.width;
     HEIGHT = info.height;
+    BOOT_FRAMES = memory::free_frames();
+    BOOT_TSC = core::arch::x86_64::_rdtsc();
 
     framebuffer::clear(BACKGROUND);
     framebuffer::fill_rect(0, 0, WIDTH, 30, 0x0020_3040);
@@ -92,42 +129,95 @@ pub unsafe fn init(info: GopInfo) {
         let x = margin + column as u32 * (panel_width + gap);
         let y = 30 + gap + row as u32 * (panel_height + gap);
         panel(x, y, panel_width, panel_height, titles[index]);
+        PANELS[index] = (x, y, panel_width, panel_height);
         index += 1;
     }
 
-    // File manager contents.
-    let file_x = margin + 14;
-    let file_y = 30 + gap + 48;
-    draw_text(file_x, file_y, b"/README", 2, TEXT);
-    draw_text(file_x, file_y + 22, b"/ETC/MOTD", 2, TEXT);
-    draw_text(file_x, file_y + 44, b"/BIN", 2, TEXT);
-
-    // Task manager.
-    let task_x = margin + panel_width + gap + 14;
-    draw_text(task_x, file_y, b"PID 1  SH  RUN", 2, TEXT);
-
-    // Monitor: live free memory.
-    let monitor_x = margin + 14;
-    let monitor_y = 30 + gap + panel_height + gap + 48;
-    draw_text(monitor_x, monitor_y, b"RAM FREE", 2, TEXT);
-    draw_dec(monitor_x + 120, monitor_y, memory::free_frames() * 4 / 1024, 2, ACCENT);
-    draw_text(monitor_x + 120 + 60, monitor_y, b"M", 2, ACCENT);
-    draw_text(monitor_x, monitor_y + 22, b"FRAMES", 2, TEXT);
-    draw_dec(monitor_x + 120, monitor_y + 22, memory::free_frames(), 2, ACCENT);
-
-    // Network.
-    let network_x = margin + panel_width + gap + 14;
-    draw_text(network_x, monitor_y, b"NO LINK", 2, TEXT);
-
-    // Console area.
     CONSOLE_TOP = HEIGHT - 200;
     framebuffer::fill_rect(0, CONSOLE_TOP, WIDTH, 200, CONSOLE_BG);
     framebuffer::fill_rect(0, CONSOLE_TOP, WIDTH, 2, BORDER);
     draw_text(16, CONSOLE_TOP + 8, b"CONSOLE", 2, ACCENT);
     CONSOLE_X = 16;
     CONSOLE_Y = CONSOLE_TOP + 34;
+    refresh();
 }
 
+/// Redraws the live contents of the four panels.
+pub unsafe fn refresh() {
+    if WIDTH == 0 {
+        return;
+    }
+    for panel in 0..4 {
+        clear_body(panel);
+    }
+
+    // File manager: root, then /bin.
+    let mut line = 0usize;
+    row(0, line, ACCENT, format_args!("/"));
+    line += 1;
+    crate::fs::list_dir("/", |name, is_dir| {
+        if line < 6 {
+            row(0, line, TEXT, format_args!("  {}{}", name, if is_dir { "/" } else { "" }));
+            line += 1;
+        }
+    });
+    row(0, line, ACCENT, format_args!("/BIN"));
+    line += 1;
+    let mut shown = 0usize;
+    let mut total = 0usize;
+    crate::fs::list_dir("/bin", |name, _| {
+        total += 1;
+        if line < 10 {
+            row(0, line, TEXT, format_args!("  {}", name));
+            line += 1;
+            shown += 1;
+        }
+    });
+    if total > shown {
+        row(0, 9, ACCENT, format_args!("  +{} MORE", total - shown));
+    }
+
+    // Task manager.
+    row(1, 0, ACCENT, format_args!("PID NAME           STATE"));
+    row(1, 1, TEXT, format_args!("1   SH             RUN"));
+    let child = crate::exec::name();
+    if !child.is_empty() {
+        row(1, 2, TEXT, format_args!("2   {:<14} RUN", core::str::from_utf8(child).unwrap_or("?")));
+    }
+    row(1, 4, TEXT, format_args!("TASKS {}", if child.is_empty() { 1 } else { 2 }));
+
+    // Monitor.
+    BOOT_FRAMES = BOOT_FRAMES.max(memory::free_frames());
+    let free_mb = memory::free_frames() * 4 / 1024;
+    let boot_mb = BOOT_FRAMES * 4 / 1024;
+    let uptime = core::arch::x86_64::_rdtsc().wrapping_sub(BOOT_TSC) / 2_000_000_000;
+    row(2, 0, TEXT, format_args!("RAM FREE   {} M", free_mb));
+    row(2, 1, TEXT, format_args!("KERNEL     {} M  PAGES {} M", crate::memory::image_bytes() / 1048576, boot_mb.saturating_sub(free_mb)));
+    row(2, 2, TEXT, format_args!("STORE FREE {} K", crate::fs::arena_free() / 1024));
+    row(2, 3, TEXT, format_args!("UPTIME     {}:{:02}:{:02}", uptime / 3600, uptime / 60 % 60, uptime % 60));
+    row(2, 4, TEXT, format_args!("PACKAGES   {}", crate::apk::package_count()));
+
+    // Network.
+    match crate::net::ip() {
+        Some(ip) => {
+            row(3, 0, ACCENT, format_args!("LINK UP"));
+            row(3, 1, TEXT, format_args!("IP  {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]));
+        }
+        None => row(3, 0, TEXT, format_args!("NO LINK")),
+    }
+    let mac = crate::virtio_net::MAC;
+    row(3, 2, TEXT, format_args!("MAC {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]));
+    row(3, 3, TEXT, format_args!("MIRROR DL-CDN.ALPINELINUX.ORG"));
+}
+
+/// Refreshes at most about once per second (TSC based; syscalls run with timers masked).
+pub unsafe fn refresh_if_due(force: bool) {
+    let now = core::arch::x86_64::_rdtsc();
+    if force || now.wrapping_sub(LAST_REFRESH) > 2_000_000_000 {
+        LAST_REFRESH = now;
+        refresh();
+    }
+}
 pub unsafe fn console_write(bytes: &[u8]) {
     if WIDTH == 0 {
         return;
@@ -136,6 +226,11 @@ pub unsafe fn console_write(bytes: &[u8]) {
         if byte == b'\n' {
             CONSOLE_X = 16;
             CONSOLE_Y += 18;
+        } else if byte == 8 {
+            if CONSOLE_X >= 28 {
+                CONSOLE_X -= 12;
+                framebuffer::fill_rect(CONSOLE_X, CONSOLE_Y, 12, 14, CONSOLE_BG);
+            }
         } else if byte == b'\r' {
             CONSOLE_X = 16;
         } else {

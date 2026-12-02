@@ -15,6 +15,11 @@ const LOW_MEMORY_RESERVED: u64 = 0x10_0000; // first 1 MiB
 
 static mut BITMAP: [u64; BITMAP_WORDS] = [0; BITMAP_WORDS];
 static mut FREE_FRAMES: u64 = 0;
+static mut IMAGE_BYTES: u64 = 0;
+
+pub fn image_bytes() -> u64 {
+    unsafe { IMAGE_BYTES }
+}
 
 #[inline]
 unsafe fn mark_free(frame: usize) {
@@ -43,6 +48,7 @@ unsafe fn mark_used(frame: usize) {
 /// Initializes the bitmap from the memory map. `image_start..image_end` is the loaded
 /// kernel image and is never handed out.
 pub unsafe fn init(map: &MemoryMap, image_start: u64, image_end: u64) {
+    IMAGE_BYTES = image_end - image_start;
     for word in BITMAP.iter_mut() {
         *word = !0u64;
     }

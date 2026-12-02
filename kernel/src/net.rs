@@ -1,4 +1,4 @@
-﻿//! smoltcp-backed network stack over virtio-net: DHCP, DNS and plain-HTTP GET.
+//! smoltcp-backed network stack over virtio-net: DHCP, DNS and plain-HTTP GET.
 //!
 //! The stack lives in statics and is polled from syscalls; nothing here uses interrupts.
 
@@ -71,6 +71,11 @@ struct Stack {
 }
 
 static mut STACK: Option<Stack> = None;
+static mut LOCAL_IP: [u8; 4] = [0; 4];
+
+pub fn ip() -> Option<[u8; 4]> {
+    unsafe { if (*(&raw const STACK)).as_ref().map_or(false, |s| s.configured) { Some(LOCAL_IP) } else { None } }
+}
 static mut SOCKET_STORAGE: [SocketStorage<'static>; 4] = [SocketStorage::EMPTY; 4];
 static mut DNS_QUERIES: [Option<dns::DnsQuery>; 1] = [None];
 static mut TCP_RX: [u8; 32768] = [0; 32768];
@@ -116,6 +121,7 @@ impl Stack {
                 let _ = self.iface.routes_mut().add_default_ipv4_route(router);
             }
             self.sockets.get_mut::<dns::Socket>(self.dns).update_servers(&servers[..count]);
+            LOCAL_IP = address.address().octets();
             serial::write_str("net: dhcp configured ");
             print_ip(address.address().octets());
             serial::write_str("\n");

@@ -640,3 +640,20 @@ assembler rejected as an invalid character; the file is now written without a BO
 
 Not done: `fork`/`clone`/`execve` inside the child (ash cannot run pipelines or external commands),
 `/proc`, signals, `poll`, per-process address spaces (the child shares the kernel's CR3).
+
+## A live desktop
+
+The panels were painted once at boot. They now redraw from real kernel state, at most once a second
+while the shell waits for input and at every prompt (`gui::refresh_if_due`): the file manager lists `/`
+and `/bin` through `fs::list_dir`, the task manager shows the shell plus the running child, the monitor
+shows free RAM, kernel image size, store space, uptime and index size, and the network panel shows
+link, IP, MAC and mirror. Typed characters now echo to the GUI console as well as serial, backspace
+erases, and the keyboard map gained Shift and punctuation. `scripts/shell-test.ps1 -Screenshot` asks
+the QEMU monitor for a PNG so the result is captured without a window (`docs/evidence/gui-live.png`).
+
+Three bugs showed up in the first capture: `/bin` appeared twice (the overlay added a directory entry
+shadowing the base one), RAM used read 0 (the baseline was captured after the kernel's own statics),
+and uptime froze because the APIC timer only ticks in user mode while the shell sits in a syscall.
+Uptime now uses the TSC, the duplicate directory is skipped, and the monitor reports the 48 MiB kernel
+image separately from page allocations. The idle loop also does `sti; pause; cli` so timer interrupts
+are no longer starved while waiting for a key.
