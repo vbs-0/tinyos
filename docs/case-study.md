@@ -910,3 +910,17 @@ HTTP 200 - 2217 bytes\nThe World Wide Web project\nWorld Wide Web\nThe WorldWide
 
 It is deliberately small (about 250 lines, no engine, no DOM, no JS) and it is the foundation for the
 planned rendering work: images, CSS subset, and forms.
+
+## Store launches apps, browser tells the truth about HTTPS, tokenizer fixed
+
+The Software window now has a TINYOS APPS row (Terminal, Files, Editor, Browser) so the store
+launches the GUI software it ships, with the Alpine package list below it.
+
+A pasted screenshot of `https://www.google.com` failing with "dns failed" exposed two bugs: the
+browser only stripped `http://`, so the host became `https:`, and typing appended to the old URL
+(`info.cern.ch/...https://www.google.com` -> 404). Typing now starts a fresh URL and `https://`
+reports that TLS is missing instead of pretending to resolve it.
+
+`cat /nope /README` reported the missing file twice: the argument tokenizer built tokens with a
+fixed 96-byte length, so bytes left over from earlier commands were appended to paths. Tokens now
+carry their real length.
