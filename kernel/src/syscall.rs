@@ -105,6 +105,10 @@ pub extern "sysv64" fn syscall_dispatch(number: u64, arg1: u64, arg2: u64, arg3:
                 serial::write_byte(unsafe { *pointer.add(index) });
                 index += 1;
             }
+            unsafe {
+                let bytes = core::slice::from_raw_parts(pointer, length);
+                crate::gui::console_write(bytes);
+            }
             arg3
         }
         3 => unsafe { fs::close(arg1 as usize) as u64 },

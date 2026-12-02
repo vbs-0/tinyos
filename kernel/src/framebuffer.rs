@@ -22,7 +22,11 @@ pub unsafe fn init(info: GopInfo) {
     serial::write_str(" MiB\n");
 }
 
-unsafe fn fill_rect(x0: u32, y0: u32, width: u32, height: u32, color: u32) {
+pub unsafe fn info() -> Option<GopInfo> {
+    FB
+}
+
+pub unsafe fn fill_rect(x0: u32, y0: u32, width: u32, height: u32, color: u32) {
     if let Some(fb) = FB {
         let pixels = fb.base as *mut u32;
         let mut y = y0;

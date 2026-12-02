@@ -6,9 +6,11 @@ use core::panic::PanicInfo;
 
 mod apic;
 mod elf;
+mod font;
 mod framebuffer;
 mod fs;
 mod gdt;
+mod gui;
 mod interrupts;
 mod memory;
 mod paging;
@@ -38,8 +40,7 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, system_table: *mut uefi::Syste
                     gdt::init();
                     if let Some(info) = gop {
                         framebuffer::init(info);
-                        framebuffer::clear(0x0010_1420);
-                        framebuffer::test_pattern();
+                        gui::init(info);
                     }
                     interrupts::init();
                     apic::init();
