@@ -945,3 +945,23 @@ The built-in Browser had a different issue: resolving `/links/3/1` from
 `https://httpbingo.org/links/3/0` treated `https:` as the host. It now preserves the origin and
 follows the link with [HTTPS 200](evidence/browser-https-links.png). That fixes navigation, not
 JavaScript support; the built-in Browser is still a text viewer rather than a modern browser engine.
+
+## The pointer that moved six times a second
+
+After the shell began sleeping with `hlt` instead of spinning, the desktop felt dead in the emulator
+window: double-clicks on icons did nothing and the pointer jumped. A tick counter in the kernel,
+driven from a real emulator window with posted mouse messages, showed the idle loop running about
+6 times per second, a 160 ms gap between mouse polls, which swallows 80 ms clicks.
+
+The cause was the APIC timer. The emulator reports the timer's 200 MHz base clock, the kernel
+programs the divide-by-16 register, and it computed the reload value as if the counter ran at the
+undivided clock, so the "100 Hz" timer ticked at 6.25 Hz. Spinning had hidden it. The same slow clock
+made `time()`, `/proc/uptime` and poll/select timeouts run 16 times too slowly. The kernel now
+divides the reported clock by 16: 100 polls per second, 300 ticks in 3.04 s
+(`scripts/timer-test.py`, which fails on the old kernel).
+
+Two smaller faults surfaced on the way. The idle loop's PS/2 poll read the emulator's unclaimed
+ports, which float high, as 64 mouse bytes per call; at the faster timer that raised idle CPU to
+17%, and skipping it in the emulator brought it to about 2%. The Start menu was still laid out for
+six apps, so Tasks and Network were unreachable and the Tasks row was the Power off button. The
+Browser also now draws its window with a Loading status before the page download blocks the system.

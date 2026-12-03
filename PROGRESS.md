@@ -78,4 +78,6 @@ Boots under QEMU and drives the shell over a socket serial, then boots under the
 repeats the package, exec, pipeline, script and builtin checks. Everything must pass.
 - **Interactive browser test**: `python scripts/w3m-test.py release/disk.img` follows a local
   HTTP link in w3m, quits, and checks Up/Down command history. It uses a copy of the disk.
+- **Timer test**: `python scripts/timer-test.py release/disk.img` fails if the guest's 100 Hz timer
+  runs slow; a slow timer made the pointer lag and swallowed short clicks.
 - **Browser chrome**: Back (eight-page history) and Reload buttons, status in the footer; verified with `docs/evidence/browser-back.png`.

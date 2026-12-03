@@ -94,7 +94,9 @@ pub unsafe fn start(hz: u32) {
 
     let remaining = read(0x390);
     let elapsed = 0xFFFF_FFFFu32.wrapping_sub(remaining) as u64;
-    let ticks_per_second = if FREQUENCY_OVERRIDE != 0 { FREQUENCY_OVERRIDE } else { elapsed * 20 }; // measured over 50 ms
+    // The counter runs at the base clock divided by the 16 programmed in init(); the emulator
+    // reports the undivided clock, while the PIT measurement above already includes the divider.
+    let ticks_per_second = if FREQUENCY_OVERRIDE != 0 { FREQUENCY_OVERRIDE / 16 } else { elapsed * 20 }; // measured over 50 ms
     let initial = (ticks_per_second / hz as u64) as u32;
 
     serial::write_str("apic: ");

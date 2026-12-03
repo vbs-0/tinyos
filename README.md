@@ -92,6 +92,8 @@ the TinyOS emulator and repeats the core flow. Everything must pass.
 
 With the emulator and kernel built, `python scripts/w3m-test.py release/disk.img` checks
 interactive link navigation, clean exit and shell history on a copy of a disk with w3m installed.
+`python scripts/timer-test.py release/disk.img` checks that the guest timer, which drives mouse
+polling while the shell is idle, ticks at 100 Hz.
 
 ## Layout
 

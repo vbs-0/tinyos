@@ -1380,7 +1380,17 @@ unsafe fn browse_status(args: core::fmt::Arguments) {
     BROWSE_STATUS_LEN = n;
 }
 
+static mut LOAD_PENDING: bool = false;
+
+/// Queues a page load. Fetching blocks the whole system while the page downloads, so it runs
+/// after the next frame is drawn: the window and a "Loading" status appear immediately.
 unsafe fn browser_load() {
+    LOAD_PENDING = true;
+    browse_status(format_args!("Loading..."));
+    DIRTY = true;
+}
+
+unsafe fn browser_fetch() {
     if URL_LEN > 0 && PAGE_HISTORY_COUNT < 8 {
         let slot = PAGE_HISTORY_COUNT;
         core::ptr::copy_nonoverlapping((&raw const URL) as *const u8, (&raw mut PAGE_HISTORY as *mut u8).add(slot * 96), URL_LEN);
@@ -2315,7 +2325,7 @@ unsafe fn draw_scene() {
             draw_icon_small(*app, 18, y + 6);
             say(48, y + 8, TEXT, format_args!("{}", app_name(*app)));
         }
-        let y = y0 + 6 + 6 * 34;
+        let y = y0 + 6 + APPS.len() as i32 * 34;
         rect(10, y - 2, 202, 1, 0x0030_3A4D);
         if hover(10, y, 202, 32) {
             rect(10, y, 202, 32, RED);
@@ -2360,9 +2370,9 @@ unsafe fn on_press(double: bool) {
         let y0 = SH - BAR - h;
         if inside(x, y, 6, y0, 210, h) {
             let item = (y - y0 - 6) / 34;
-            if (0..6).contains(&item) {
+            if (0..APPS.len() as i32).contains(&item) {
                 open_app(APPS[item as usize]);
-            } else if item == 6 && pv::present() {
+            } else if item == APPS.len() as i32 && pv::present() {
                 pv::call(pv::OP_POWEROFF, 0, 0, 0, 0);
             }
         }
@@ -2689,5 +2699,9 @@ pub unsafe fn tick(force: bool) {
         draw_cursor();
         SHOWN_X = MX;
         SHOWN_Y = MY;
+    }
+    if LOAD_PENDING && !DIRTY {
+        LOAD_PENDING = false;
+        browser_fetch();
     }
 }

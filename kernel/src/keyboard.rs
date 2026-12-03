@@ -238,6 +238,11 @@ unsafe fn mouse_byte(byte: u8) {
 
 /// Drains the i8042 output buffer. Interrupts stay masked; this is pure polling.
 pub unsafe fn poll_ps2() {
+    // The emulator has no i8042: its unclaimed ports read back 0xFF, which would look like 64
+    // mouse bytes per call and cost 128 VM exits every time the idle loop polls.
+    if crate::pv::present() {
+        return;
+    }
     let mut guard = 0;
     while guard < 64 {
         let status = inb(0x64);
