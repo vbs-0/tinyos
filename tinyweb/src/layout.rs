@@ -6,12 +6,13 @@ use crate::style::{Align, Display, Length, LineHeight, ListStyle, Style, Transfo
 use crate::text::{Face, FontBook};
 use crate::Resources;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 pub enum Item {
     Rect { x: i32, y: i32, w: i32, h: i32, color: u32 },
-    Text { x: i32, y: i32, text: String, size: i32, color: u32, bold: bool, italic: bool, mono: bool, underline: bool, strike: bool },
+    Text { x: i32, y: i32, text: Rc<str>, size: i32, color: u32, bold: bool, italic: bool, mono: bool, underline: bool, strike: bool },
     Image { x: i32, y: i32, w: i32, h: i32, src: String, alt: String },
 }
 
@@ -63,11 +64,11 @@ fn line_height(style: &Style) -> i32 {
 }
 
 enum Kind {
-    Word(String),
+    Word(Rc<str>),
     Space,
     Break,
     Image { src: String, alt: String },
-    Control { label: String, placeholder: bool, check: Option<bool> },
+    Control { label: Rc<str>, placeholder: bool, check: Option<bool> },
     /// Empty space from the margin, border and padding at the edge of an inline element.
     Pad,
 }
@@ -305,7 +306,7 @@ impl<'a> Cx<'a> {
                 });
                 let label = format!("{}.", start + index as i32);
                 let w = self.measure(&label, node);
-                self.items.push(Item::Text { x: content_x - w - cell_width(size) / 2, y: top + (lh - size) / 2, text: label, size, color, bold: false, italic: false, mono: false, underline: false, strike: false });
+                self.items.push(Item::Text { x: content_x - w - cell_width(size) / 2, y: top + (lh - size) / 2, text: Rc::from(label.as_str()), size, color, bold: false, italic: false, mono: false, underline: false, strike: false });
             }
             style => {
                 let dot = (size / 3).max(3);
@@ -463,7 +464,7 @@ impl<'a> Cx<'a> {
             let inner = if chars > 0 { chars * cell_width(size) } else { self.measure(&label, id) };
             (inner + pad[1] + pad[3] + border[1] + border[3], rows * line_height(style) + pad[0] + pad[2] + border[0] + border[2])
         };
-        atoms.push(Atom { kind: Kind::Control { label, placeholder, check }, w, h, lh: h, node: id, link });
+        atoms.push(Atom { kind: Kind::Control { label: Rc::from(label.as_str()), placeholder, check }, w, h, lh: h, node: id, link });
     }
 
     fn text_atoms(&self, text: &str, node: NodeId, link: Option<usize>, atoms: &mut Vec<Atom>) {
@@ -492,8 +493,9 @@ impl<'a> Cx<'a> {
                 first = false;
                 let line = line.replace('\t', "    ").replace('\r', "");
                 if !line.is_empty() {
-                    let w = measure(&transform(&line));
-                    atoms.push(Atom { kind: Kind::Word(transform(&line)), w, h: size, lh, node, link });
+                    let t: Rc<str> = Rc::from(transform(&line));
+                    let w = measure(&t);
+                    atoms.push(Atom { kind: Kind::Word(t), w, h: size, lh, node, link });
                 }
             }
             return;
@@ -504,7 +506,7 @@ impl<'a> Cx<'a> {
         for c in text.chars() {
             if spaced(c) {
                 if !word.is_empty() {
-                    let t = transform(&word);
+                    let t: Rc<str> = Rc::from(transform(&word));
                     let w = measure(&t);
                     push(Kind::Word(t), w);
                     word.clear();
@@ -520,7 +522,7 @@ impl<'a> Cx<'a> {
             }
         }
         if !word.is_empty() {
-            let t = transform(&word);
+            let t: Rc<str> = Rc::from(transform(&word));
             let w = measure(&t);
             push(Kind::Word(t), w);
         }
@@ -612,7 +614,7 @@ impl<'a> Cx<'a> {
                         if style.background >> 24 != 0 && style.display == Display::Inline {
                             self.items.push(Item::Rect { x: cursor, y: ty, w: atom.w, h: size, color: style.background });
                         }
-                        self.items.push(Item::Text { x: cursor, y: ty, text: text.clone(), size, color: style.color, bold: style.bold, italic: style.italic, mono: style.mono, underline: style.underline, strike: style.strike });
+                        self.items.push(Item::Text { x: cursor, y: ty, text: Rc::clone(text), size, color: style.color, bold: style.bold, italic: style.italic, mono: style.mono, underline: style.underline, strike: style.strike });
                     }
                     Kind::Space => {
                         if style.background >> 24 != 0 && style.display == Display::Inline {
@@ -638,7 +640,7 @@ impl<'a> Cx<'a> {
                             }
                         } else if !label.is_empty() {
                             let color = if *placeholder { 0xff75_7575 } else { style.color };
-                            self.items.push(Item::Text { x: cursor + border[3] + pad[3], y: cy + border[0] + pad[0] + (line_height(style) - size) / 2, text: label.clone(), size, color, bold: style.bold, italic: false, mono: style.mono, underline: false, strike: false });
+                            self.items.push(Item::Text { x: cursor + border[3] + pad[3], y: cy + border[0] + pad[0] + (line_height(style) - size) / 2, text: Rc::clone(label), size, color, bold: style.bold, italic: false, mono: style.mono, underline: false, strike: false });
                         }
                     }
                     _ => {}

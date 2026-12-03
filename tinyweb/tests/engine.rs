@@ -12,7 +12,7 @@ fn words(page: &Page) -> Vec<(i32, i32, String)> {
         .items
         .iter()
         .filter_map(|item| match item {
-            Item::Text { x, y, text, .. } => Some((*x, *y, text.clone())),
+            Item::Text { x, y, text, .. } => Some((*x, *y, text.to_string())),
             _ => None,
         })
         .collect()
