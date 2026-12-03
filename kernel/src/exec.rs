@@ -379,24 +379,49 @@ pub unsafe fn sys_mmap(address: u64, length: u64, prot: u64, flags: u64, fd: u64
     base as i64
 }
 
-/// mremap(old_address, old_size, new_size, flags): growing moves the range to the mmap
-/// area and copies it, shrinking keeps it in place. musl uses this for large reallocs.
-pub unsafe fn sys_mremap(old_address: u64, old_size: u64, new_size: u64, _flags: u64) -> i64 {
-    if old_address < MMAP_BASE || old_address >= STACK_TOP || old_address & 0xFFF != 0 {
+unsafe fn page_present(address: u64) -> bool {
+    paging::leaf_pte(address).map_or(false, |entry| *entry & 1 != 0)
+}
+
+/// mremap(old_address, old_size, new_size, flags) with Linux semantics: the old range must
+/// be mapped (EFAULT otherwise); growing succeeds in place only when the following pages
+/// are free (ENOMEM otherwise) unless MREMAP_MAYMOVE, in which case it moves. musl probes
+/// the stack size by relying on exactly these errors.
+pub unsafe fn sys_mremap(old_address: u64, old_size: u64, new_size: u64, flags: u64) -> i64 {
+    if old_address & 0xFFF != 0 || old_size == 0 || new_size == 0 {
         return -22;
     }
-    if new_size <= old_size {
+    if !page_present(old_address) {
+        return -14;
+    }
+    let old_pages = (old_size + 0xFFF) / 4096;
+    let new_pages = (new_size + 0xFFF) / 4096;
+    if new_pages <= old_pages {
         return old_address as i64;
     }
-    let size = (new_size + 0xFFF) & !0xFFF;
+    let mut page = old_pages;
+    let mut free_after = true;
+    while page < new_pages {
+        if page_present(old_address + page * 4096) {
+            free_after = false;
+            break;
+        }
+        page += 1;
+    }
+    if free_after && old_address >= MMAP_BASE && old_address + new_pages * 4096 <= STACK_TOP {
+        return if map_range(old_address + old_pages * 4096, (new_pages - old_pages) * 4096, true, false) { old_address as i64 } else { -12 };
+    }
+    if flags & 1 == 0 || old_address < MMAP_BASE || old_address >= STACK_TOP {
+        return -12;
+    }
+    let size = new_pages * 4096;
     let base = MMAP_NEXT;
     MMAP_NEXT += size;
     if !map_range(base, size, true, false) {
         return -12;
     }
-    let count = (old_size as usize).min(size as usize);
-    core::ptr::copy_nonoverlapping(old_address as *const u8, base as *mut u8, count);
-    paging::unmap_free(old_address, (old_size + 0xFFF) / 4096);
+    core::ptr::copy_nonoverlapping(old_address as *const u8, base as *mut u8, (old_pages * 4096) as usize);
+    paging::unmap_free(old_address, old_pages);
     base as i64
 }
 

@@ -104,8 +104,9 @@ unsafe fn do_write(pointer: *const u8, length: usize) -> usize {
     length
 }
 
-unsafe fn fill_stat(buffer: *mut u8, mode: u32, size: u64) {
+unsafe fn fill_stat(buffer: *mut u8, mode: u32, size: u64, ino: u64) {
     core::ptr::write_bytes(buffer, 0, 144);
+    core::ptr::write_unaligned(buffer.add(8) as *mut u64, ino);
     core::ptr::write_unaligned(buffer.add(16) as *mut u64, 1);
     core::ptr::write_unaligned(buffer.add(24) as *mut u32, mode);
     core::ptr::write_unaligned(buffer.add(48) as *mut u64, size);
@@ -273,28 +274,60 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
             if number == 262 && core::ptr::read_volatile(pointer as *const u8) == 0 {
                 return match fs::stat_fd(arg1 as usize) {
                     Some((mode, size)) => {
-                        fill_stat(buffer as *mut u8, mode, size);
+                        fill_stat(buffer as *mut u8, mode, size, fs::ino_of_fd(arg1 as usize));
                         0
                     }
                     None => (-9i64) as u64,
                 };
             }
-            match read_path(pointer as *const u8).and_then(|path| fs::stat_path(path)) {
-                Some((mode, size)) => {
-                    fill_stat(buffer as *mut u8, mode, size);
+            match read_path(pointer as *const u8).and_then(|path| fs::stat_path(path).map(|stat| (stat, fs::ino_of_path(path)))) {
+                Some(((mode, size), ino)) => {
+                    fill_stat(buffer as *mut u8, mode, size, ino);
                     0
                 }
                 None => (-2i64) as u64,
             }
         }
-        5 => match fs::stat_fd(arg1 as usize) {
-            Some((mode, size)) => {
-                fill_stat(arg2 as *mut u8, mode, size);
-                0
+        5 => {
+            if arg1 as usize >= 3 {
+                serial::write_str("fstat fd=");
+                serial::write_dec(arg1);
+                match fs::stat_fd(arg1 as usize) {
+                    Some((mode, size)) => {
+                        serial::write_str(" mode=");
+                        serial::write_hex(mode as u64);
+                        serial::write_str(" size=");
+                        serial::write_dec(size);
+                    }
+                    None => serial::write_str(" none"),
+                }
+                serial::write_str(" done");
+                serial::write_str("|");
             }
-            None => (-9i64) as u64,
-        },
-        8 => fs::lseek(arg1 as usize, arg2 as i64, arg3) as u64,
+            match fs::stat_fd(arg1 as usize) {
+                Some((mode, size)) => {
+                    fill_stat(arg2 as *mut u8, mode, size, fs::ino_of_fd(arg1 as usize));
+                    0
+                }
+                None => (-9i64) as u64,
+            }
+        }
+        8 => {
+            let result = fs::lseek(arg1 as usize, arg2 as i64, arg3);
+            if arg1 as usize >= 3 {
+                serial::write_str("lseek fd=");
+                serial::write_dec(arg1);
+                serial::write_str(" off=");
+                serial::write_dec(arg2 as u64);
+                serial::write_str(" whence=");
+                serial::write_dec(arg3);
+                serial::write_str(" => ");
+                serial::write_dec(result as u64);
+                serial::write_str("
+");
+            }
+            result as u64
+        }
         9 => crate::exec::sys_mmap(arg1, arg2, arg3, arg4, arg5, crate::syscall::syscall_arg6) as u64,
         10 | 13 | 14 | 131 | 273 | 24 => 0,
         11 => crate::exec::sys_munmap(arg1, arg2) as u64,

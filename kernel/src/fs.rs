@@ -596,6 +596,22 @@ pub unsafe fn stat_path(path: &str) -> Option<(u32, u64)> {
     Some(if is_dir { (0o040755, 0) } else { (0o100755, data_of(kind, index).len() as u64) })
 }
 
+/// A stable, unique inode number per file: musl's loader compares (dev, ino) to decide
+/// whether a library is already loaded, so every file must report a different one.
+pub unsafe fn ino_of_fd(fd: usize) -> u64 {
+    if fd < 3 || fd >= FDS.len() || !FDS[fd].used {
+        return 1;
+    }
+    ((FDS[fd].kind as u64 + 1) << 32) | (FDS[fd].index as u64 + 16)
+}
+
+pub unsafe fn ino_of_path(path: &str) -> u64 {
+    match resolve(path) {
+        Some((kind, index, _)) => ((kind as u64 + 1) << 32) | (index as u64 + 16),
+        None => 1,
+    }
+}
+
 pub unsafe fn stat_fd(fd: usize) -> Option<(u32, u64)> {
     if fd < 3 {
         return Some((0o020620, 0));
