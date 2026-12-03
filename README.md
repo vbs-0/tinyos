@@ -2,7 +2,8 @@
 
 A from-scratch x86_64 operating system and its own tiny Windows emulator, written in Rust and
 a little assembly. It boots to a desktop, downloads real Alpine Linux packages, verifies them,
-and runs the programs inside them. The whole system, emulator included, is a 0.25 MB zip.
+and runs the programs inside them. The OS itself (kernel, desktop and shell) is about 1 MB; the emulator adds 0.5 MB. Software
+you install from the store lives on the disk image.
 
 ![TinyOS desktop: editor, files, software, monitor](docs/evidence/editor.png)
 
@@ -89,16 +90,19 @@ release/   tinyos.zip (kernel, emu.exe, disk image, launchers)
   runs scripts through our own shell, but ash itself cannot spawn external commands.
 - One address space shared with the kernel (programs live in a separate virtual range, but there
   is no per-process page table or scheduler yet).
-- Network is plain HTTP. No TLS, and package signatures (RSA) are not verified; only the
-  SHA-1 from the index is checked, and the index itself arrives over HTTP.
+- Package signatures (RSA) are not verified; only the SHA-1 from the index is checked, and the
+  index itself arrives over HTTP. The built-in browser reaches HTTPS sites through the
+  emulator (the Windows host does the TLS); on QEMU or real hardware it cannot. Programs that
+  bring their own TLS, such as w3m with OpenSSL, verify certificates themselves and work anywhere.
 - The Editor opens from the start menu, and double-clicking a file in Files opens it there.
 - The emulator supports one vCPU with keyboard and mouse. Under QEMU the keyboard works but the
   PS/2 mouse delivers no packets, so the desktop there is keyboard-only.
-- Interactive `nano` is blocked: ncurses refuses the terminal even though the xterm terminfo entry
-  (4,156 bytes) is present and `TERM`/`TERMINFO` reach the program.
-- Memory: the kernel image reserves ~57 MiB of static buffers (download, index, scratch, store,
-  replay, back buffer). The desktop plus several programs fit well under the 1 GiB goal, but the
-  image is not yet the minimal size it could be.
+- Full-screen terminal programs (`nano`, w3m without `-dump`) start but the terminal does not
+  yet understand enough escape sequences to draw them; `w3m -dump URL` works.
+- Memory: the kernel image is about 6 MB. Download, extraction and index buffers are leased
+  from the frame allocator only while a download or install needs them, and the package store
+  grows in 8 MB chunks. With python3 and w3m installed the monitor shows about 54 MB in use.
+  Programs still share one address space (see above).
 
 The plan for the browser, store, plug and play, dual boot and mobile: `docs/designs/0005-roadmap.md`.
 Details, evidence and the failures that shaped each step: `docs/case-study.md`,

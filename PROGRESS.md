@@ -33,8 +33,11 @@ including every failure and its fix, lives in `docs/case-study.md`.
 - **Files**: `/proc`, `sysinfo`, persistent `/notes.txt` and `/docs`, base files read-only.
 - **Desktop**: 8 apps — Terminal, Files, Editor, Browser, Software, Monitor, Tasks, Network — with
   pointer, dragging, maximize/restore, taskbar and start menu. Files opens files in the Editor.
-- **Browser**: fetches over **HTTP**, strips HTML, wraps and scrolls text, links with Tab/Enter;
-  renders `info.cern.ch` (HTTP 200, 2,217 bytes). HTTPS is not supported yet and says so.
+- **Browser**: HTTP, and HTTPS through the emulator's host TLS; strips HTML, wraps and scrolls
+  text, clickable links, Back and Reload. Text only: no JavaScript, CSS or images.
+- **Sockets and w3m**: a Linux socket layer (TCP, poll/select, a local DNS answerer) lets
+  `w3m -dump https://...` run with OpenSSL verifying certificates in userspace.
+- **Terminal**: Ctrl+V pastes the Windows clipboard; idle CPU is about 2% of a core.
 - **Store**: the Software app searches both repos, installs with dependencies, verifies SHA-1,
   persists, and gives installed packages a **Run** button that launches them in a terminal.
 - **Plug and play**: PCI enumeration feeds a device list in Monitor.
@@ -44,17 +47,18 @@ including every failure and its fix, lives in `docs/case-study.md`.
 
 ## Open items
 
-- **HTTPS is not implemented**: the browser only speaks plain HTTP. A URL typed with `https://` is
-  reported as unsupported instead of being attempted.
+- **Built-in browser HTTPS needs the emulator** (host TLS); on real hardware only programs with
+  their own TLS (w3m) can reach HTTPS sites.
+- Terminal escape sequences are incomplete, so full-screen programs do not draw; no up-arrow
+  command history in the shell.
 - No `fork`/`execve` inside programs: `sh <file>` runs scripts through our shell, but ash cannot
   spawn external commands.
 - One shared address space; no per-process page tables or scheduler.
-- No TLS, no RSA signature verification (index SHA-1 only).
-- Interactive `nano` blocked: ncurses rejects the terminal although the xterm terminfo entry is
-  present and `TERM`/`TERMINFO` reach the program.
+- No RSA signature verification (index SHA-1 only).
 - QEMU: keyboard works, PS/2 mouse delivers nothing; the emulator has both.
-- ~254 MB of static kernel buffers (64 MB download, 64 MB scratch, 96 MB store arena, 16 MB
-  replay records, 8 MB index, back buffer). 768 MB RAM is required; the emulator provides it.
+- Kernel image is ~6 MB. Large buffers (64 MB download, 64 MB extraction, 8 MB index, 16 MB
+  replay) are leased only while used and the 96 MB package store grows in 8 MB chunks; peak
+  use during an install is about 150 MB above idle. The emulator still provides 768 MB.
 
 ## Next
 
