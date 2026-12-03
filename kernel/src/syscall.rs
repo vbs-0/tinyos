@@ -120,8 +120,12 @@ static mut WALL_BASE: u64 = 0;
 /// Without a host clock the guest reports a fixed recent date rather than 1970.
 unsafe fn wall_base() -> u64 {
     if WALL_BASE == 0 {
-        let now = if crate::pv::present() { crate::pv::call(crate::pv::OP_TIME, 0, 0, 0, 0) } else { 0 };
-        WALL_BASE = if now > 0 { (now as u64).saturating_sub(crate::apic::ticks() / 100) } else { 1_790_000_000 };
+        let host = if crate::pv::present() { crate::pv::call(crate::pv::OP_TIME, 0, 0, 0, 0) } else { 0 };
+        let now = if host > 0 { Some(host as u64) } else { crate::rtc::unix_time() };
+        WALL_BASE = match now {
+            Some(now) => now.saturating_sub(crate::apic::ticks() / 100),
+            None => 1_796_256_000,
+        };
     }
     WALL_BASE
 }
@@ -232,7 +236,9 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
                             }
                         }
                         None => {
-                            asm!("sti", "nop", "pause", "cli", options(nomem, nostack));
+                            // Sleep until the next interrupt (timer at 100 Hz, keyboard) instead of
+                            // spinning, so an idle desktop does not burn a whole CPU core.
+                            asm!("sti", "hlt", "cli", options(nomem, nostack));
                             crate::desktop::tick(false);
                         }
                     }

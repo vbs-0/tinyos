@@ -28,6 +28,7 @@ mod pv;
 mod exec;
 mod net;
 mod sock;
+mod rtc;
 mod virtio_net;
 
 /// UEFI application entry point. OVMF (QEMU) or real firmware loads this PE
