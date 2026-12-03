@@ -351,7 +351,20 @@ pub unsafe fn sys_mmap(address: u64, length: u64, prot: u64, flags: u64, fd: u64
         MMAP_NEXT += size;
         base
     };
-    if !map_range(base, size, true, prot & 4 != 0) {
+    let mapped = map_range(base, size, true, prot & 4 != 0);
+    serial::write_str("mmap addr=");
+    serial::write_hex(address);
+    serial::write_str(" flags=");
+    serial::write_hex(flags);
+    serial::write_str(" size=");
+    serial::write_dec(size);
+    serial::write_str(" base=");
+    serial::write_hex(base);
+    serial::write_str(" ok=");
+    serial::write_dec(mapped as u64);
+    serial::write_str("
+");
+    if !mapped {
         return -12;
     }
     if flags & 0x20 == 0 {

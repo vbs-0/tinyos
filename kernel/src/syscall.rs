@@ -252,7 +252,18 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
         2 | 257 => {
             let pointer = if number == 2 { arg1 } else { arg2 };
             match read_path(pointer as *const u8) {
-                Some(path) => fs::open(path) as u64,
+                Some(path) => {
+                    let fd = fs::open(path);
+                    if path.contains(".so") {
+                        serial::write_str("open ");
+                        serial::write_str(path);
+                        serial::write_str(" fd=");
+                        serial::write_dec(fd as u64);
+                        serial::write_str("
+");
+                    }
+                    fd as u64
+                }
                 None => (-2i64) as u64,
             }
         }
