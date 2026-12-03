@@ -6,6 +6,7 @@
 //! by shearing, small-caps and font families beyond monospace are out of scope for now.
 
 use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
@@ -30,7 +31,7 @@ impl Face {
 }
 
 struct CachedGlyph {
-    bitmap: Vec<u8>,
+    bitmap: Rc<[u8]>,
     xmin: i32,
     ymin: i32,
     width: usize,
@@ -120,8 +121,8 @@ impl FontBook {
     /// The rasterised glyph for `(c, size, face)`, cached: `(xmin, ymin, width, height, bitmap,
     /// advance)`. The bitmap rows run top to bottom, one coverage byte per pixel, and belong at
     /// pen position `(x + xmin, baseline_y + ymin - height)` per fontdue's convention. The clone
-    /// out of the cache is cheap next to rasterising; sharing is a later optimization.
-    pub fn rasterize_glyph(&self, c: char, size: i32, face: Face) -> Option<(i32, i32, usize, usize, Vec<u8>, f32)> {
+    /// out of the cache is a reference-count bump, not a copy, so repainting is allocation-free.
+    pub fn rasterize_glyph(&self, c: char, size: i32, face: Face) -> Option<(i32, i32, usize, usize, Rc<[u8]>, f32)> {
         let font = self.font(face)?;
         let key = (c as u32, size as u16, face as u8);
         {
@@ -130,12 +131,13 @@ impl FontBook {
             if let Some(g) = cache.get(&key) {
                 self.hits.set(self.hits.get() + 1);
                 let advance = font.metrics(c, size as f32).advance_width;
-                return Some((g.xmin, g.ymin, g.width, g.height, g.bitmap.clone(), advance));
+                return Some((g.xmin, g.ymin, g.width, g.height, Rc::clone(&g.bitmap), advance));
             }
         }
         let (metrics, bitmap) = font.rasterize(c, size as f32);
         let advance = metrics.advance_width;
-        let result = (metrics.xmin, metrics.ymin, metrics.width, metrics.height, bitmap.clone(), advance);
+        let bitmap: Rc<[u8]> = Rc::from(bitmap);
+        let result = (metrics.xmin, metrics.ymin, metrics.width, metrics.height, Rc::clone(&bitmap), advance);
         let mut cache = self.cache.borrow_mut();
         if cache.len() >= MAX_GLYPH_CACHE {
             cache.clear();
