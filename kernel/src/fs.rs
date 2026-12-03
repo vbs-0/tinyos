@@ -250,7 +250,7 @@ pub unsafe fn for_each_all(mut visit: impl FnMut(&str, &[u8], bool, bool, &str))
     let mut slot = 0usize;
     while slot < OVERLAY_SLOTS {
         let entry = OVERLAY[slot];
-        if entry.used && !entry.owner.is_empty() {
+        if entry.used && (!entry.owner.is_empty() || entry.is_dir) {
             visit(entry.path, entry.data, entry.is_dir, entry.link, entry.owner);
         }
         slot += 1;

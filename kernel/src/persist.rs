@@ -229,21 +229,19 @@ pub unsafe fn save_owner(owner: &str) -> bool {
         return false;
     }
     let mut saved = 0usize;
-    crate::fs::for_each_owned(owner, |path, data, is_dir, is_link| {
+    crate::fs::for_each_all(|path, data, is_dir, is_link, entry_owner| {
+        // Package-owned entries plus the ownerless directories they live in: without the
+        // directories, replayed packages have files but no resolvable parent paths.
+        if entry_owner != owner && !(is_dir && entry_owner.is_empty()) {
+            return;
+        }
         let ok = if is_link {
-            record(OP_LINK, path, owner, data)
+            record(OP_LINK, path, entry_owner, data)
         } else if is_dir {
-            record(OP_DIR, path, owner, b"")
+            record(OP_DIR, path, entry_owner, b"")
         } else {
-            record(OP_FILE, path, owner, data)
+            record(OP_FILE, path, entry_owner, data)
         };
-        serial::write_str("persist: record ");
-        serial::write_str(path);
-        serial::write_str(" ok=");
-        serial::write_dec(ok as u64);
-        serial::write_str(" used=");
-        serial::write_dec(USED);
-        serial::write_str("\n");
         if ok {
             saved += 1;
         }
