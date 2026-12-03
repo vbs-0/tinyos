@@ -1612,6 +1612,13 @@ unsafe fn draw_window(index: usize, top: bool) {
         App::Editor => draw_editor(cx, cy, cw, ch, top),
         App::Browser => draw_browser(cx, cy, cw, ch, top),
     }
+    if !w.max {
+        // resize grip: three stair-stepped notches in the bottom-right corner
+        let grip = if hover(w.x + w.w - 14, w.y + w.h - 14, 14, 14) { TEXT } else { 0x0050_5C72 };
+        rect(w.x + w.w - 4, w.y + w.h - 11, 2, 9, grip);
+        rect(w.x + w.w - 8, w.y + w.h - 7, 2, 5, grip);
+        rect(w.x + w.w - 12, w.y + w.h - 3, 2, 1, grip);
+    }
 }
 
 unsafe fn draw_icon(app: App, x: i32, y: i32) {
@@ -1674,6 +1681,7 @@ const ICON_STEP: i32 = 96;
 static mut ICON_POS: [(i32, i32); 8] = [(0, 0); 8];
 static mut ICON_POS_SET: bool = false;
 static mut ICON_DRAG: Option<(usize, i32, i32)> = None;
+static mut RESIZE: Option<usize> = None;
 
 unsafe fn icon_pos(index: usize) -> (i32, i32) {
     if !ICON_POS_SET {
@@ -1830,6 +1838,8 @@ unsafe fn on_press(double: bool) {
             toggle_max(index);
         } else if inside(x, y, w.x + w.w - 58, w.y + 4, 24, 20) {
             WINS[index].min = true;
+        } else if !w.max && inside(x, y, w.x + w.w - 14, w.y + w.h - 14, 14, 14) {
+            RESIZE = Some(index);
         } else if y < w.y + TITLE {
             DRAG = Some((index, x - w.x, y - w.y));
         } else {
@@ -1891,6 +1901,12 @@ unsafe fn poll_mouse() {
             ICON_POS[icon].1 = (y - dy).clamp(0, SH - BAR - 84);
             DIRTY = true;
         }
+        if let Some(index) = RESIZE {
+            let w = WINS[index];
+            WINS[index].w = (x - w.x).clamp(240, SW);
+            WINS[index].h = (y - w.y).clamp(160, SH - BAR);
+            DIRTY = true;
+        }
         // Moving the pointer only blits the cursor; hover changes are picked up by the
         // periodic refresh in 	ick.
     }
@@ -1905,6 +1921,7 @@ unsafe fn poll_mouse() {
     if buttons & 1 == 0 && BUTTONS & 1 != 0 {
         DRAG = None;
         ICON_DRAG = None;
+        RESIZE = None;
         RELEASED_AT = clock;
     }
     BUTTONS = buttons;

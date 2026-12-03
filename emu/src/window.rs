@@ -123,7 +123,10 @@ unsafe fn present(hwnd: Hwnd, hdc: *mut c_void) {
         colors_used: 0,
         colors_important: 0,
     };
-    SetStretchBltMode(hdc, 4); // HALFTONE
+    // HALFTONE is expensive and only worth it when the window is actually scaled;
+    // at the native 1:1 size the fast mode is identical.
+    let scaled = client.right != FB_WIDTH as i32 || client.bottom != FB_HEIGHT as i32;
+    SetStretchBltMode(hdc, if scaled { 4 } else { 3 });
     StretchDIBits(
         hdc,
         0,
