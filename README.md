@@ -29,7 +29,21 @@ tinyos> wc -c /bin/busybox.static
 `pkg install` downloads the real `.apk` from the Alpine CDN, checks its SHA-1 against the
 repository index, extracts it, and the shell then runs its binaries as ordinary Linux programs.
 
-## A real browser engine: NetSurf
+## The Browser app: real websites in the emulator
+
+Open **Browser** and the page you see is the real thing: the emulator runs the Chrome or Edge on your
+PC in the background and shows its picture inside the TinyOS window. JavaScript, CSS, images,
+forms and sign-ins all work; the pointer, wheel and keyboard are forwarded, and the address bar
+follows links. Type an address, or words to search Google.
+
+![Google search inside the TinyOS Browser](docs/evidence/browser-google-search.png)
+
+This is a host-assisted view, like the host HTTPS offload: it exists only in the emulator, needs
+Chrome or Edge installed on the PC, and keeps its cookies in `%LOCALAPPDATA%\TinyOS\web-profile`.
+Without a host browser (or with `TINYOS_NO_WEBVIEW=1`) and on real hardware, the Browser falls back
+to its own text renderer. `python scripts/web-test.py release/disk.img` checks it end to end.
+
+## A real browser engine inside TinyOS: NetSurf
 
 The built-in Browser only shows text. For CSS, tables, images and real page layout, TinyOS runs
 Alpine's **NetSurf framebuffer** build, with a small SDL shim that draws into a TinyOS window:
@@ -42,8 +56,9 @@ netsurf-fb -f sdl -w 800 -h 560 https://example.com/
 
 The SDL 1.2 shim ships inside the kernel image (`kernel/assets/libSDL-1.2.so.0`), so there is
 nothing to download after the package install. `python scripts/setup-netsurf.py release/disk.img`
-does the install and a render check in one go. NetSurf has no JavaScript engine, so JavaScript-only sites (Google, most web apps) still do
-not work; static and server-rendered pages do.
+does the install and a render check in one go. NetSurf has no JavaScript engine, so JavaScript-only
+sites (Google, most web apps) do not work in it; static and server-rendered pages do. It is the
+in-OS engine, so it works on real hardware too.
 
 ## Browse the web
 
@@ -59,8 +74,8 @@ w3m https://example.com/
 ```
 
 Use Tab or the arrow keys to navigate, Enter to follow a link, and `q` to quit. w3m verifies
-HTTPS certificates with its own OpenSSL. Neither browser runs JavaScript; modern web apps
-that depend on it will not work. See [w3m in TinyOS](docs/evidence/w3m-interactive.png) and
+HTTPS certificates with its own OpenSSL. w3m and NetSurf run no JavaScript; use the Browser app
+in the emulator for pages that need it. See [w3m in TinyOS](docs/evidence/w3m-interactive.png) and
 [HTTPS link navigation in Browser](docs/evidence/browser-https-links.png).
 
 ## What exists

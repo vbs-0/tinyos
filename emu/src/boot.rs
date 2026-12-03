@@ -441,6 +441,37 @@ impl Devices {
                 }
                 0
             }
+            50 => {
+                // Web view: navigate to the URL in guest memory (a = address, b = length).
+                let Some(url) = self.slice(a, b as usize) else { return -14 };
+                crate::webview::navigate(&String::from_utf8_lossy(url));
+                0
+            }
+            51 => {
+                // Web view: copy the newest picture to guest memory (a = buffer, b = capacity in
+                // words, c = last frame number seen).
+                let Some(out) = self.slice(a, b as usize * 4) else { return -14 };
+                crate::webview::copy_frame(out, b as usize, c)
+            }
+            53 => {
+                // Web view: the current page address (a = buffer, b = capacity).
+                let Some(out) = self.slice(a, b as usize) else { return -14 };
+                crate::webview::copy_url(out)
+            }
+            52 => {
+                // Web view input: a = kind (0 move, 1 down, 2 up, 3 wheel, 4 key, 5 back,
+                // 6 reload, 7 resize), b = x or key or width, c = y or height | wheel << 32.
+                let (x, y, delta) = (b as u32 as i32, c as u32 as i32, (c >> 32) as u32 as i32);
+                match a {
+                    0..=3 => crate::webview::mouse(a as u32, x, y, delta),
+                    4 => crate::webview::key(b as u32),
+                    5 => crate::webview::back(),
+                    6 => crate::webview::reload(),
+                    7 => crate::webview::resize(b as usize, c as u32 as usize),
+                    _ => {}
+                }
+                0
+            }
             41 => std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|elapsed| elapsed.as_secs() as i64)

@@ -5,9 +5,14 @@ what is missing, and the first step that can be verified. Nothing here is claime
 
 ## 1. Browser
 
-**Exists:** the built-in Browser renders static HTML as text, follows links, and has Back and
-Reload. Its HTTPS uses emulator host TLS. w3m runs interactively in the Terminal and verifies
-certificates with OpenSSL inside the guest. Neither executes JavaScript.
+**Exists:** under the emulator the Browser shows the real page, rendered by the PC's Chrome or Edge
+over the DevTools protocol (JavaScript, CSS, images; input forwarded). Without it, and on real
+hardware, it renders static HTML as text with links, Back and Reload. NetSurf runs in a TinyOS
+window and w3m runs in the Terminal; neither executes JavaScript.
+
+**Gap:** the host view does not exist on real hardware. Closing it means a JavaScript engine
+(QuickJS, Duktape or mujs are small and already in Alpine) plus a DOM wired into NetSurf, or a
+larger engine port once processes, threads and isolation exist.
 
 **Next milestone:** keep the text paths small. Build per-process address spaces and scheduling
 before running a graphical browser engine on untrusted pages, then provide the graphics,

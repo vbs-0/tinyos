@@ -946,6 +946,26 @@ The built-in Browser had a different issue: resolving `/links/3/1` from
 follows the link with [HTTPS 200](evidence/browser-https-links.png). That fixes navigation, not
 JavaScript support; the built-in Browser is still a text viewer rather than a modern browser engine.
 
+## The Browser shows the real web
+
+Text rendering cannot show Google: its page is built by JavaScript, and it answers a text browser
+with "Update your browser". The emulator already lets the guest borrow the host's TLS, so it can
+borrow the host's browser too. A new thread starts the PC's Chrome or Edge headless, speaks the
+DevTools protocol over a hand-written WebSocket client, screenshots the page as a PNG and decodes it
+with `miniz_oxide`. Three paravirtual calls (navigate, frame, input) move the URL, the picture and
+the pointer and keyboard events; the kernel's Browser window draws the frame and forwards input.
+
+Three details decided whether it worked. Headless Chrome announces itself as `HeadlessChrome`, which
+made Google answer with a CAPTCHA until the user agent and its client hints were set to plain Chrome.
+Chrome refuses a DevTools HTTP request that is not HTTP/1.1 with a `Host` header and closes the
+socket silently. And headless browsers leaked: they now live in a Windows job object that dies with the
+emulator. The page is only captured while the guest is looking (a poll within three seconds), so an
+idle Browser costs nothing.
+
+Verified: Google's home page and a search render in the TinyOS window
+(`docs/evidence/browser-google-search.png`), typing and clicking reach the page, and
+`scripts/web-test.py` loads a local page whose colour only exists after JavaScript runs.
+
 ## A real browser engine in a window
 
 The built-in Browser is a text renderer, and that is all it will be: the web's presentation needs an

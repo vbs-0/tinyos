@@ -27,8 +27,10 @@ repository index, extracts it, and the shell then runs its binaries as ordinary 
 
 ## Browse the web
 
-The built-in Browser follows links in static HTML and uses host TLS for HTTPS in the Windows
-emulator. For an interactive text browser with TLS verified in the guest:
+The Browser app shows real websites: the emulator runs the Chrome or Edge on your PC in the
+background and shows its picture in the TinyOS window (JavaScript, CSS, images, sign-ins). It falls
+back to a text renderer when no Chrome or Edge is installed. For an interactive text browser with
+TLS verified in the guest:
 
 ```sh
 pkg update
@@ -36,7 +38,7 @@ pkg install w3m
 w3m https://example.com/
 ```
 
-Use Tab and Enter to follow links and `q` to return to the shell. Neither browser runs JavaScript.
+Use Tab and Enter to follow links and `q` to return to the shell. w3m runs no JavaScript.
 
 ## What exists
 

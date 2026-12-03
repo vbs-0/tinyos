@@ -35,8 +35,10 @@ including every failure and its fix, lives in `docs/case-study.md`.
   pointer, dragging, maximize/restore, taskbar and start menu. Files opens files in the Editor.
 - **NetSurf**: Alpine's netsurf-framebuffer runs in a TinyOS window through a 17 KB SDL 1.2 shim;
   CSS, tables and HTTPS pages render (`docs/evidence/netsurf-https.png`). No JavaScript.
-- **Browser**: HTTP, and HTTPS through the emulator's host TLS; strips HTML, wraps and scrolls
-  text, clickable links, Back and Reload. Text only: no JavaScript, CSS or images.
+- **Browser**: under the emulator it shows the real page, drawn by the PC's Chrome or Edge through
+  the DevTools protocol (JavaScript, CSS, images, sign-ins; pointer, wheel and keys forwarded;
+  `docs/evidence/browser-google-search.png`, `scripts/web-test.py`). Without a host browser, and on
+  real hardware, it falls back to a text renderer: HTTP/HTTPS, links, Back and Reload, no scripts.
 - **Sockets and w3m**: Linux TCP and DNS on the emulator let w3m verify HTTPS certificates in
   userspace. The full-screen browser stays open, follows links and returns to the shell on `q`.
 - **Terminal**: `/dev/tty`, canonical and raw input, arrow keys, Up/Down shell history, ANSI
@@ -52,7 +54,9 @@ including every failure and its fix, lives in `docs/case-study.md`.
 ## Open items
 
 - **Browser limits**: built-in HTTPS uses emulator host TLS; w3m's own TLS works over the
-  emulator-backed Linux sockets. Neither provides modern CSS/JavaScript browsing.
+  emulator-backed Linux sockets. w3m, NetSurf and the text fallback run no JavaScript; full modern
+  pages need the host web view, so on real hardware they are out of reach until TinyOS has its own
+  JavaScript-capable engine.
 - No `SIGWINCH` for programs already running when the window resizes. Linux `pipe` and
   `pipe2` are not implemented; the shell's staging-buffer pipelines are separate.
 - No `fork`/`execve` inside programs: `sh <file>` runs scripts through our shell, but ash cannot

@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 mod boot;
 mod shot;
+mod webview;
 mod whpx;
 mod window;
 
@@ -15,6 +16,15 @@ fn main() -> ExitCode {
         println!("       emu --whpx    probe Windows Hypervisor Platform");
         println!("       emu --boot <kernel.efi> [--disk disk.img] [--headless]");
         return ExitCode::SUCCESS;
+    }
+    if args[0] == "--webtest" && args.len() >= 3 {
+        return match webview::self_test(&args[1], &args[2]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("emu: {message}");
+                ExitCode::FAILURE
+            }
+        };
     }
     if args[0] == "--guest" {
         return match whpx::run_test_guest() {

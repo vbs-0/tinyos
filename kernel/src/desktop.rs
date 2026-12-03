@@ -1391,6 +1391,10 @@ static mut LOAD_PENDING: bool = false;
 /// Queues a page load. Fetching blocks the whole system while the page downloads, so it runs
 /// after the next frame is drawn: the window and a "Loading" status appear immediately.
 unsafe fn browser_load() {
+    if web_active() {
+        web_navigate_input();
+        return;
+    }
     LOAD_PENDING = true;
     browse_status(format_args!("Loading..."));
     DIRTY = true;
@@ -1461,17 +1465,192 @@ pub unsafe fn browser_open(url: &str) {
     open_app(App::Browser);
 }
 
+// ---------------------------------------------------------------- host web view
+// Under the emulator the Browser shows a real picture of the page, rendered by the PC's Chrome or
+// Edge (see emu/src/webview.rs): JavaScript, CSS and images all work. Without a host browser, and
+// on real hardware, the Browser keeps its own text renderer.
+
+const WEB_MAX_PIXELS: usize = 1280 * 800;
+const WEB_TOP: i32 = 40;
+static mut WEB_STATE: u8 = 0; // 0 not started, 1 active, 2 unavailable
+static mut WEB_PIXELS: u64 = 0;
+static mut WEB_SEQ: u64 = 0;
+static mut WEB_W: i32 = 0;
+static mut WEB_H: i32 = 0;
+static mut WEB_LOADING: bool = false;
+static mut WEB_FOCUS_PAGE: bool = false;
+static mut WEB_LAST_POLL: u64 = 0;
+static mut WEB_VIEW: (i32, i32) = (0, 0);
+static mut WEB_DOWN: bool = false;
+static mut WEB_PREVIOUS: u8 = 0;
+static mut WEB_LAST_MOVE: (i32, i32) = (-1, -1);
+static mut WEB_URL_FROM_HOST: bool = false;
+
+unsafe fn web_active() -> bool {
+    WEB_STATE == 1
+}
+
+/// Sets up the picture buffer the first time the Browser opens under the emulator.
+unsafe fn web_start() -> bool {
+    if WEB_STATE == 0 {
+        WEB_STATE = 2;
+        if pv::present() {
+            if let Some(address) = memory::alloc_contiguous((WEB_MAX_PIXELS * 4).div_ceil(4096)) {
+                WEB_PIXELS = address;
+                WEB_STATE = 1;
+            }
+        }
+    }
+    WEB_STATE == 1
+}
+
+fn web_append(target: &mut [u8; 384], length: &mut usize, bytes: &[u8]) {
+    for &byte in bytes {
+        if *length < target.len() {
+            target[*length] = byte;
+            *length += 1;
+        }
+    }
+}
+
+/// Turns what was typed in the address bar into a URL: an address stays one, words become a search.
+unsafe fn web_navigate_input() {
+    let input = core::slice::from_raw_parts((&raw const URL) as *const u8, URL_LEN);
+    let mut target = [0u8; 384];
+    let mut length = 0usize;
+    if ci_starts(input, b"http://") || ci_starts(input, b"https://") {
+        web_append(&mut target, &mut length, input);
+    } else if input.contains(&b' ') || !input.contains(&b'.') {
+        web_append(&mut target, &mut length, b"https://www.google.com/search?q=");
+        for &byte in input {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                web_append(&mut target, &mut length, &[byte]);
+            } else if byte == b' ' {
+                web_append(&mut target, &mut length, b"+");
+            } else {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                web_append(&mut target, &mut length, &[b'%', HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]]);
+            }
+        }
+    } else {
+        web_append(&mut target, &mut length, b"https://");
+        web_append(&mut target, &mut length, input);
+    }
+    pv::web_navigate(&target[..length]);
+    WEB_LOADING = true;
+    DIRTY = true;
+}
+
+/// Fetches the newest picture a few times a second and keeps the page viewport the size of the window.
+unsafe fn web_poll(now: u64) {
+    if !web_active() || now.wrapping_sub(WEB_LAST_POLL) < 50 * CYCLES_PER_MS {
+        return;
+    }
+    WEB_LAST_POLL = now;
+    let Some(index) = find_open(App::Browser).filter(|&i| !WINS[i].min) else { return };
+    let (_, _, cw, ch) = content(&WINS[index]);
+    let view = (cw.clamp(320, 1272), (ch - WEB_TOP).clamp(200, 728));
+    if view != WEB_VIEW {
+        WEB_VIEW = view;
+        pv::web_input(7, view.0, view.1, 0);
+    }
+    let result = pv::web_frame(WEB_PIXELS as *mut u32, WEB_MAX_PIXELS, WEB_SEQ);
+    if result < 0 {
+        WEB_STATE = 2;
+        browse_status(format_args!("No Chrome or Edge on this PC: text only"));
+        browser_load();
+    } else if result > 0 {
+        WEB_SEQ = (result >> 25) as u64;
+        WEB_LOADING = (result >> 24) & 1 != 0;
+        WEB_W = ((result >> 12) & 0xFFF) as i32;
+        WEB_H = (result & 0xFFF) as i32;
+        if WEB_FOCUS_PAGE {
+            // The address bar follows the page unless the user is editing it.
+            let mut address = [0u8; 200];
+            let length = pv::web_url(address.as_mut_ptr(), address.len()).clamp(0, 95) as usize;
+            if length > 0 {
+                (&raw mut URL as *mut u8).copy_from_nonoverlapping(address.as_ptr(), length);
+                URL_LEN = length;
+                URL_FRESH = true;
+                WEB_URL_FROM_HOST = true;
+            }
+        }
+        DIRTY = true;
+    }
+}
+
+unsafe fn draw_web(cx: i32, cy: i32, cw: i32, ch: i32) {
+    let top = cy + WEB_TOP;
+    if WEB_SEQ == 0 {
+        say(cx + 16, top + 16, MUTED, format_args!("Starting the browser on this PC..."));
+        return;
+    }
+    if WEB_LOADING {
+        say(cx + cw - 270, cy + 14, GREEN, format_args!("Loading..."));
+    }
+    let width = WEB_W.min(cw);
+    let pixels = WEB_PIXELS as *const u32;
+    for row in 0..WEB_H.min(ch - WEB_TOP) {
+        let y = top + row;
+        let x0 = cx.max(0);
+        let count = (width - (x0 - cx)).min(SW - x0);
+        if y < 0 || y >= SH || count <= 0 {
+            continue;
+        }
+        core::ptr::copy_nonoverlapping(pixels.add((row * WEB_W + (x0 - cx)) as usize), back().add((y * SW + x0) as usize), count as usize);
+    }
+}
+
+/// Forwards pointer movement, clicks and the wheel over the page to the host browser.
+unsafe fn web_pointer(buttons: u8, wheel: i8) {
+    let pressed = buttons & !WEB_PREVIOUS & 1;
+    WEB_PREVIOUS = buttons & 1;
+    let Some(index) = find_open(App::Browser).filter(|_| web_active() && WEB_SEQ > 0) else {
+        WEB_DOWN = false;
+        return;
+    };
+    let window = WINS[index];
+    let (cx, cy, _, _) = content(&window);
+    let (x, y) = (MX - cx, MY - (cy + WEB_TOP));
+    let over = !window.min && x >= 0 && y >= 0 && x < WEB_W && y < WEB_H && window_at(MX, MY) == Some(index);
+    let (x, y) = (x.clamp(0, WEB_W - 1), y.clamp(0, WEB_H - 1));
+    if (over || WEB_DOWN) && (MX, MY) != WEB_LAST_MOVE {
+        WEB_LAST_MOVE = (MX, MY);
+        pv::web_input(0, x, y, 0);
+    }
+    if pressed != 0 && over {
+        WEB_DOWN = true;
+        WEB_FOCUS_PAGE = true;
+        pv::web_input(1, x, y, 0);
+    } else if buttons & 1 == 0 && WEB_DOWN {
+        WEB_DOWN = false;
+        pv::web_input(2, x, y, 0);
+    }
+    if wheel != 0 && over {
+        pv::web_input(3, x, y, wheel as i32);
+    }
+}
+
 unsafe fn draw_browser(cx: i32, cy: i32, cw: i32, ch: i32, focused: bool) {
     rect(cx, cy, cw, ch, 0x000D_121B);
     rect(cx + 8, cy + 8, cw - 16, 24, 0x0018_2233);
     frame(cx + 8, cy + 8, cw - 16, 24, 0x0030_3A4D);
     let url = core::slice::from_raw_parts((&raw const URL) as *const u8, URL_LEN);
+    // Only the part of the address that fits left of the buttons: the start of a page's own
+    // address, the end of what is being typed.
+    let room = ((cw - 172 - 22) / 8).max(8) as usize;
+    let url = if url.len() > room && !URL_FRESH { &url[url.len() - room..] } else { &url[..url.len().min(room)] };
     text(cx + 14, cy + 12, url, TEXT);
     if focused && (uptime_ms() / 500) % 2 == 0 {
-        rect(cx + 14 + URL_LEN as i32 * 8, cy + 12, 2, 16, TEXT);
+        rect(cx + 14 + url.len() as i32 * 8, cy + 12, 2, 16, TEXT);
     }
     button(cx + cw - 172, cy + 8, 72, 24, "Back", 0x0040_4D66);
     button(cx + cw - 92, cy + 8, 76, 24, "Reload", ACCENT);
+    if web_active() {
+        rect(cx, cy + 38, cw, 1, 0x0030_3A4D);
+        draw_web(cx, cy, cw, ch);
+        return;
+    }
     let status = core::slice::from_raw_parts((&raw const BROWSE_STATUS) as *const u8, BROWSE_STATUS_LEN);
     say(cx + cw - 176, cy + ch - 18, GREEN, format_args!("{}", core::str::from_utf8_unchecked(status)));
     rect(cx, cy + 38, cw, 1, 0x0030_3A4D);
@@ -1686,6 +1865,32 @@ unsafe fn navigate_link(selected: usize) {
 }
 
 unsafe fn key_browser(byte: u8) {
+    if web_active() {
+        if byte == 0x0C {
+            // Ctrl+L: back to the address bar
+            WEB_FOCUS_PAGE = false;
+            URL_FRESH = true;
+            DIRTY = true;
+            return;
+        }
+        if WEB_FOCUS_PAGE {
+            pv::web_input(4, byte as i32, 0, 0);
+            return;
+        }
+        if byte == b'\n' || byte == b'\r' {
+            if URL_FRESH && WEB_URL_FROM_HOST {
+                // The bar still holds the page's own (possibly shortened) address: just reload it.
+                pv::web_input(6, 0, 0, 0);
+            } else {
+                web_navigate_input();
+            }
+            WEB_FOCUS_PAGE = true;
+            return;
+        }
+        if (32..=126).contains(&byte) || byte == 8 || byte == 0x7F || byte == 0x16 {
+            WEB_URL_FROM_HOST = false;
+        }
+    }
     match byte {
         b'\n' | b'\r' => {
             if LINK_COUNT > 0 && URL_FRESH {
@@ -1755,6 +1960,18 @@ unsafe fn key_browser(byte: u8) {
 
 unsafe fn click_browser(cx: i32, cy: i32, cw: i32, ch: i32) {
     let _ = (ch,);
+    if web_active() {
+        if hover(cx + cw - 172, cy + 8, 72, 24) {
+            pv::web_input(5, 0, 0, 0);
+        } else if hover(cx + cw - 92, cy + 8, 76, 24) {
+            pv::web_input(6, 0, 0, 0);
+            WEB_LOADING = true;
+        } else if hover(cx + 8, cy + 8, cw - 16, 24) {
+            WEB_FOCUS_PAGE = false;
+        }
+        DIRTY = true;
+        return;
+    }
     if hover(cx + cw - 172, cy + 8, 72, 24) && PAGE_HISTORY_COUNT > 0 {
         PAGE_HISTORY_COUNT -= 1;
         let slot = PAGE_HISTORY_COUNT;
@@ -2094,7 +2311,7 @@ unsafe fn raise(index: usize) {
 
 unsafe fn open_app(app: App) {
     if app == App::Browser && URL_LEN == 0 {
-        let url = b"info.cern.ch/hypertext/WWW/TheProject.html";
+        let url: &[u8] = if web_start() { b"https://www.google.com/" } else { b"info.cern.ch/hypertext/WWW/TheProject.html" };
         (&raw mut URL as *mut u8).copy_from_nonoverlapping(url.as_ptr(), url.len());
         URL_LEN = url.len();
         browser_load();
@@ -2541,6 +2758,7 @@ unsafe fn poll_mouse() {
         }
     }
     gfx_pointer(buttons, wheel);
+    web_pointer(buttons, wheel);
     IN_POLL = false;
 }
 
@@ -2773,6 +2991,7 @@ pub unsafe fn tick(force: bool) {
     }
     LAST_TICK = now;
     poll_mouse();
+    web_poll(now);
     if now.wrapping_sub(LAST_HOVER) > 100 * CYCLES_PER_MS {
         LAST_HOVER = now;
         // Hover feedback only needs a redraw when the pointer actually moved; a stationary
