@@ -11,7 +11,7 @@ use crate::serial;
 use crate::virtio_blk;
 
 const FS_SECTOR: u64 = 2048;
-const MAX_SECTORS: u64 = 30_000;
+const MAX_SECTORS: u64 = 500_000;
 const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"REC1");
 const SUPER_MAGIC: u32 = u32::from_le_bytes(*b"TFS1");
 
@@ -23,7 +23,7 @@ const OP_REMOVE: u32 = 4;
 static mut USED: u64 = 0;
 static mut READY: bool = false;
 static mut HEADER: [u8; 512] = [0; 512];
-static mut DATA: [u8; 4 * 1024 * 1024] = [0; 4 * 1024 * 1024];
+static mut DATA: [u8; 16 * 1024 * 1024] = [0; 16 * 1024 * 1024];
 
 unsafe fn read_sector(sector: u64, out: *mut u8) -> bool {
     if pv::present() {

@@ -24,7 +24,7 @@ $magic.CopyTo($header, 0)
 [BitConverter]::GetBytes([uint64]$elf.Length).CopyTo($header, 16)
 
 $sectors = [math]::Ceiling($elf.Length / 512)
-$total = 16MB
+$total = 256MB
 $disk = [byte[]]::new($total)
 $header.CopyTo($disk, 0)
 $elf.CopyTo($disk, 512)

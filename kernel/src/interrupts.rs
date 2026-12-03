@@ -141,6 +141,11 @@ pub extern "sysv64" fn isr_dispatch(frame: *mut u64) {
             at += 1;
         }
         serial::write_str("\n");
+        let cr2: u64;
+        unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags)) };
+        serial::write_str("kernel fault cr2=");
+        serial::write_hex(cr2);
+        serial::write_str("\n");
     }
     serial::write_str("exception ");
     serial::write_dec(vector);

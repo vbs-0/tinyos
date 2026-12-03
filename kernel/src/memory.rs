@@ -11,7 +11,7 @@ const PAGE_SIZE: u64 = 4096;
 const MAX_FRAMES: usize = 1 << 20; // 4 GiB
 const BITMAP_WORDS: usize = MAX_FRAMES / 64;
 const EFI_CONVENTIONAL_MEMORY: u32 = 7;
-const LOW_MEMORY_RESERVED: u64 = 0x10_0000; // first 1 MiB
+const LOW_MEMORY_RESERVED: u64 = 0x100_0000; // first 16 MiB - user mappings low in memory must never collide with identity-mapped frame access
 
 static mut BITMAP: [u64; BITMAP_WORDS] = [0; BITMAP_WORDS];
 static mut FREE_FRAMES: u64 = 0;

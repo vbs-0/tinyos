@@ -141,6 +141,8 @@ unsafe fn map_image(elf: &[u8], base: u64) -> Result<(u64, u64, u64, u64), i64> 
         index += 1;
     }
     paging::flush();
+    serial::write_str("exec: image mapped
+");
     Ok((entry + base, phdr_vaddr, phnum as u64, (highest - base) / 4096))
 }
 
@@ -177,6 +179,8 @@ unsafe fn load(elf: &[u8]) -> Result<Loaded, i64> {
                     return Err(-2);
                 }
             };
+            serial::write_str("exec: mapping loader
+");
             let (loader_entry, _, _, loader_pages) = map_image(loader, INTERP_BASE)?;
             interp = INTERP_BASE;
             interp_pages = loader_pages;
@@ -184,6 +188,8 @@ unsafe fn load(elf: &[u8]) -> Result<Loaded, i64> {
         }
     }
 
+    serial::write_str("exec: load complete
+");
     Ok(Loaded { entry: final_entry, main_entry: entry, phdr, phnum, pages, interp, interp_pages })
 }
 
@@ -198,6 +204,8 @@ unsafe fn build_stack(loaded: &Loaded, args: &[&[u8]]) -> Result<u64, i64> {
     if !map_range(STACK_TOP - STACK_PAGES * 4096, STACK_PAGES * 4096, true, false) {
         return Err(-12);
     }
+    serial::write_str("exec: stack mapped
+");
     let mut sp = STACK_TOP - 64;
     let environment: [&[u8]; 4] = [b"PATH=/bin:/usr/bin", b"HOME=/", b"TERM=xterm", b"TERMINFO=/etc/terminfo"];
     let mut arg_pointers = [0u64; 16];
@@ -234,6 +242,8 @@ unsafe fn build_stack(loaded: &Loaded, args: &[&[u8]]) -> Result<u64, i64> {
         (25, random),
         (31, exec_name),
     ];
+    serial::write_str("exec: strings pushed
+");
     let count = args.len().min(16);
     let words = 1 + count + 1 + environment.len() + 1 + (auxv.len() + 1) * 2;
     sp = (sp - words as u64 * 8) & !15;
@@ -257,6 +267,8 @@ unsafe fn build_stack(loaded: &Loaded, args: &[&[u8]]) -> Result<u64, i64> {
     }
     put(0);
     put(0);
+    serial::write_str("exec: stack built
+");
     Ok(sp)
 }
 
@@ -280,6 +292,8 @@ pub unsafe fn run(elf: &[u8], args: &[&[u8]]) -> i64 {
             INTERP_PAGES = loaded.interp_pages;
             match build_stack(&loaded, args) {
                 Ok(sp) => {
+                    serial::write_str("exec: entering child
+");
                     ACTIVE = true;
                     syscall_stack_ptr = stack_b_top();
                     let status = run_child(loaded.entry, sp);

@@ -64,10 +64,10 @@ const EMPTY_OVERLAY: OverlayEntry = OverlayEntry {
     data: b"",
 };
 
-const OVERLAY_SLOTS: usize = 512;
+const OVERLAY_SLOTS: usize = 8192;
 static mut OVERLAY: [OverlayEntry; OVERLAY_SLOTS] = [EMPTY_OVERLAY; OVERLAY_SLOTS];
 
-const ARENA_SIZE: usize = 16 * 1024 * 1024;
+const ARENA_SIZE: usize = 96 * 1024 * 1024;
 static mut ARENA: [u8; ARENA_SIZE] = [0; ARENA_SIZE];
 static mut ARENA_USED: usize = 0;
 
@@ -88,6 +88,10 @@ unsafe fn arena_str(text: &str) -> Option<&'static str> {
 
 pub fn arena_free() -> usize {
     unsafe { ARENA_SIZE - ARENA_USED }
+}
+
+pub fn arena_capacity() -> usize {
+    ARENA_SIZE
 }
 
 unsafe fn overlay_find(path: &str) -> Option<usize> {

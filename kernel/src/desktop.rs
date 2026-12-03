@@ -1432,7 +1432,8 @@ unsafe fn draw_software(cx: i32, cy: i32, cw: i32, ch: i32) {
         text(cx + 18, y + 22, &hit.desc[..hit.dl.min(((cw - 150) / 8) as usize)], MUTED);
         let name = core::str::from_utf8_unchecked(&hit.name[..hit.nl]);
         if fs::overlay_has_owner(name) {
-            button(cx + cw - 104, y + 6, 88, 26, "Remove", RED);
+            button(cx + cw - 162, y + 6, 56, 26, "Run", 0x0022_9B5A);
+            button(cx + cw - 100, y + 6, 84, 26, "Remove", RED);
         } else {
             button(cx + cw - 104, y + 6, 88, 26, "Install", 0x0022_9B5A);
         }
@@ -1441,6 +1442,15 @@ unsafe fn draw_software(cx: i32, cy: i32, cw: i32, ch: i32) {
     }
     if HIT_COUNT == 0 {
         say(cx + 24, cy + 130, MUTED, format_args!("No packages match."));
+    }
+}
+
+/// Launches an installed package: focuses a terminal and types the package's command
+/// into the shell as if the user typed it, so its output and errors are visible there.
+unsafe fn run_package(name: &str) {
+    open_app(App::Terminal);
+    for byte in name.as_bytes().iter().chain(core::iter::once(&b'\n')) {
+        crate::keyboard::push_byte(*byte);
     }
 }
 
@@ -1464,7 +1474,15 @@ unsafe fn click_software(cx: i32, cy: i32, cw: i32, ch: i32) {
     let mut y = cy + SOFT_LIST_Y;
     let mut i = 0;
     while i < HIT_COUNT && y + SOFT_ROW <= cy + ch {
-        if hover(cx + cw - 104, y + 6, 88, 26) {
+        let hit = &(*(&raw const HITS))[i];
+        let mut namebuf = [0u8; 24];
+        namebuf[..hit.nl].copy_from_slice(&hit.name[..hit.nl]);
+        let uname = core::str::from_utf8_unchecked(&namebuf[..hit.nl]);
+        if fs::overlay_has_owner(uname) && hover(cx + cw - 162, y + 6, 56, 26) {
+            run_package(uname);
+            return;
+        }
+        if hover(cx + cw - 100, y + 6, 84, 26) || (!fs::overlay_has_owner(uname) && hover(cx + cw - 104, y + 6, 88, 26)) {
             let hit = &(*(&raw const HITS))[i];
             let mut name = [0u8; 24];
             name[..hit.nl].copy_from_slice(&hit.name[..hit.nl]);
@@ -1477,9 +1495,10 @@ unsafe fn click_software(cx: i32, cy: i32, cw: i32, ch: i32) {
                 tick(true);
                 let code = fs::package_install(name);
                 match code {
-                    0 => set_status(format_args!("Installed {}. Run it from the Terminal.", name)),
+                    0 => set_status(format_args!("Installed {}. Click Run to start it.", name)),
                     -74 => set_status(format_args!("{}: checksum mismatch, not installed.", name)),
                     -5 => set_status(format_args!("{}: download failed.", name)),
+                    -27 => set_status(format_args!("{}: too large for the 64 MB download buffer.", name)),
                     -28 => set_status(format_args!("{}: package store is full.", name)),
                     _ => set_status(format_args!("{}: install failed ({}).", name, code)),
                 }
@@ -1528,10 +1547,11 @@ unsafe fn draw_monitor(cx: i32, cy: i32, cw: i32, ch: i32) {
     meter(cx + 16, cy + 38, cw - 32, percent, if percent > 85 { RED } else { ACCENT });
     say(cx + 16, cy + 60, MUTED, format_args!("{} MB free, kernel image {} MB", free, memory::image_bytes() / 1_048_576));
 
-    let store_used = (16 * 1024 - fs::arena_free() / 1024) as u32;
+    let store_cap = (fs::arena_capacity() / 1024) as u32;
+    let store_used = ((fs::arena_capacity() - fs::arena_free()) / 1024) as u32;
     say(cx + 16, cy + 92, TEXT, format_args!("Package store"));
-    say_right(cx + cw - 16, cy + 92, MUTED, format_args!("{} / 16384 KB", store_used));
-    meter(cx + 16, cy + 116, cw - 32, store_used * 100 / 16384, GREEN);
+    say_right(cx + cw - 16, cy + 92, MUTED, format_args!("{} / {} KB", store_used, store_cap));
+    meter(cx + 16, cy + 116, cw - 32, store_used * 100 / store_cap.max(1), GREEN);
 
     let up = uptime_ms() / 1000;
     say(cx + 16, cy + 148, MUTED, format_args!("Uptime {}:{:02}:{:02}   Index {} packages", up / 3600, up / 60 % 60, up % 60, apk::package_count()));

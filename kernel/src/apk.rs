@@ -5,13 +5,13 @@ use miniz_oxide::inflate::TINFLStatus;
 
 use crate::serial;
 
-pub const BLOB_SIZE: usize = 8 * 1024 * 1024;
+pub const BLOB_SIZE: usize = 64 * 1024 * 1024;
 pub const INDEX_SIZE: usize = 8 * 1024 * 1024;
 
 pub static mut BLOB: [u8; BLOB_SIZE] = [0; BLOB_SIZE];
 pub static mut BLOB_LEN: usize = 0;
 static mut INDEX: [u8; INDEX_SIZE] = [0; INDEX_SIZE];
-const SCRATCH_SIZE: usize = 16 * 1024 * 1024;
+const SCRATCH_SIZE: usize = 64 * 1024 * 1024;
 static mut SCRATCH: [u8; SCRATCH_SIZE] = [0; SCRATCH_SIZE];
 static mut INDEX_RANGE: (usize, usize) = (0, 0);
 static mut PACKAGES: usize = 0;
@@ -505,6 +505,10 @@ unsafe fn install_one(name: &str, record: &[u8]) -> i64 {
     if status != 200 {
         serial::write_str("apk: mirror returned an error status\n");
         return -5;
+    }
+    if size == BLOB_SIZE {
+        serial::write_str("apk: package exceeds the 64 MB download buffer, refusing a truncated install\n");
+        return -27;
     }
     serial::write_str("apk: ");
     serial::write_str(name);

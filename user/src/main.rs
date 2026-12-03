@@ -249,6 +249,7 @@ fn pkg(argument: &[u8]) {
             write(match result {
                 -2 => &b"[pkg] no such package (try: pkg update, pkg search <term>)\n"[..],
                 -5 => &b"[pkg] download failed\n"[..],
+                -27 => &b"[pkg] package is too large for the 64 MB download buffer\n"[..],
                 -28 => &b"[pkg] no space left in the package store\n"[..],
                 -74 => &b"[pkg] checksum mismatch, nothing installed\n"[..],
                 _ => &b"[pkg] install failed\n"[..],

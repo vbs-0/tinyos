@@ -86,7 +86,7 @@ unsafe fn clipboard_write(data: &[u8]) -> bool {
     true
 }
 
-const RAM_BYTES: usize = 256 << 20;
+const RAM_BYTES: usize = 768 << 20;
 const FB_GPA: u64 = 0x8000_0000;
 const FB_BYTES: usize = 4 << 20;
 pub const FB_WIDTH: u32 = 1280;
