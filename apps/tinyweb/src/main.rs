@@ -118,6 +118,16 @@ struct Browser {
     status: String,
 }
 
+
+/// The DejaVu typefaces baked into the program: regular, bold and monospace, 192 KB together.
+/// The engine falls back to its bitmap font if they are absent, but they are always present here.
+fn install_fonts(page: &mut Page) {
+    use tinyweb::text::Face;
+    page.fonts_mut().install(include_bytes!("../fonts/DejaVuSans.ttf") as &'static [u8], Face::Regular);
+    page.fonts_mut().install(include_bytes!("../fonts/DejaVuSans-Bold.ttf") as &'static [u8], Face::Bold);
+    page.fonts_mut().install(include_bytes!("../fonts/DejaVuSansMono.ttf") as &'static [u8], Face::Mono);
+}
+
 impl Browser {
     fn viewport(&self) -> i32 {
         H as i32 - TOP
@@ -152,6 +162,7 @@ impl Browser {
         }
         self.net = Net { base: address.clone(), images: Images::new() };
         self.page = Page::parse(&html, &mut self.net);
+        install_fonts(&mut self.page);
         self.page.set_viewport_height(H as i32 - TOP);
         self.page.layout(W as i32 - SCROLLBAR, &mut self.net);
         self.address = address;
@@ -220,6 +231,7 @@ fn main() {
     let mut canvas = Canvas { pixels, width: W, height: H };
     let mut net = Net { base: String::new(), images: Images::new() };
     let mut page = Page::parse(START_PAGE, &mut net);
+    install_fonts(&mut page);
     page.set_viewport_height(H as i32 - TOP);
     page.layout(W as i32 - SCROLLBAR, &mut net);
     let mut browser = Browser { address: String::new(), input: String::new(), editing: false, page, net, scroll: 0, history: Vec::new(), status: String::new() };

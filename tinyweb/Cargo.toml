@@ -18,6 +18,8 @@ font8x8 = { version = "0.3.1", default-features = false }
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 # JPEG decoding. PNG and GIF are decoded by tinyweb itself.
 zune-jpeg = { version = "0.4.14", default-features = false }
+# TrueType parsing and glyph rasterization for proportional text.
+fontdue = { version = "0.9", default-features = false }
 
 [profile.release]
 opt-level = 3

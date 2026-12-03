@@ -76,6 +76,8 @@ pub struct Style {
     pub font_size: f32,
     pub bold: bool,
     pub italic: bool,
+    /// `font-family` resolved to the only distinction the engine draws yet.
+    pub mono: bool,
     pub underline: bool,
     pub strike: bool,
     pub align: Align,
@@ -107,6 +109,7 @@ impl Style {
             font_size: 16.0,
             bold: false,
             italic: false,
+            mono: false,
             underline: false,
             strike: false,
             align: Align::Left,
@@ -169,6 +172,7 @@ blockquote { margin: 1em 40px }
 pre { white-space: pre; margin: 1em 0 }
 hr { margin: 8px 0; border-top: 1px solid #9a9a9a; height: 0 }
 b, strong, th { font-weight: bold }
+pre, code, kbd, samp, tt { font-family: monospace }
 i, em, cite, var, dfn, address { font-style: italic }
 u, ins { text-decoration: underline }
 s, strike, del { text-decoration: line-through }
@@ -465,6 +469,14 @@ fn apply(style: &mut Style, parent: &Style, decl: &Declaration, viewport: (f32, 
         "font-size" => {
             if let Some(size) = parse_font_size(value, parent.font_size) {
                 style.font_size = size.max(1.0);
+            }
+        }
+        "font-family" => {
+            let lower = value.to_ascii_lowercase();
+            if lower.contains("mono") {
+                style.mono = true;
+            } else if lower.contains("serif") || lower.contains("sans") || lower.contains("cursive") || lower.contains("system") {
+                style.mono = false;
             }
         }
         "font-weight" => {

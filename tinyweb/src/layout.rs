@@ -3,6 +3,7 @@
 
 use crate::dom::{Dom, NodeId, NodeKind};
 use crate::style::{Align, Display, Length, LineHeight, ListStyle, Style, Transform, WhiteSpace};
+use crate::text::{Face, FontBook};
 use crate::Resources;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -10,7 +11,7 @@ use alloc::vec::Vec;
 
 pub enum Item {
     Rect { x: i32, y: i32, w: i32, h: i32, color: u32 },
-    Text { x: i32, y: i32, text: String, size: i32, color: u32, bold: bool, italic: bool, underline: bool, strike: bool },
+    Text { x: i32, y: i32, text: String, size: i32, color: u32, bold: bool, italic: bool, mono: bool, underline: bool, strike: bool },
     Image { x: i32, y: i32, w: i32, h: i32, src: String, alt: String },
 }
 
@@ -81,6 +82,7 @@ struct Atom {
 }
 
 struct Cx<'a> {
+    fonts: &'a FontBook,
     dom: &'a Dom,
     st: &'a [Style],
     res: &'a mut dyn Resources,
@@ -90,7 +92,7 @@ struct Cx<'a> {
     canvas_owner: Option<NodeId>,
 }
 
-pub fn layout(dom: &Dom, styles: &[Style], width: i32, res: &mut dyn Resources) -> Layout {
+pub fn layout(dom: &Dom, styles: &[Style], width: i32, res: &mut dyn Resources, fonts: &FontBook) -> Layout {
     let root = dom.find("html").unwrap_or(0);
     let body = dom.find("body").filter(|&b| styles[b].background >> 24 != 0);
     let (background, canvas_owner) = if styles[root].background >> 24 != 0 {
@@ -98,7 +100,7 @@ pub fn layout(dom: &Dom, styles: &[Style], width: i32, res: &mut dyn Resources) 
     } else {
         (body.map_or(0, |b| styles[b].background), body)
     };
-    let mut cx = Cx { dom, st: styles, res, items: Vec::new(), links: Vec::new(), canvas_owner };
+    let mut cx = Cx { fonts, dom, st: styles, res, items: Vec::new(), links: Vec::new(), canvas_owner };
     let (mut y, mut pending) = (0, 0);
     cx.layout_box(root, 0, &mut y, width, &mut pending, false, None);
     y += pending;
@@ -106,6 +108,49 @@ pub fn layout(dom: &Dom, styles: &[Style], width: i32, res: &mut dyn Resources) 
 }
 
 impl<'a> Cx<'a> {
+    /// The width of text in the node's face, using the installed fonts when present and the
+    /// bitmap font's fixed cell otherwise.
+    fn measure(&self, text: &str, node: NodeId) -> i32 {
+        let style = &self.st[node];
+        let size = font_px(style);
+        if self.fonts.has_fonts() {
+            if let Some(w) = self.fonts.measure(text, size, Face::pick(style.bold, style.mono)) {
+                return w.max(1);
+            }
+        }
+        (text.chars().count() as i32 * cell_width(size)).max(1)
+    }
+
+    /// Line height for the style: explicit line-height always wins, otherwise the font's own
+    /// line metrics when installed, else the bitmap heuristic.
+    fn line_h(&self, style: &Style) -> i32 {
+        match style.line_height {
+            LineHeight::Normal => {
+                let size = font_px(style);
+                if self.fonts.has_fonts() {
+                    if let Some((_, _, nl)) = self.fonts.vertical(size, Face::pick(style.bold, style.mono)) {
+                        return nl.max(1);
+                    }
+                }
+                size + (size + 3) / 4
+            }
+            LineHeight::Factor(f) => px(font_px(style) as f32 * f).max(1),
+            LineHeight::Px(v) => px(v).max(1),
+        }
+    }
+
+    /// The em-box height (ascent - descent) of the node's text, used to centre text in its line.
+    fn em_height(&self, node: NodeId) -> i32 {
+        let style = &self.st[node];
+        let size = font_px(style);
+        if self.fonts.has_fonts() {
+            if let Some((asc, desc, _)) = self.fonts.vertical(size, Face::pick(style.bold, style.mono)) {
+                return (asc - desc).max(1);
+            }
+        }
+        size
+    }
+
     fn display(&self, id: NodeId) -> Display {
         match &self.dom.nodes[id].kind {
             NodeKind::Element { .. } => {
@@ -259,8 +304,8 @@ impl<'a> Cx<'a> {
                     self.dom.nodes[p].children.iter().take_while(|&&c| c != node).filter(|&&c| self.dom.tag(c) == Some("li")).count()
                 });
                 let label = format!("{}.", start + index as i32);
-                let w = label.len() as i32 * cell_width(size);
-                self.items.push(Item::Text { x: content_x - w - cell_width(size) / 2, y: top + (lh - size) / 2, text: label, size, color, bold: false, italic: false, underline: false, strike: false });
+                let w = self.measure(&label, node);
+                self.items.push(Item::Text { x: content_x - w - cell_width(size) / 2, y: top + (lh - size) / 2, text: label, size, color, bold: false, italic: false, mono: false, underline: false, strike: false });
             }
             style => {
                 let dot = (size / 3).max(3);
@@ -415,7 +460,7 @@ impl<'a> Cx<'a> {
         let (w, h) = if check.is_some() {
             (size.max(13), size.max(13))
         } else {
-            let inner = if chars > 0 { chars * cw } else { label.chars().count() as i32 * cw };
+            let inner = if chars > 0 { chars * cell_width(size) } else { self.measure(&label, id) };
             (inner + pad[1] + pad[3] + border[1] + border[3], rows * line_height(style) + pad[0] + pad[2] + border[0] + border[2])
         };
         atoms.push(Atom { kind: Kind::Control { label, placeholder, check }, w, h, lh: h, node: id, link });
@@ -424,9 +469,9 @@ impl<'a> Cx<'a> {
     fn text_atoms(&self, text: &str, node: NodeId, link: Option<usize>, atoms: &mut Vec<Atom>) {
         let s = &self.st[node];
         let size = font_px(s);
-        let cw = cell_width(size);
-        let lh = line_height(s);
-        let mut push = |kind: Kind, chars: i32| atoms.push(Atom { kind, w: chars * cw, h: size, lh, node, link });
+        let lh = self.line_h(s);
+        let measure = |text: &str| self.measure(text, node);
+        let mut push = |kind: Kind, w: i32| atoms.push(Atom { kind, w, h: size, lh, node, link });
         let transform = |word: &str| -> String {
             match s.transform {
                 Transform::Upper => word.to_uppercase(),
@@ -447,8 +492,8 @@ impl<'a> Cx<'a> {
                 first = false;
                 let line = line.replace('\t', "    ").replace('\r', "");
                 if !line.is_empty() {
-                    let count = line.chars().count() as i32;
-                    atoms.push(Atom { kind: Kind::Word(transform(&line)), w: count * cw, h: size, lh, node, link });
+                    let w = measure(&transform(&line));
+                    atoms.push(Atom { kind: Kind::Word(transform(&line)), w, h: size, lh, node, link });
                 }
             }
             return;
@@ -459,31 +504,35 @@ impl<'a> Cx<'a> {
         for c in text.chars() {
             if spaced(c) {
                 if !word.is_empty() {
-                    let count = word.chars().count() as i32;
-                    push(Kind::Word(transform(&word)), count);
+                    let t = transform(&word);
+                    let w = measure(&t);
+                    push(Kind::Word(t), w);
                     word.clear();
                 }
                 pending_space = true;
             } else {
                 if pending_space {
-                    push(Kind::Space, 1);
+                    let w = measure(" ");
+                    push(Kind::Space, w);
                     pending_space = false;
                 }
                 word.push(if c == '\u{a0}' { ' ' } else { c });
             }
         }
         if !word.is_empty() {
-            let count = word.chars().count() as i32;
-            push(Kind::Word(transform(&word)), count);
+            let t = transform(&word);
+            let w = measure(&t);
+            push(Kind::Word(t), w);
         }
         if pending_space {
-            push(Kind::Space, 1);
+            let w = measure(" ");
+            push(Kind::Space, w);
         }
         // A space that came before the first word of this text node.
         if text.starts_with(spaced) && !matches!(atoms.last().map(|a| &a.kind), None) {
             let at = atoms.len() - atoms.iter().rev().take_while(|a| a.node == node).count();
             if !matches!(atoms[at].kind, Kind::Space) {
-                atoms.insert(at, Atom { kind: Kind::Space, w: cw, h: size, lh, node, link });
+                atoms.insert(at, Atom { kind: Kind::Space, w: measure(" "), h: size, lh, node, link });
             }
         }
     }
@@ -555,14 +604,15 @@ impl<'a> Cx<'a> {
                 self.links.push(LinkRect { x: cursor, y: top, w: atom.w, h: line_h, href: links[link].clone() });
             }
             let size = font_px(style);
-            let ty = top + (line_h - size) / 2;
+            let em = self.em_height(atom.node);
+            let ty = top + (line_h - em) / 2;
             if style.visible {
                 match &atom.kind {
                     Kind::Word(text) => {
                         if style.background >> 24 != 0 && style.display == Display::Inline {
                             self.items.push(Item::Rect { x: cursor, y: ty, w: atom.w, h: size, color: style.background });
                         }
-                        self.items.push(Item::Text { x: cursor, y: ty, text: text.clone(), size, color: style.color, bold: style.bold, italic: style.italic, underline: style.underline, strike: style.strike });
+                        self.items.push(Item::Text { x: cursor, y: ty, text: text.clone(), size, color: style.color, bold: style.bold, italic: style.italic, mono: style.mono, underline: style.underline, strike: style.strike });
                     }
                     Kind::Space => {
                         if style.background >> 24 != 0 && style.display == Display::Inline {
@@ -588,7 +638,7 @@ impl<'a> Cx<'a> {
                             }
                         } else if !label.is_empty() {
                             let color = if *placeholder { 0xff75_7575 } else { style.color };
-                            self.items.push(Item::Text { x: cursor + border[3] + pad[3], y: cy + border[0] + pad[0] + (line_height(style) - size) / 2, text: label.clone(), size, color, bold: style.bold, italic: false, underline: false, strike: false });
+                            self.items.push(Item::Text { x: cursor + border[3] + pad[3], y: cy + border[0] + pad[0] + (line_height(style) - size) / 2, text: label.clone(), size, color, bold: style.bold, italic: false, mono: style.mono, underline: false, strike: false });
                         }
                     }
                     _ => {}
@@ -628,7 +678,8 @@ impl<'a> Cx<'a> {
                 if matches!(tag.as_str(), "input" | "button" | "select" | "textarea") {
                     let mut atoms = Vec::new();
                     // Controls know their own width.
-                    let probe = Cx { dom, st, res: &mut NoResources, items: Vec::new(), links: Vec::new(), canvas_owner: None };
+                    let empty_fonts = FontBook::new();
+                    let probe = Cx { fonts: &empty_fonts, dom, st, res: &mut NoResources, items: Vec::new(), links: Vec::new(), canvas_owner: None };
                     let mut probe = probe;
                     probe.control(id, tag, None, &mut atoms);
                     let w = atoms.first().map_or(0, |a| a.w);

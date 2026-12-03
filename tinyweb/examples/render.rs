@@ -74,6 +74,17 @@ fn main() {
     let html = fs::read_to_string(&args[1]).expect("cannot read the page");
     let mut files = Files { directory: Path::new(&args[1]).parent().map(Path::to_path_buf).unwrap_or_default(), images: Images::new() };
     let mut page = Page::parse(&html, &mut files);
+    // Install the DejaVu typefaces when they are next to the TinyOS app, so host renders match
+    // what the app draws. Tinyweb still works without them, on its bitmap fallback.
+    let fonts_dir = Path::new("../apps/tinyweb/fonts");
+    for (file, mono) in [("DejaVuSans.ttf", false), ("DejaVuSans-Bold.ttf", false), ("DejaVuSansMono.ttf", true)] {
+        if let Ok(bytes) = fs::read(fonts_dir.join(file)) {
+            use tinyweb::text::Face;
+            let face = if file.contains("Mono") { Face::Mono } else if file.contains("Bold") { Face::Bold } else { Face::Regular };
+            let _ = mono;
+            page.fonts_mut().install(Box::leak(bytes.into_boxed_slice()), face);
+        }
+    }
     for src in page.image_sources() {
         let path = files.directory.join(&src);
         files.images.load(&src, || fs::read(&path).ok());

@@ -26,6 +26,7 @@ pub mod html;
 pub mod layout;
 pub mod paint;
 pub mod style;
+pub mod text;
 pub mod url;
 
 pub use decode::Raster;
@@ -119,6 +120,7 @@ pub struct Page {
     layout: layout::Layout,
     title: String,
     viewport_height: i32,
+    fonts: text::FontBook,
 }
 
 impl Page {
@@ -138,19 +140,35 @@ impl Page {
             }
         }
         let title = dom.find("title").map(|t| dom.text_content(t).split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
-        Page { dom, css, styles: Vec::new(), layout: layout::Layout { items: Vec::new(), links: Vec::new(), width: 0, height: 0, background: 0 }, title, viewport_height: 600 }
+        Page { dom, css, styles: Vec::new(), layout: layout::Layout { items: Vec::new(), links: Vec::new(), width: 0, height: 0, background: 0 }, title, viewport_height: 600, fonts: text::FontBook::new() }
     }
 
     /// Styles and lays the page out for a viewport `width` pixels wide.
     pub fn layout(&mut self, width: i32, res: &mut dyn Resources) {
         let sheets: Vec<css::Stylesheet> = self.css.iter().map(|text| css::parse_stylesheet(text, width)).collect();
         self.styles = style::compute(&self.dom, &sheets, width, self.viewport_height);
-        self.layout = layout::layout(&self.dom, &self.styles, width, res);
+        self.layout = layout::layout(&self.dom, &self.styles, width, res, &self.fonts);
     }
 
     /// The height of the window the page is shown in, for `vh` units. Set it before `layout`.
     pub fn set_viewport_height(&mut self, height: i32) {
         self.viewport_height = height;
+    }
+
+    /// Mutable access to the fonts, so the embedder can install typefaces before `layout`.
+    pub fn fonts_mut(&mut self) -> &mut text::FontBook {
+        &mut self.fonts
+    }
+
+    /// Takes the fonts out of the page (leaving none), so one set of typefaces can move from
+    /// page to page as the user navigates instead of being loaded again for every page.
+    pub fn take_fonts(&mut self) -> text::FontBook {
+        core::mem::take(&mut self.fonts)
+    }
+
+    /// Installs a fontbook moved over from another page or freshly loaded.
+    pub fn install_fonts(&mut self, fonts: text::FontBook) {
+        self.fonts = fonts;
     }
 
     pub fn title(&self) -> &str {
@@ -173,7 +191,7 @@ impl Page {
     /// Paints into the rectangle `(x, y, w, h)` of the canvas, starting `scroll` pixels down the page.
     #[allow(clippy::too_many_arguments)]
     pub fn paint(&self, canvas: &mut Canvas, x: i32, y: i32, w: i32, h: i32, scroll: i32, res: &dyn Resources) {
-        paint::paint(&self.layout, canvas, x, y, w, h, scroll, res);
+        paint::paint(&self.layout, canvas, x, y, w, h, scroll, res, &self.fonts);
     }
 
     /// The `href` of the link under a point given in page coordinates.

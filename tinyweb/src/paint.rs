@@ -136,7 +136,7 @@ fn text(canvas: &mut Canvas, clip: &Clip, x: i32, y: i32, text: &str, size: i32,
 }
 
 /// Paints the page into the rectangle `(ox, oy, w, h)` of the canvas, `scroll` pixels down the document.
-pub fn paint(layout: &Layout, canvas: &mut Canvas, ox: i32, oy: i32, w: i32, h: i32, scroll: i32, res: &dyn Resources) {
+pub fn paint(layout: &Layout, canvas: &mut Canvas, ox: i32, oy: i32, w: i32, h: i32, scroll: i32, res: &dyn Resources, fonts: &crate::text::FontBook) {
     let clip = Clip { x0: ox.max(0), y0: oy.max(0), x1: (ox + w).min(canvas.width as i32), y1: (oy + h).min(canvas.height as i32) };
     canvas.rect(&clip, ox, oy, w, h, layout.background);
     let shift = oy - scroll;
@@ -148,9 +148,13 @@ pub fn paint(layout: &Layout, canvas: &mut Canvas, ox: i32, oy: i32, w: i32, h: 
                     canvas.rect(&clip, ox + x, y + shift, *w, *h, *color);
                 }
             }
-            Item::Text { x, y, text: t, size, color, bold, italic, underline, strike } => {
+            Item::Text { x, y, text: t, size, color, bold, italic, mono, underline, strike } => {
                 if visible(*y, *size) {
-                    text(canvas, &clip, ox + x, y + shift, t, *size, *color, *bold, *italic, *underline, *strike);
+                    if fonts.has_fonts() {
+                        text_tt(canvas, &clip, ox + x, y + shift, t, *size, *color, *bold, *italic, *mono, *underline, *strike, fonts);
+                    } else {
+                        text(canvas, &clip, ox + x, y + shift, t, *size, *color, *bold, *italic, *underline, *strike);
+                    }
                 }
             }
             Item::Image { x, y, w, h, src, alt } => {
@@ -177,4 +181,65 @@ pub fn paint(layout: &Layout, canvas: &mut Canvas, ox: i32, oy: i32, w: i32, h: 
             }
         }
     }
+}
+
+
+/// Text drawn with the installed TrueType fonts: per-glyph coverage bitmaps alpha-blended onto
+/// the canvas. `y` is the top of the em box, matching how layout positions text, so the baseline
+/// sits `ascent` below it. Italic is a shear; underline and strike are plain bars.
+#[allow(clippy::too_many_arguments)]
+fn text_tt(canvas: &mut Canvas, clip: &Clip, x: i32, y: i32, t: &str, size: i32, color: u32, bold: bool, italic: bool, mono: bool, underline: bool, strike: bool, fonts: &crate::text::FontBook) {
+    let face = crate::text::Face::pick(bold, mono);
+    let Some((ascent, descent, _)) = fonts.vertical(size, face) else {
+        return;
+    };
+    let baseline = y + ascent;
+    let em = ascent - descent;
+    let mut pen = x;
+    for c in t.chars() {
+        if let Some((xmin, ymin, gw, gh, bitmap, advance)) = fonts.rasterize_glyph(c, size, face) {
+            let top = baseline - ymin - gh as i32;
+            let left = pen + xmin;
+            for row in 0..gh as i32 {
+                let shear = if italic { (em / 2 - row) / 4 } else { 0 };
+                for col in 0..gw as i32 {
+                    let cov = bitmap[(row * gw as i32 + col) as usize] as u32;
+                    if cov == 0 {
+                        continue;
+                    }
+                    let (px_, py_) = (left + col + shear, top + row);
+                    if px_ < clip.x0 || px_ >= clip.x1 || py_ < clip.y0 || py_ >= clip.y1 {
+                        continue;
+                    }
+                    let idx = py_ as usize * canvas.width + px_ as usize;
+                    if idx < canvas.pixels.len() {
+                        canvas.pixels[idx] = blend(canvas.pixels[idx], color, cov);
+                    }
+                }
+            }
+            pen += (advance + 0.5) as i32;
+        } else {
+            pen += (size + 1) / 2;
+        }
+    }
+    if underline {
+        canvas.rect(clip, x, baseline + 1, pen - x, (size / 10).max(1), color);
+    }
+    if strike {
+        canvas.rect(clip, x, y + em / 2, pen - x, (size / 12).max(1), color);
+    }
+}
+
+/// `src` at `cov`/255 coverage over the pixel already there, both 0xAARRGGBB.
+fn blend(dst: u32, src: u32, cov: u32) -> u32 {
+    if cov >= 255 {
+        return 0xff00_0000 | (src & 0x00ff_ffff);
+    }
+    let inv = 255 - cov;
+    let ch = |shift: u32| {
+        let s = (src >> shift) & 0xff;
+        let d = (dst >> shift) & 0xff;
+        (s * cov + d * inv + 127) / 255
+    };
+    0xff00_0000 | (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
