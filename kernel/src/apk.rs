@@ -8,11 +8,33 @@ use crate::serial;
 pub const BLOB_SIZE: usize = 64 * 1024 * 1024;
 pub const INDEX_SIZE: usize = 8 * 1024 * 1024;
 
-pub static mut BLOB: [u8; BLOB_SIZE] = [0; BLOB_SIZE];
 pub static mut BLOB_LEN: usize = 0;
-static mut INDEX: [u8; INDEX_SIZE] = [0; INDEX_SIZE];
 const SCRATCH_SIZE: usize = 64 * 1024 * 1024;
-static mut SCRATCH: [u8; SCRATCH_SIZE] = [0; SCRATCH_SIZE];
+
+// These used to be 140 MB of static arrays. They are leased from the frame allocator when a
+// download, an index load or an install actually needs them and handed back afterwards.
+static mut BLOB_LEASE: crate::memory::Lease = crate::memory::Lease::none();
+static mut INDEX_LEASE: crate::memory::Lease = crate::memory::Lease::none();
+static mut SCRATCH_LEASE: crate::memory::Lease = crate::memory::Lease::none();
+
+/// The download buffer (empty if memory is exhausted).
+pub unsafe fn blob() -> &'static mut [u8] {
+    BLOB_LEASE.get(BLOB_SIZE).unwrap_or(&mut [])
+}
+
+unsafe fn index_buf() -> &'static mut [u8] {
+    INDEX_LEASE.get(INDEX_SIZE).unwrap_or(&mut [])
+}
+
+unsafe fn scratch_buf() -> &'static mut [u8] {
+    SCRATCH_LEASE.get(SCRATCH_SIZE).unwrap_or(&mut [])
+}
+
+/// Gives the download and extraction buffers back to the frame allocator.
+pub unsafe fn release_temp() {
+    BLOB_LEASE.release();
+    SCRATCH_LEASE.release();
+}
 static mut INDEX_RANGE: (usize, usize) = (0, 0);
 static mut PACKAGES: usize = 0;
 static mut DECOMPRESSOR: Option<DecompressorOxide> = None;
@@ -106,7 +128,11 @@ static mut REPO_SPLIT: usize = 0;
 /// Copies the lines install and search need (P, V, D, T, C, p plus blank record
 /// separators) from `src` into INDEX at `at`, returning the number of bytes written.
 unsafe fn compact(src: &[u8], at: usize) -> usize {
-    let index = &raw mut INDEX as *mut u8;
+    let buffer = index_buf();
+    if buffer.is_empty() {
+        return 0;
+    }
+    let index = buffer.as_mut_ptr();
     let mut written = 0usize;
     for line in src.split(|b| b == &b'\n') {
         let keep = line.is_empty()
@@ -128,12 +154,12 @@ unsafe fn compact(src: &[u8], at: usize) -> usize {
 /// Downloads one repository index archive, inflates it into SCRATCH and compacts the
 /// APKINDEX text into INDEX at `at`. Returns the compacted length.
 unsafe fn load_repo(host: &str, path: &str, at: usize) -> Result<usize, &'static str> {
-    let blob = core::slice::from_raw_parts_mut((&raw mut BLOB) as *mut u8, BLOB_SIZE);
+    let blob = blob();
     let (status, length) = crate::net::get(host, path, blob)?;
     if status != 200 {
         return Err("repository returned an error status");
     }
-    let scratch = core::slice::from_raw_parts_mut((&raw mut SCRATCH) as *mut u8, SCRATCH_SIZE);
+    let scratch = scratch_buf();
     let mut position = 0usize;
     loop {
         if position + 18 > length {
@@ -147,7 +173,13 @@ unsafe fn load_repo(host: &str, path: &str, at: usize) -> Result<usize, &'static
     }
 }
 
-pub unsafe fn update(host: &str, _path: &str) -> Result<usize, &'static str> {
+pub unsafe fn update(host: &str, path: &str) -> Result<usize, &'static str> {
+    let result = update_inner(host, path);
+    release_temp();
+    result
+}
+
+unsafe fn update_inner(host: &str, _path: &str) -> Result<usize, &'static str> {
     REPO_SPLIT = 0;
     INDEX_RANGE = (0, 0);
     let main_len = load_repo(host, "/alpine/latest-stable/main/x86_64/APKINDEX.tar.gz", 0)?;
@@ -163,7 +195,7 @@ pub unsafe fn update(host: &str, _path: &str) -> Result<usize, &'static str> {
     };
     let total = main_len + community_len;
     INDEX_RANGE = (0, total);
-    let index = core::slice::from_raw_parts((&raw const INDEX) as *const u8, INDEX_SIZE);
+    let index = index_buf();
     PACKAGES = index[..total].split(|b| b == &b'\n').filter(|l| l.starts_with(b"P:")).count();
     serial::write_str("apk: index ");
     serial::write_dec(PACKAGES as u64);
@@ -183,7 +215,7 @@ pub unsafe fn search(term: &[u8], out: &mut [u8]) -> usize {
     if end <= start {
         return 0;
     }
-    let index = &core::slice::from_raw_parts((&raw const INDEX) as *const u8, INDEX_SIZE)[start..end];
+    let index = &index_buf()[start..end];
     let mut written = 0usize;
     let mut offset = 0usize;
     while offset < index.len() {
@@ -388,7 +420,7 @@ unsafe fn index_slice() -> &'static [u8] {
     if end <= start {
         return &[];
     }
-    &core::slice::from_raw_parts((&raw const INDEX) as *const u8, INDEX_SIZE)[start..end]
+    &index_buf()[start..end]
 }
 
 unsafe fn find_record<'a>(index: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
@@ -428,6 +460,12 @@ unsafe fn find_provider<'a>(index: &'a [u8], token: &[u8]) -> Option<&'a [u8]> {
 
 /// Installs `name` and every `so:` dependency the index says it needs.
 pub unsafe fn install(name: &str) -> i64 {
+    let code = install_inner(name);
+    release_temp();
+    code
+}
+
+unsafe fn install_inner(name: &str) -> i64 {
     let index = index_slice();
     if index.is_empty() {
         serial::write_str("apk: no index loaded; run pkg update\n");
@@ -500,7 +538,7 @@ unsafe fn install_one(name: &str, record: &[u8]) -> i64 {
     let checksum = field(record, b'C');
     let mut url = [0u8; 200];
     let mut length = 0usize;
-    let base: &[u8] = if record.as_ptr() as usize - (&raw const INDEX) as usize >= REPO_SPLIT {
+    let base: &[u8] = if record.as_ptr() as usize - index_buf().as_ptr() as usize >= REPO_SPLIT {
         b"/alpine/latest-stable/community/x86_64/"
     } else {
         b"/alpine/latest-stable/main/x86_64/"
@@ -513,7 +551,7 @@ unsafe fn install_one(name: &str, record: &[u8]) -> i64 {
         length += part.len();
     }
     let path = core::str::from_utf8(&url[..length]).unwrap_or("/");
-    let blob = core::slice::from_raw_parts_mut((&raw mut BLOB) as *mut u8, BLOB_SIZE);
+    let blob = blob();
     let (status, size) = match crate::net::get("dl-cdn.alpinelinux.org", path, blob) {
         Ok(result) => result,
         Err(reason) => {
@@ -537,7 +575,7 @@ unsafe fn install_one(name: &str, record: &[u8]) -> i64 {
     serial::write_dec(size as u64);
     serial::write_str(" bytes\n");
 
-    let scratch = core::slice::from_raw_parts_mut((&raw mut SCRATCH) as *mut u8, SCRATCH_SIZE);
+    let scratch = scratch_buf();
     let mut position = 0usize;
     let mut verified = false;
     let mut installed = false;

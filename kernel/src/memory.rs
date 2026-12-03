@@ -157,3 +157,72 @@ pub unsafe fn self_test() {
     serial::write_dec(after_free);
     serial::write_str("\n");
 }
+
+/// Allocates `count` physically contiguous frames (first fit). All RAM is identity-mapped,
+/// so the returned address can be used directly as a pointer.
+pub unsafe fn alloc_contiguous(count: usize) -> Option<u64> {
+    if count == 0 {
+        return None;
+    }
+    let (mut run, mut start, mut frame) = (0usize, 0usize, 0usize);
+    while frame < MAX_FRAMES {
+        let word = frame / 64;
+        if frame % 64 == 0 && BITMAP[word] == !0u64 {
+            run = 0;
+            frame += 64;
+            continue;
+        }
+        if BITMAP[word] & (1u64 << (frame % 64)) == 0 {
+            if run == 0 {
+                start = frame;
+            }
+            run += 1;
+            if run == count {
+                for used in start..start + count {
+                    mark_used(used);
+                }
+                return Some(start as u64 * PAGE_SIZE);
+            }
+        } else {
+            run = 0;
+        }
+        frame += 1;
+    }
+    None
+}
+
+pub unsafe fn free_contiguous(address: u64, count: usize) {
+    for i in 0..count {
+        mark_free((address / PAGE_SIZE) as usize + i);
+    }
+}
+
+/// A large buffer that only holds memory while it is in use: allocated on first `get`,
+/// returned to the frame allocator by `release`.
+pub struct Lease {
+    address: u64,
+    frames: usize,
+}
+
+impl Lease {
+    pub const fn none() -> Self {
+        Lease { address: 0, frames: 0 }
+    }
+
+    pub unsafe fn get(&mut self, bytes: usize) -> Option<&'static mut [u8]> {
+        if self.address == 0 {
+            let frames = bytes.div_ceil(PAGE_SIZE as usize);
+            self.address = alloc_contiguous(frames)?;
+            self.frames = frames;
+        }
+        Some(core::slice::from_raw_parts_mut(self.address as *mut u8, bytes.min(self.frames * PAGE_SIZE as usize)))
+    }
+
+    pub unsafe fn release(&mut self) {
+        if self.address != 0 {
+            free_contiguous(self.address, self.frames);
+            self.address = 0;
+            self.frames = 0;
+        }
+    }
+}

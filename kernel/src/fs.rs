@@ -67,17 +67,41 @@ const EMPTY_OVERLAY: OverlayEntry = OverlayEntry {
 const OVERLAY_SLOTS: usize = 8192;
 static mut OVERLAY: [OverlayEntry; OVERLAY_SLOTS] = [EMPTY_OVERLAY; OVERLAY_SLOTS];
 
-const ARENA_SIZE: usize = 96 * 1024 * 1024;
-static mut ARENA: [u8; ARENA_SIZE] = [0; ARENA_SIZE];
+/// Package files live in an arena grown in chunks from the frame allocator instead of one
+/// 96 MB static array, so an idle system holds only what the installed packages need.
+const ARENA_CAP: usize = 96 * 1024 * 1024;
+const ARENA_CHUNK: usize = 8 * 1024 * 1024;
+const ARENA_MAX_CHUNKS: usize = 40;
+static mut ARENA_BASE: [u64; ARENA_MAX_CHUNKS] = [0; ARENA_MAX_CHUNKS];
+static mut ARENA_SIZES: [usize; ARENA_MAX_CHUNKS] = [0; ARENA_MAX_CHUNKS];
+static mut ARENA_FILL: [usize; ARENA_MAX_CHUNKS] = [0; ARENA_MAX_CHUNKS];
+static mut ARENA_CHUNKS: usize = 0;
+static mut ARENA_RESERVED: usize = 0;
 static mut ARENA_USED: usize = 0;
 
 unsafe fn arena_alloc(length: usize) -> Option<&'static mut [u8]> {
-    let start = (ARENA_USED + 7) & !7;
-    if start + length > ARENA_SIZE {
+    let need = (length + 7) & !7;
+    if ARENA_CHUNKS > 0 {
+        let last = ARENA_CHUNKS - 1;
+        if ARENA_FILL[last] + need <= ARENA_SIZES[last] {
+            let at = ARENA_BASE[last] + ARENA_FILL[last] as u64;
+            ARENA_FILL[last] += need;
+            ARENA_USED += need;
+            return Some(core::slice::from_raw_parts_mut(at as *mut u8, length));
+        }
+    }
+    let size = ARENA_CHUNK.max((need + 4095) & !4095);
+    if ARENA_CHUNKS == ARENA_MAX_CHUNKS || ARENA_RESERVED + size > ARENA_CAP {
         return None;
     }
-    ARENA_USED = start + length;
-    Some(core::slice::from_raw_parts_mut((&raw mut ARENA as *mut u8).add(start), length))
+    let base = crate::memory::alloc_contiguous(size / 4096)?;
+    ARENA_BASE[ARENA_CHUNKS] = base;
+    ARENA_SIZES[ARENA_CHUNKS] = size;
+    ARENA_FILL[ARENA_CHUNKS] = need;
+    ARENA_CHUNKS += 1;
+    ARENA_RESERVED += size;
+    ARENA_USED += need;
+    Some(core::slice::from_raw_parts_mut(base as *mut u8, length))
 }
 
 unsafe fn arena_str(text: &str) -> Option<&'static str> {
@@ -87,11 +111,11 @@ unsafe fn arena_str(text: &str) -> Option<&'static str> {
 }
 
 pub fn arena_free() -> usize {
-    unsafe { ARENA_SIZE - ARENA_USED }
+    unsafe { ARENA_CAP - ARENA_USED }
 }
 
 pub fn arena_capacity() -> usize {
-    ARENA_SIZE
+    ARENA_CAP
 }
 
 unsafe fn overlay_find(path: &str) -> Option<usize> {

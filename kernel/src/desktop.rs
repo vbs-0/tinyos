@@ -1620,9 +1620,10 @@ unsafe fn click_network(cx: i32, cy: i32) {
         NET_RESULT_LEN = text.length;
         tick(true);
         let start = _rdtsc();
-        let blob = core::slice::from_raw_parts_mut((&raw mut apk::BLOB) as *mut u8, 65536);
+        let blob = &mut apk::blob()[..65536];
         let outcome = net::get("dl-cdn.alpinelinux.org", "/alpine/latest-stable/releases/x86_64/latest-releases.yaml", blob);
         let ms = (_rdtsc() - start) / CYCLES_PER_MS;
+        apk::release_temp();
         let text = match outcome {
             Ok((status, length)) => line(format_args!("HTTP {} - {} bytes in {} ms", status, length, ms)),
             Err(reason) => line(format_args!("Failed: {}", reason)),

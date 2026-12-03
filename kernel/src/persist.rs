@@ -23,7 +23,8 @@ const OP_REMOVE: u32 = 4;
 static mut USED: u64 = 0;
 static mut READY: bool = false;
 static mut HEADER: [u8; 512] = [0; 512];
-static mut DATA: [u8; 16 * 1024 * 1024] = [0; 16 * 1024 * 1024];
+const DATA_CAP: usize = 16 * 1024 * 1024;
+static mut DATA_PTR: *mut u8 = core::ptr::null_mut();
 
 unsafe fn read_sector(sector: u64, out: *mut u8) -> bool {
     if pv::present() {
@@ -111,6 +112,22 @@ unsafe fn record<'a>(op: u32, path: &str, owner: &str, data: &'a [u8]) -> bool {
 
 /// Replays the log into the overlay. Returns the number of records applied.
 pub unsafe fn replay() -> usize {
+    static mut LEASE: crate::memory::Lease = crate::memory::Lease::none();
+    match LEASE.get(DATA_CAP) {
+        Some(buffer) => {
+            DATA_PTR = buffer.as_mut_ptr();
+            let applied = replay_inner();
+            LEASE.release();
+            applied
+        }
+        None => {
+            serial::write_str("persist: no memory for the replay buffer\n");
+            0
+        }
+    }
+}
+
+unsafe fn replay_inner() -> usize {
     let mut superblock = [0u8; 512];
     if !read_sector(FS_SECTOR, superblock.as_mut_ptr()) {
         serial::write_str("persist: no superblock\n");
@@ -149,7 +166,7 @@ pub unsafe fn replay() -> usize {
         let path_len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
         let owner_len = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
         let data_len = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
-        if path_len > 200 || owner_len > 200 || data_len > DATA.len() {
+        if path_len > 200 || owner_len > 200 || data_len > DATA_CAP {
             serial::write_str("persist: record too large ");
             serial::write_dec(data_len as u64);
             serial::write_str("\n");
@@ -164,10 +181,10 @@ pub unsafe fn replay() -> usize {
                 return applied;
             }
             let count = (data_len - copied).min(512);
-            (&raw mut DATA as *mut u8).add(copied).copy_from_nonoverlapping(block.as_ptr(), count);
+            DATA_PTR.add(copied).copy_from_nonoverlapping(block.as_ptr(), count);
             copied += count;
         }
-        let data = core::slice::from_raw_parts((&raw const DATA) as *const u8, data_len);
+        let data = core::slice::from_raw_parts(DATA_PTR as *const u8, data_len);
         match op {
             OP_FILE => {
                 let _ = crate::fs::overlay_add(path, owner, data, false);

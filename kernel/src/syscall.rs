@@ -30,7 +30,7 @@ pub fn stack_b_top() -> u64 {
 }
 
 static mut PATH_BUFFER: [u8; 128] = [0; 128];
-use crate::apk::{BLOB, BLOB_LEN, BLOB_SIZE};
+use crate::apk::{blob, BLOB_LEN};
 
 unsafe fn read_path(pointer: *const u8) -> Option<&'static str> {
     let mut length = 0usize;
@@ -511,7 +511,7 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
                     Some(i) => (&url[..i], &url[i..]),
                     None => (url, "/"),
                 };
-                let blob = core::slice::from_raw_parts_mut((&raw mut BLOB) as *mut u8, BLOB_SIZE);
+                let blob = blob();
                 let fetched = if secure { crate::net::get_https(host, path, blob) } else { crate::net::get(host, path, blob) };
                 match fetched {
                     Ok((status, length)) => {
@@ -534,7 +534,7 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
                 0
             } else {
                 let count = (arg3 as usize).min(BLOB_LEN - offset);
-                core::ptr::copy_nonoverlapping((&raw const BLOB as *const u8).add(offset), arg2 as *mut u8, count);
+                core::ptr::copy_nonoverlapping(blob().as_ptr().add(offset), arg2 as *mut u8, count);
                 count as u64
             }
         }
