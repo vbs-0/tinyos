@@ -23,10 +23,11 @@ including every failure and its fix, lives in `docs/case-study.md`.
 - **Drivers**: virtio-blk (legacy), virtio-net (modern, smoltcp), virtio-input keyboard, polled PS/2,
   paravirtual doorbell for the emulator.
 - **Network**: DHCP, DNS, TCP, HTTP/1.0 to the Alpine CDN.
-- **Packages**: Alpine index (5,964 packages), search, `so:` dependency resolution, SHA-1
-  verification, persistent store on disk (1 MB binaries survive reboot).
-- **Programs**: static and dynamic Alpine binaries in ring 3 (busybox applets, `nano --version`)
-  through musl's interpreter.
+- **Packages**: Alpine **main + community** index (28,674 packages), search with installed marks,
+  `so:` dependency resolution, SHA-1 verification, persistent store on disk. `pkg install python3`
+  pulls its whole dependency chain, persists across reboot and runs: Python 3.14.10.
+- **Programs**: static and dynamic Alpine binaries in ring 3 through musl's interpreter, including
+  **python3 3.14.10** (8.5 MB compressed, 698 files, 24 MB extracted) and busybox applets.
 - **Shell**: `echo ls ls -l cat ps free df mkdir rm rm -r cp cp -r mv cd pwd fetch pkg sh`, busybox
   applets, pipelines (`ls / | wc -l` = 4), quoted arguments, scripts (`sh <file>`).
 - **Files**: `/proc`, `sysinfo`, persistent `/notes.txt` and `/docs`, base files read-only.
@@ -34,7 +35,8 @@ including every failure and its fix, lives in `docs/case-study.md`.
   pointer, dragging, maximize/restore, taskbar and start menu. Files opens files in the Editor.
 - **Browser**: fetches over **HTTP**, strips HTML, wraps and scrolls text, links with Tab/Enter;
   renders `info.cern.ch` (HTTP 200, 2,217 bytes). HTTPS is not supported yet and says so.
-- **Store**: the Software app installs with dependencies, verifies SHA-1 and persists.
+- **Store**: the Software app searches both repos, installs with dependencies, verifies SHA-1,
+  persists, and gives installed packages a **Run** button that launches them in a terminal.
 - **Plug and play**: PCI enumeration feeds a device list in Monitor.
 - **Dual boot**: `release/install-dualboot.ps1` copies the loader to `\EFI\TinyOS` and creates a
   UEFI boot entry without touching other partitions.
@@ -51,12 +53,14 @@ including every failure and its fix, lives in `docs/case-study.md`.
 - Interactive `nano` blocked: ncurses rejects the terminal although the xterm terminfo entry is
   present and `TERM`/`TERMINFO` reach the program.
 - QEMU: keyboard works, PS/2 mouse delivers nothing; the emulator has both.
-- ~57 MB of static kernel buffers (download, index, scratch, store, replay, back buffer).
+- ~254 MB of static kernel buffers (64 MB download, 64 MB scratch, 96 MB store arena, 16 MB
+  replay records, 8 MB index, back buffer). 768 MB RAM is required; the emulator provides it.
 
 ## Next
 
-See `docs/designs/0005-roadmap.md`: browser images and CSS, HTTPS/TLS, store launch/featured, ACPI
-and a device registry, the ARM64 split, dirty-rect compositing.
+See `docs/designs/0005-roadmap.md`: browser images and CSS, HTTPS/TLS, package store categories,
+ACPI and a device registry, the ARM64 split, dirty-rect compositing. GUI Linux applications
+(gnome-music, firefox) still need a Linux ABI layer with X11/Wayland and per-process spaces.
 
 ## Verification
 
