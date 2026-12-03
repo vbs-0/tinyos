@@ -461,6 +461,9 @@ unsafe fn install_tree(index: &[u8], name: &str, depth: usize, visiting: &mut [b
                     if let Ok(provider_name) = core::str::from_utf8(provider_name) {
                         let code = install_tree(index, provider_name, depth + 1, visiting);
                         if code < 0 && code != -74 {
+                            serial::write_str("apk: dependency ");
+                            serial::write_str(provider_name);
+                            serial::write_str(" failed, aborting\n");
                             visiting[slot] = false;
                             return code;
                         }

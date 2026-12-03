@@ -6,6 +6,9 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;C:\mingw64\bin;$env:Path"
 cargo +stable-x86_64-pc-windows-gnu build -p kernel --release --target x86_64-unknown-uefi
 cargo +stable-x86_64-pc-windows-gnu build -p emu --release
 & (Join-Path $PSScriptRoot 'make-disk.ps1')
+# Optional: bake python3 into the shipped disk (needs network). The current release
+# disk was produced this way; see scripts/preinstall-python.ps1.
+# & (Join-Path $PSScriptRoot 'preinstall-python.ps1')
 
 $release = Join-Path $root 'release'
 New-Item -ItemType Directory -Force -Path $release | Out-Null

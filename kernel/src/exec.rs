@@ -366,6 +366,27 @@ pub unsafe fn sys_mmap(address: u64, length: u64, prot: u64, flags: u64, fd: u64
     base as i64
 }
 
+/// mremap(old_address, old_size, new_size, flags): growing moves the range to the mmap
+/// area and copies it, shrinking keeps it in place. musl uses this for large reallocs.
+pub unsafe fn sys_mremap(old_address: u64, old_size: u64, new_size: u64, _flags: u64) -> i64 {
+    if old_address < MMAP_BASE || old_address >= STACK_TOP || old_address & 0xFFF != 0 {
+        return -22;
+    }
+    if new_size <= old_size {
+        return old_address as i64;
+    }
+    let size = (new_size + 0xFFF) & !0xFFF;
+    let base = MMAP_NEXT;
+    MMAP_NEXT += size;
+    if !map_range(base, size, true, false) {
+        return -12;
+    }
+    let count = (old_size as usize).min(size as usize);
+    core::ptr::copy_nonoverlapping(old_address as *const u8, base as *mut u8, count);
+    paging::unmap_free(old_address, (old_size + 0xFFF) / 4096);
+    base as i64
+}
+
 pub unsafe fn sys_munmap(address: u64, length: u64) -> i64 {
     if address >= MMAP_BASE && address < STACK_TOP && address & 0xFFF == 0 {
         paging::unmap_free(address, (length + 0xFFF) / 4096);
