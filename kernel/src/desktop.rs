@@ -888,6 +888,17 @@ unsafe fn editor_insert(byte: u8) {
 }
 // ---------------------------------------------------------------- browser
 
+fn ci_starts(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
+}
+
+fn find_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if haystack.len() < needle.len() {
+        return None;
+    }
+    (0..=haystack.len() - needle.len()).find(|&i| haystack[i..i + needle.len()].eq_ignore_ascii_case(needle))
+}
+
 const PAGE_SIZE: usize = 65536;
 static mut PAGE: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
 static mut PAGE_LEN: usize = 0;
@@ -997,8 +1008,8 @@ unsafe fn draw_browser(cx: i32, cy: i32, cw: i32, ch: i32, focused: bool) {
     let mut in_tag = false;
     let mut last_space = true;
     let mut index = 0usize;
-    while index < page.len() {
-        let byte = page[index];
+    'scan: while index < page.len() {
+        let mut byte = page[index];
         index += 1;
         if in_tag {
             if byte == b'>' {
@@ -1007,11 +1018,61 @@ unsafe fn draw_browser(cx: i32, cy: i32, cw: i32, ch: i32, focused: bool) {
             continue;
         }
         if byte == b'<' {
+            // script and style elements are skipped whole - their content is not text.
+            // Comments too. Everything has random access here, so look ahead directly.
+            let rest = &page[index..];
+            let close: Option<&[u8]> = if ci_starts(rest, b"script") {
+                Some(b"</script")
+            } else if ci_starts(rest, b"style") {
+                Some(b"</style")
+            } else if rest.starts_with(b"!--") {
+                Some(b"-->")
+            } else {
+                None
+            };
+            if let Some(close) = close {
+                match find_ci(rest, close) {
+                    Some(pos) => {
+                        index += pos + close.len();
+                        if close != b"-->" {
+                            while index < page.len() && page[index] != b'>' {
+                                index += 1;
+                            }
+                            index = (index + 1).min(page.len());
+                        }
+                    }
+                    None => index = page.len(),
+                }
+                continue 'scan;
+            }
             in_tag = true;
             if line_no >= BROWSE_SCROLL && line_no < BROWSE_SCROLL + rows && col > 0 {
                 col = cols; // force a break at block tags
             }
             continue;
+        }
+        if byte == b'&' {
+            // a small entity set: the common named references plus nbsp
+            let rest = &page[index..];
+            let (rep, len) = if rest.starts_with(b"amp;") {
+                (b'&', 4)
+            } else if rest.starts_with(b"lt;") {
+                (b'<', 3)
+            } else if rest.starts_with(b"gt;") {
+                (b'>', 3)
+            } else if rest.starts_with(b"quot;") {
+                (b'"', 5)
+            } else if rest.starts_with(b"#39;") {
+                (b'\'', 4)
+            } else if rest.starts_with(b"nbsp;") {
+                (b' ', 5)
+            } else {
+                (0, 0)
+            };
+            if len > 0 {
+                byte = rep;
+                index += len;
+            }
         }
         if byte == b'\n' || byte == b'\r' {
             if col > 0 {
