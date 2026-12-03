@@ -42,6 +42,8 @@ pub struct FontBook {
     bold: Option<fontdue::Font>,
     mono: Option<fontdue::Font>,
     cache: RefCell<BTreeMap<(u32, u16, u8), CachedGlyph>>,
+    hits: core::cell::Cell<u32>,
+    lookups: core::cell::Cell<u32>,
 }
 
 impl Default for FontBook {
@@ -56,7 +58,7 @@ const MAX_GLYPH_CACHE: usize = 4096;
 
 impl FontBook {
     pub fn new() -> FontBook {
-        FontBook { regular: None, bold: None, mono: None, cache: RefCell::new(BTreeMap::new()) }
+        FontBook { regular: None, bold: None, mono: None, cache: RefCell::new(BTreeMap::new()), hits: core::cell::Cell::new(0), lookups: core::cell::Cell::new(0) }
     }
 
     /// True once at least the regular face is installed.
@@ -123,8 +125,10 @@ impl FontBook {
         let font = self.font(face)?;
         let key = (c as u32, size as u16, face as u8);
         {
+            self.lookups.set(self.lookups.get() + 1);
             let cache = self.cache.borrow();
             if let Some(g) = cache.get(&key) {
+                self.hits.set(self.hits.get() + 1);
                 let advance = font.metrics(c, size as f32).advance_width;
                 return Some((g.xmin, g.ymin, g.width, g.height, g.bitmap.clone(), advance));
             }
@@ -141,3 +145,41 @@ impl FontBook {
     }
 }
 
+
+impl crate::governor::Cache for FontBook {
+    /// Roughly a kilobyte a glyph entry on average, weighted by bitmap length.
+    fn size(&self) -> usize {
+        let cache = self.cache.borrow();
+        cache.values().map(|g| g.bitmap.len() + 24).sum()
+    }
+    fn hit_rate(&self) -> u32 {
+        let lookups = self.lookups.get();
+        if lookups == 0 { 0 } else { self.hits.get() * 1000 / lookups }
+    }
+    /// Re-rasterizing a glyph is the cheapest rebuild in the engine.
+    fn rebuild_cost(&self) -> u32 {
+        1
+    }
+    /// The BTreeMap has no eviction order, so shrinking evicts every other entry — crude,
+    /// but glyphs re-rasterize in microseconds and the cache refills within a frame.
+    fn shrink_to(&mut self, bytes: usize) {
+        let mut cache = self.cache.borrow_mut();
+        while cache.len() > 4 && cache.values().map(|g| g.bitmap.len() + 24).sum::<usize>() > bytes {
+            let keys: Vec<(u32, u16, u8)> = cache.keys().step_by(2).copied().collect();
+            for key in keys {
+                cache.remove(&key);
+            }
+            if cache.len() <= 4 {
+                break;
+            }
+            if cache.values().map(|g| g.bitmap.len() + 24).sum::<usize>() <= bytes {
+                break;
+            }
+            // If halving was not enough, clear; the refill cost is small.
+            if cache.len() > 64 && cache.values().map(|g| g.bitmap.len() + 24).sum::<usize>() > bytes * 2 {
+                cache.clear();
+                break;
+            }
+        }
+    }
+}

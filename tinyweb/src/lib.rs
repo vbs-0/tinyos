@@ -22,6 +22,7 @@ extern crate alloc;
 pub mod css;
 pub mod decode;
 pub mod dom;
+pub mod governor;
 pub mod html;
 pub mod layout;
 pub mod paint;
@@ -61,11 +62,13 @@ impl Resources for NoResources {}
 /// stylesheets wrap this and delegate the image methods to it.
 pub struct Images {
     map: alloc::collections::BTreeMap<String, Option<decode::Raster>>,
+    hits: core::cell::Cell<u32>,
+    lookups: core::cell::Cell<u32>,
 }
 
 impl Images {
     pub fn new() -> Images {
-        Images { map: alloc::collections::BTreeMap::new() }
+        Images { map: alloc::collections::BTreeMap::new(), hits: core::cell::Cell::new(0), lookups: core::cell::Cell::new(0) }
     }
 
     /// Decodes `bytes` and stores the image under `src`; a `data:` URL is decoded from itself.
@@ -108,8 +111,45 @@ impl Resources for Images {
         self.map.get(src)?.as_ref().map(|r| (r.width, r.height))
     }
     fn image(&self, src: &str) -> Option<(i32, i32, &[u32])> {
+        self.lookups.set(self.lookups.get() + 1);
+        if self.map.get(src).is_some_and(|r| r.is_some()) {
+            self.hits.set(self.hits.get() + 1);
+        }
         let raster = self.map.get(src)?.as_ref()?;
         Some((raster.width, raster.height, &raster.pixels))
+    }
+}
+
+impl governor::Cache for Images {
+    /// Decoded rasters dominate: width x height x 4 bytes each.
+    fn size(&self) -> usize {
+        self.map.values().flatten().map(|r| r.pixels.len() * 4).sum()
+    }
+    fn hit_rate(&self) -> u32 {
+        let lookups = self.lookups.get();
+        if lookups == 0 { 0 } else { self.hits.get() * 1000 / lookups }
+    }
+    /// A decode plus, usually, a network fetch: the costliest cache in the engine.
+    fn rebuild_cost(&self) -> u32 {
+        100
+    }
+    /// Evicts whole images, largest first, until the budget is met. Decoding again is
+    /// expensive but correct; nothing references the pixels between frames.
+    fn shrink_to(&mut self, bytes: usize) {
+        let mut sizes: Vec<(usize, alloc::string::String)> = self
+            .map
+            .iter()
+            .filter_map(|(src, r)| r.as_ref().map(|r| (r.pixels.len() * 4, src.clone())))
+            .collect();
+        sizes.sort();
+        let mut total = self.size();
+        for (size, src) in sizes.into_iter().rev() {
+            if total <= bytes {
+                break;
+            }
+            self.map.remove(&src);
+            total -= size;
+        }
     }
 }
 
