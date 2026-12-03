@@ -966,6 +966,13 @@ Verified: Google's home page and a search render in the TinyOS window
 (`docs/evidence/browser-google-search.png`), typing and clicking reach the page, and
 `scripts/web-test.py` loads a local page whose colour only exists after JavaScript runs.
 
+The first version was laggy: input waited behind a blocking screenshot, so a wheel notch took about a
+quarter of a second to show and scrolling ran at a few pictures a second. The browser thread now
+sends input the moment it arrives and takes screenshots back to back while the page is changing
+(`optimizeForSpeed`, unchanged pictures are dropped), and the kernel polls every 16 ms. Measured with
+`emu --webbench` on a long page: a wheel notch shows in a median 49 ms and a steady scroll delivers
+13.5 pictures a second. Smoother than that needs Chrome's screencast stream and a JPEG decoder.
+
 ## A real browser engine in a window
 
 The built-in Browser is a text renderer, and that is all it will be: the web's presentation needs an

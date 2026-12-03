@@ -57,12 +57,18 @@ pub fn copy_frame(out: &mut [u8], capacity_words: usize, last_seq: u64) -> i64 {
     }
     ((frame.seq as i64) << 25) | ((frame.loading as i64) << 24) | ((frame.width as i64) << 12) | frame.height as i64
 }
-static SENDER: Mutex<Option<Sender<Command>>> = Mutex::new(None);
+static SENDER: Mutex<Option<Sender<Event>>> = Mutex::new(None);
 static POLLED: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Records that someone is looking at the picture.
 fn touch() {
     *POLLED.lock().unwrap() = Some(Instant::now());
+}
+
+enum Event {
+    Command(Command),
+    Message(String),
+    Closed(String),
 }
 
 enum Command {
@@ -78,15 +84,15 @@ fn send(command: Command) {
     let mut sender = SENDER.lock().unwrap();
     if sender.is_none() {
         let (tx, rx) = channel();
-        *sender = Some(tx);
+        *sender = Some(tx.clone());
         std::thread::spawn(move || {
-            if let Err(error) = run(rx) {
+            if let Err(error) = run(rx, tx) {
                 eprintln!("emu: web view stopped: {error}");
                 FRAME.lock().unwrap().failed = true;
             }
         });
     }
-    let _ = sender.as_ref().unwrap().send(command);
+    let _ = sender.as_ref().unwrap().send(Event::Command(command));
 }
 
 pub fn navigate(url: &str) {
@@ -405,6 +411,10 @@ struct Chrome {
     loaded: bool,
     width: usize,
     height: usize,
+    capture_id: Option<u64>,
+    url_id: Option<u64>,
+    url: String,
+    changed: bool,
 }
 
 impl Drop for Chrome {
@@ -463,7 +473,7 @@ impl Chrome {
         let path = path.ok_or("the browser did not open its debugging port")?;
         let path = path.split_once('/').map(|(_, rest)| format!("/{rest}")).ok_or("bad debugger address")?;
         let socket = Socket::connect(port, &path)?;
-        let mut chrome = Chrome { process, socket, next_id: 0, loaded: false, width, height };
+        let mut chrome = Chrome { process, socket, next_id: 0, loaded: false, width, height, capture_id: None, url_id: None, url: String::new(), changed: false };
         chrome.call("Page.enable", "{}")?;
         // Headless Chrome announces itself as "HeadlessChrome", which sites such as Google treat
         // as a robot; present the same browser as the one a person would run.
@@ -485,19 +495,18 @@ impl Chrome {
         Ok(chrome)
     }
 
+    /// Sends a command and waits for its reply. Only used while the browser starts up.
     fn call(&mut self, method: &str, params: &str) -> Result<String, String> {
-        self.next_id += 1;
-        let id = self.next_id;
-        self.socket.send(&format!("{{\"id\":{id},\"method\":\"{method}\",\"params\":{params}}}")).map_err(|e| e.to_string())?;
+        let id = self.fire(method, params)?;
         let deadline = Instant::now() + Duration::from_secs(30);
-        let marker = format!("\"id\":{id},");
-        let marker_end = format!("\"id\":{id}}}");
+        let marker = format!("{{\"id\":{id},");
+        let marker_end = format!("{{\"id\":{id}}}");
         while Instant::now() < deadline {
             if let Some(message) = self.socket.receive()? {
                 if message.contains("Page.loadEventFired") {
                     self.loaded = true;
                 }
-                if message.starts_with(&format!("{{\"id\":{id}")) || message.contains(&marker) || message.contains(&marker_end) {
+                if message.starts_with(&marker) || message.starts_with(&marker_end) {
                     return Ok(message);
                 }
             }
@@ -505,33 +514,77 @@ impl Chrome {
         Err(format!("{method} timed out"))
     }
 
+    /// Sends a command without waiting; its reply, if it matters, is matched by id later.
+    fn fire(&mut self, method: &str, params: &str) -> Result<u64, String> {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.socket.send(&format!("{{\"id\":{id},\"method\":\"{method}\",\"params\":{params}}}")).map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
     fn resize(&mut self, width: usize, height: usize) -> Result<(), String> {
         self.width = width;
         self.height = height;
-        self.call(
+        self.fire(
             "Emulation.setDeviceMetricsOverride",
             &format!("{{\"width\":{width},\"height\":{height},\"deviceScaleFactor\":1,\"mobile\":false}}"),
         )?;
         Ok(())
     }
 
-    fn capture(&mut self) -> Result<(), String> {
-        let reply = self.call("Page.captureScreenshot", "{\"format\":\"png\"}")?;
-        let data = field(&reply, "data").ok_or("screenshot had no data")?.replace("\\/", "/");
-        let (width, height, pixels) = decode_png(&base64_decode(&data)).ok_or("screenshot was not a PNG the emulator reads")?;
-        let url = self
-            .call("Runtime.evaluate", "{\"expression\":\"location.href\",\"returnByValue\":true}")
-            .ok()
-            .and_then(|reply| field(&reply, "value").map(|value| value.replace("\\u0026", "&").replace("\\/", "/")))
-            .unwrap_or_default();
+    /// Asks for a picture (and the page address). The answers arrive as messages.
+    fn start_capture(&mut self) -> Result<(), String> {
+        self.capture_id = Some(self.fire("Page.captureScreenshot", "{\"format\":\"png\",\"optimizeForSpeed\":true}")?);
+        if self.url_id.is_none() {
+            self.url_id = Some(self.fire("Runtime.evaluate", "{\"expression\":\"location.href\",\"returnByValue\":true}")?);
+        }
+        Ok(())
+    }
+
+    /// Handles one message from the browser: the load event, a picture or the page address.
+    fn on_message(&mut self, message: &str) {
+        if message.contains("\"method\":\"Page.loadEventFired\"") {
+            self.loaded = true;
+            self.changed = true;
+        }
+        if let Some(id) = self.capture_id {
+            if message.starts_with(&format!("{{\"id\":{id},")) {
+                self.capture_id = None;
+                if let Some(data) = field(message, "data") {
+                    if let Some((width, height, pixels)) = decode_png(&base64_decode(&data.replace("\\/", "/"))) {
+                        self.publish(width, height, pixels);
+                    }
+                }
+                return;
+            }
+        }
+        if let Some(id) = self.url_id {
+            if message.starts_with(&format!("{{\"id\":{id},")) {
+                self.url_id = None;
+                if let Some(value) = field(message, "value") {
+                    let url = value.replace("\\u0026", "&").replace("\\/", "/");
+                    if url != self.url {
+                        self.url = url;
+                        self.changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Makes a picture visible to the guest. An unchanged page does not wake it.
+    fn publish(&mut self, width: usize, height: usize, pixels: Vec<u32>) {
+        let loading = !self.loaded;
         let mut frame = FRAME.lock().unwrap();
-        frame.url = url;
+        if frame.width == width && frame.height == height && frame.loading == loading && frame.url == self.url && frame.pixels == pixels {
+            return;
+        }
         frame.width = width;
         frame.height = height;
         frame.pixels = pixels;
+        frame.loading = loading;
+        frame.url = self.url.clone();
         frame.seq += 1;
-        frame.loading = !self.loaded;
-        Ok(())
     }
 
     fn key(&mut self, code: u32) -> Result<(), String> {
@@ -552,90 +605,169 @@ impl Chrome {
         };
         let text_part = if text.is_empty() { String::new() } else { format!(",\"text\":{}", json_string(&text)) };
         let common = format!("\"key\":{},\"code\":{},\"windowsVirtualKeyCode\":{vk}", json_string(&key), json_string(code_name));
-        self.call("Input.dispatchKeyEvent", &format!("{{\"type\":\"keyDown\",{common}{text_part}}}"))?;
-        self.call("Input.dispatchKeyEvent", &format!("{{\"type\":\"keyUp\",{common}}}"))?;
+        self.fire("Input.dispatchKeyEvent", &format!("{{\"type\":\"keyDown\",{common}{text_part}}}"))?;
+        self.fire("Input.dispatchKeyEvent", &format!("{{\"type\":\"keyUp\",{common}}}"))?;
         Ok(())
     }
 
+    /// Carries out one command from the guest. True when the page may now look different.
     fn handle(&mut self, command: Command) -> Result<bool, String> {
         match command {
             Command::Navigate(url) => {
                 self.loaded = false;
-                self.call("Page.navigate", &format!("{{\"url\":{}}}", json_string(&url)))?;
+                self.fire("Page.navigate", &format!("{{\"url\":{}}}", json_string(&url)))?;
             }
             Command::Mouse { kind, x, y, button, delta } => {
                 let wheel = if kind == "mouseWheel" { format!(",\"deltaX\":0,\"deltaY\":{}", -delta * 100) } else { String::new() };
                 let click = if kind == "mouseMoved" || kind == "mouseWheel" { 0 } else { 1 };
-                self.call(
+                self.fire(
                     "Input.dispatchMouseEvent",
                     &format!("{{\"type\":\"{kind}\",\"x\":{x},\"y\":{y},\"button\":\"{button}\",\"clickCount\":{click}{wheel}}}"),
                 )?;
-                if kind == "mouseMoved" {
-                    return Ok(false);
-                }
             }
             Command::Key { code } => self.key(code)?,
             Command::Resize { width, height } => {
-                if (width, height) != (self.width, self.height) {
-                    self.resize(width, height)?;
+                if (width, height) == (self.width, self.height) {
+                    return Ok(false);
                 }
+                self.resize(width, height)?;
             }
             Command::Back => {
-                self.call("Runtime.evaluate", "{\"expression\":\"history.back()\"}")?;
+                self.fire("Runtime.evaluate", "{\"expression\":\"history.back()\"}")?;
             }
             Command::Reload => {
                 self.loaded = false;
-                self.call("Page.reload", "{}")?;
+                self.fire("Page.reload", "{}")?;
             }
         }
         Ok(true)
     }
 }
 
-fn run(commands: std::sync::mpsc::Receiver<Command>) -> Result<(), String> {
+/// The browser thread. A reader thread turns the browser's messages into events, so a command from
+/// the guest and an answer from the browser both wake this loop at once, and nothing waits for a
+/// screenshot: input is sent the moment it arrives and pictures are taken back to back while the
+/// page is changing.
+fn run(events: std::sync::mpsc::Receiver<Event>, sender: Sender<Event>) -> Result<(), String> {
     let mut chrome = Chrome::start(1000, 600)?;
-    let mut due: Option<Instant> = None;
-    let mut last_capture = Instant::now();
+    let reader = chrome.socket.stream.try_clone().map_err(|e| e.to_string())?;
+    let leftover = std::mem::take(&mut chrome.socket.buffer);
+    std::thread::spawn(move || {
+        let mut socket = Socket { stream: reader, buffer: leftover };
+        loop {
+            match socket.receive() {
+                Ok(Some(message)) => {
+                    if sender.send(Event::Message(message)).is_err() {
+                        return;
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = sender.send(Event::Closed(error));
+                    return;
+                }
+            }
+        }
+    });
+
+    let mut active_until = Instant::now();
+    let mut last_capture = Instant::now() - Duration::from_secs(10);
+    let mut dirty = true;
     loop {
-        match commands.recv_timeout(Duration::from_millis(30)) {
-            Ok(first) => {
-                let mut batch = vec![first];
-                while let Ok(next) = commands.try_recv() {
-                    batch.push(next);
-                }
-                // A burst of pointer moves only needs its last position.
-                let mut keep = vec![true; batch.len()];
-                for i in 0..batch.len().saturating_sub(1) {
-                    if let (Command::Mouse { kind: "mouseMoved", .. }, Command::Mouse { kind: "mouseMoved", .. }) = (&batch[i], &batch[i + 1]) {
-                        keep[i] = false;
-                    }
-                }
-                for (command, keep) in batch.into_iter().zip(keep) {
-                    if keep && chrome.handle(command)? {
-                        due = Some(Instant::now() + Duration::from_millis(80));
-                    }
-                }
-                continue;
-            }
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        let mut batch = Vec::new();
+        match events.recv_timeout(Duration::from_millis(15)) {
+            Ok(event) => batch.push(event),
             Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
-        while let Some(message) = chrome.socket.receive()? {
-            if message.contains("Page.loadEventFired") {
-                chrome.loaded = true;
-                due = Some(Instant::now() + Duration::from_millis(300));
+        while let Ok(event) = events.try_recv() {
+            batch.push(event);
+        }
+        for event in batch {
+            match event {
+                Event::Command(command) => {
+                    if chrome.handle(command)? {
+                        dirty = true;
+                        active_until = Instant::now() + Duration::from_millis(700);
+                    }
+                }
+                Event::Message(message) => chrome.on_message(&message),
+                Event::Closed(error) => return Err(error),
             }
         }
-        let loading = !chrome.loaded;
+        if chrome.changed {
+            chrome.changed = false;
+            dirty = true;
+            active_until = active_until.max(Instant::now() + Duration::from_millis(300));
+        }
         // Only keep refreshing the picture while the guest is looking at it.
         let watched = POLLED.lock().unwrap().is_some_and(|at| at.elapsed() < Duration::from_secs(3));
-        let periodic = watched && last_capture.elapsed() > Duration::from_millis(if loading { 400 } else { 1500 });
-        if due.is_some_and(|at| Instant::now() >= at) || periodic {
-            due = None;
-            last_capture = Instant::now();
-            chrome.capture()?;
+        let now = Instant::now();
+        if chrome.capture_id.is_none() && watched {
+            let active = now < active_until || !chrome.loaded;
+            if dirty || active || now.duration_since(last_capture) > Duration::from_millis(1500) {
+                dirty = false;
+                last_capture = now;
+                chrome.start_capture()?;
+            }
         }
     }
+}
+
+/// `emu --webbench`: scrolls a long page and reports how quickly pictures reach the guest.
+pub fn bench() -> Result<(), String> {
+    navigate("https://www.gnu.org/licenses/gpl-3.0.html");
+    let start = Instant::now();
+    loop {
+        touch();
+        std::thread::sleep(Duration::from_millis(100));
+        let frame = FRAME.lock().unwrap();
+        if frame.failed {
+            return Err("the web view could not start".into());
+        }
+        if frame.seq >= 1 && !frame.loading {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(30) {
+            return Err("no picture arrived".into());
+        }
+    }
+    std::thread::sleep(Duration::from_millis(1000));
+    // Latency: one wheel notch at a time, until the picture changes.
+    let mut latencies = Vec::new();
+    for _ in 0..6 {
+        let seq = FRAME.lock().unwrap().seq;
+        let sent = Instant::now();
+        mouse(3, 500, 300, -1);
+        while sent.elapsed() < Duration::from_millis(800) {
+            touch();
+            std::thread::sleep(Duration::from_millis(1));
+            if FRAME.lock().unwrap().seq > seq {
+                latencies.push(sent.elapsed().as_millis());
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(900));
+    }
+    // Throughput: a steady scroll, one notch every 40 ms for three seconds.
+    let before = FRAME.lock().unwrap().seq;
+    let begin = Instant::now();
+    while begin.elapsed() < Duration::from_secs(3) {
+        mouse(3, 500, 300, -1);
+        touch();
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let seconds = begin.elapsed().as_secs_f32();
+    let pictures = FRAME.lock().unwrap().seq - before;
+    latencies.sort();
+    let median = latencies.get(latencies.len() / 2).copied().unwrap_or(0);
+    println!(
+        "web view: wheel notch to picture median {median} ms ({} of 6 answered); steady scroll {pictures} pictures in {seconds:.1}s = {:.1}/s",
+        latencies.len(),
+        pictures as f32 / seconds
+    );
+    Ok(())
 }
 
 /// `emu --webtest <url> <png>`: loads a page and saves what the guest would see.
@@ -649,7 +781,7 @@ pub fn self_test(url: &str, path: &str) -> Result<(), String> {
         if frame.failed {
             return Err("the web view could not start".into());
         }
-        if frame.seq >= 3 && !frame.loading || start.elapsed() > Duration::from_secs(40) {
+        if frame.seq >= 1 && !frame.loading || start.elapsed() > Duration::from_secs(40) {
             if frame.width == 0 {
                 return Err("no frame arrived".into());
             }

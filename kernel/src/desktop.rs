@@ -1543,7 +1543,7 @@ unsafe fn web_navigate_input() {
 
 /// Fetches the newest picture a few times a second and keeps the page viewport the size of the window.
 unsafe fn web_poll(now: u64) {
-    if !web_active() || now.wrapping_sub(WEB_LAST_POLL) < 50 * CYCLES_PER_MS {
+    if !web_active() || now.wrapping_sub(WEB_LAST_POLL) < 16 * CYCLES_PER_MS {
         return;
     }
     WEB_LAST_POLL = now;
