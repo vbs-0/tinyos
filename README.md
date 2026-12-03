@@ -29,6 +29,23 @@ tinyos> wc -c /bin/busybox.static
 `pkg install` downloads the real `.apk` from the Alpine CDN, checks its SHA-1 against the
 repository index, extracts it, and the shell then runs its binaries as ordinary Linux programs.
 
+## A real browser engine: NetSurf
+
+The built-in Browser only shows text. For CSS, tables, images and real page layout, TinyOS runs
+Alpine's **NetSurf framebuffer** build, with a small SDL shim that draws into a TinyOS window:
+
+```sh
+pkg update
+pkg install netsurf-framebuffer
+# the shim is on the host: serve scripts/sdl-shim/libSDL-1.2.so.0 and fetch it into /usr/lib
+fetch http://<host>/libSDL-1.2.so.0 /usr/lib/libSDL-1.2.so.0
+netsurf-fb -f sdl -w 800 -h 560 https://example.com/
+```
+
+`python scripts/setup-netsurf.py release/disk.img` does the install, the shim and a render check in
+one go. NetSurf has no JavaScript engine, so JavaScript-only sites (Google, most web apps) still do
+not work; static and server-rendered pages do.
+
 ## Browse the web
 
 Open **Browser** from the TinyOS menu and enter a URL. It shows static HTML as text with

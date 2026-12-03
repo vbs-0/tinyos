@@ -287,9 +287,10 @@ fn write_dec(mut value: u64) {
     write(&digits[index..]);
 }
 
-fn fetch(url: &[u8]) {
+fn fetch(argument: &[u8]) {
+    let (url, target) = split_words(argument);
     if url.is_empty() {
-        write(b"fetch: usage: fetch <host>/<path>\n");
+        write(b"fetch: usage: fetch <host>/<path> [file]\n");
         return;
     }
     let mut buffer = [0u8; 128];
@@ -305,6 +306,21 @@ fn fetch(url: &[u8]) {
     write(b", ");
     write_dec((result as u64) & 0xFFFF_FFFF);
     write(b" bytes\n");
+    if !target.is_empty() {
+        let mut resolved = [0u8; 128];
+        let path = resolve_path(target, &mut resolved);
+        let mut buffer = [0u8; 128];
+        let length = path.len().min(127);
+        buffer[..length].copy_from_slice(&path[..length]);
+        if (syscall3(517, buffer.as_ptr() as u64, 0, 0) as i64) < 0 {
+            write(b"fetch: could not save the file\n");
+        } else {
+            write(b"saved to ");
+            write(path);
+            write(b"\n");
+        }
+        return;
+    }
     let mut preview = [0u8; 200];
     let count = syscall3(505, 0, preview.as_mut_ptr() as u64, preview.len() as u64) as usize;
     let mut printable = 0;
@@ -356,8 +372,12 @@ fn run_program(path: &[u8], words: &[&[u8]]) {
 fn external(command: &[u8], argument: &[u8]) -> bool {
     let mut path = [0u8; 64];
     let mut found: Option<usize> = None;
+    if command.first() == Some(&b'/') && command.len() < 64 && exists(command) {
+        path[..command.len()].copy_from_slice(command);
+        found = Some(command.len());
+    }
     for prefix in [&b"/bin/"[..], b"/usr/bin/"] {
-        if command.len() + prefix.len() >= 64 {
+        if found.is_some() || command.len() + prefix.len() >= 64 {
             continue;
         }
         path[..prefix.len()].copy_from_slice(prefix);

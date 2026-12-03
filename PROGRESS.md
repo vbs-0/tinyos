@@ -33,6 +33,8 @@ including every failure and its fix, lives in `docs/case-study.md`.
 - **Files**: `/proc`, `sysinfo`, persistent `/notes.txt` and `/docs`, base files read-only.
 - **Desktop**: 8 apps — Terminal, Files, Editor, Browser, Software, Monitor, Tasks, Network — with
   pointer, dragging, maximize/restore, taskbar and start menu. Files opens files in the Editor.
+- **NetSurf**: Alpine's netsurf-framebuffer runs in a TinyOS window through a 17 KB SDL 1.2 shim;
+  CSS, tables and HTTPS pages render (`docs/evidence/netsurf-https.png`). No JavaScript.
 - **Browser**: HTTP, and HTTPS through the emulator's host TLS; strips HTML, wraps and scrolls
   text, clickable links, Back and Reload. Text only: no JavaScript, CSS or images.
 - **Sockets and w3m**: Linux TCP and DNS on the emulator let w3m verify HTTPS certificates in

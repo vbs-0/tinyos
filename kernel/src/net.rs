@@ -272,11 +272,23 @@ pub unsafe fn get(host: &str, path: &str, out: &mut [u8]) -> Result<(u16, usize)
 static mut LOCATION: [u8; 256] = [0; 256];
 static mut LOCATION_LEN: usize = 0;
 
+/// Splits "name:port" into its parts; the port defaults to 80.
+fn split_port(host: &str) -> (&str, u16) {
+    match host.rsplit_once(':') {
+        Some((name, port)) if !name.is_empty() => match port.parse::<u16>() {
+            Ok(port) => (name, port),
+            Err(_) => (host, 80),
+        },
+        _ => (host, 80),
+    }
+}
+
 unsafe fn get_once(host: &str, path: &str, out: &mut [u8]) -> Result<(u16, usize), &'static str> {
     LOCATION_LEN = 0;
     if HOST {
         return get_host(host, path, out);
     }
+    let (name, port) = split_port(host);
     let stack = match (*(&raw mut STACK)).as_mut() {
         Some(stack) if stack.configured => stack,
         _ => return Err("network is down"),
@@ -288,7 +300,7 @@ unsafe fn get_once(host: &str, path: &str, out: &mut [u8]) -> Result<(u16, usize
         stack
             .sockets
             .get_mut::<dns::Socket>(stack.dns)
-            .start_query(cx, host, DnsQueryType::A)
+            .start_query(cx, name, DnsQueryType::A)
             .map_err(|_| "dns query could not start")?
     };
     let remote = loop {
@@ -311,7 +323,7 @@ unsafe fn get_once(host: &str, path: &str, out: &mut [u8]) -> Result<(u16, usize
         let cx = stack.iface.context();
         let socket = stack.sockets.get_mut::<tcp::Socket>(stack.tcp);
         socket.abort();
-        socket.connect(cx, (IpAddress::Ipv4(remote), 80), stack.port).map_err(|_| "tcp connect failed")?;
+        socket.connect(cx, (IpAddress::Ipv4(remote), port), stack.port).map_err(|_| "tcp connect failed")?;
     }
 
     let mut sent = false;
@@ -414,11 +426,12 @@ pub fn is_host() -> bool {
 
 unsafe fn get_host(host: &str, path: &str, out: &mut [u8]) -> Result<(u16, usize), &'static str> {
     use crate::pv;
-    let address = pv::call(pv::OP_NET_RESOLVE, host.as_ptr() as u64, host.len() as u64, 0, 0);
+    let (name, port) = split_port(host);
+    let address = pv::call(pv::OP_NET_RESOLVE, name.as_ptr() as u64, name.len() as u64, 0, 0);
     if address < 0 {
         return Err("dns failed");
     }
-    let handle = pv::call(pv::OP_NET_CONNECT, address as u64, 80, 0, 0);
+    let handle = pv::call(pv::OP_NET_CONNECT, address as u64, port as u64, 0, 0);
     if handle < 0 {
         return Err("tcp connect failed");
     }

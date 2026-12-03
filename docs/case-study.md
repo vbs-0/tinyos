@@ -946,6 +946,23 @@ The built-in Browser had a different issue: resolving `/links/3/1` from
 follows the link with [HTTPS 200](evidence/browser-https-links.png). That fixes navigation, not
 JavaScript support; the built-in Browser is still a text viewer rather than a modern browser engine.
 
+## A real browser engine in a window
+
+The built-in Browser is a text renderer, and that is all it will be: the web's presentation needs an
+engine. Alpine already ships one for framebuffers, `netsurf-framebuffer`, and its frontend reaches
+the screen through SDL 1.2 - only fourteen SDL calls in the whole binary. A 17 KB `libSDL-1.2.so.0`
+that draws into a new TinyOS program window therefore runs the unmodified binary.
+
+The kernel gained a program window (syscalls 520-523: open, update, event, close), which the desktop
+shows like any other window and feeds keyboard and pointer events. Bringing NetSurf up also found
+three real kernel faults: `readlink` returned ENOENT for every non-terminal path, which made musl's
+`realpath` fail and NetSurf lose all of its resource files; `eventfd2` was missing, so libcurl's
+multi interface refused to start; and the exec environment table had room for only four variables.
+
+Verified: a styled local page renders with headings, bold, italics, a table and list bullets, and
+`https://example.com/` renders through the guest's own OpenSSL (`docs/evidence/netsurf-https.png`).
+Google still will not render: NetSurf has no JavaScript engine.
+
 ## The pointer that moved six times a second
 
 After the shell began sleeping with `hlt` instead of spinning, the desktop felt dead in the emulator

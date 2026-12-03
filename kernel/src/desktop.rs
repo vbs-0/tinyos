@@ -13,7 +13,7 @@ use core::fmt::Write;
 use font8x8::legacy::BASIC_LEGACY;
 
 use crate::uefi::GopInfo;
-use crate::{apk, exec, fs, memory, net, pv};
+use crate::{apk, exec, fs, gfx, memory, net, pv};
 
 const SW: i32 = 1280;
 const SH: i32 = 800;
@@ -46,6 +46,7 @@ enum App {
     Network,
     Editor,
     Browser,
+    Gfx,
 }
 
 const APPS: [App; 8] = [App::Terminal, App::Files, App::Editor, App::Browser, App::Software, App::Monitor, App::Tasks, App::Network];
@@ -60,6 +61,7 @@ fn app_name(app: App) -> &'static str {
         App::Network => "Network",
         App::Editor => "Editor",
         App::Browser => "Browser",
+        App::Gfx => "Program",
     }
 }
 
@@ -73,6 +75,10 @@ fn app_size(app: App) -> (i32, i32) {
         App::Network => (440, 300),
         App::Editor => (720, 520),
         App::Browser => (760, 560),
+        App::Gfx => {
+            let (width, height) = gfx::size();
+            (width as i32 + 2, height as i32 + TITLE + 1)
+        }
     }
 }
 
@@ -2140,7 +2146,16 @@ unsafe fn toggle_max(index: usize) {
     DIRTY = true;
 }
 
+/// The close button: a program's window is asked to close, the program decides.
 unsafe fn close_win(index: usize) {
+    if WINS[index].app == App::Gfx {
+        gfx::push(gfx::Event { kind: gfx::CLOSE, x: 0, y: 0, value: 0 });
+        return;
+    }
+    remove_win(index);
+}
+
+unsafe fn remove_win(index: usize) {
     WINS[index].open = false;
     let mut at = 0;
     while at < ZN && Z[at] as usize != index {
@@ -2163,7 +2178,11 @@ unsafe fn draw_window(index: usize, top: bool) {
     rect(w.x + 5, w.y + 6, w.w, w.h, 0x0005_080D);
     rect(w.x, w.y, w.w, w.h, if top { ACCENT } else { 0x003A_4558 });
     rect(w.x + 1, w.y + 1, w.w - 2, TITLE - 1, if top { TITLE_ACTIVE } else { TITLE_IDLE });
-    say(w.x + 12, w.y + 6, TEXT, format_args!("{}", app_name(w.app)));
+    if w.app == App::Gfx {
+        text(w.x + 12, w.y + 6, exec::name(), TEXT);
+    } else {
+        say(w.x + 12, w.y + 6, TEXT, format_args!("{}", app_name(w.app)));
+    }
     let over_close = hover(w.x + w.w - 30, w.y + 4, 24, 20);
     let over_min = hover(w.x + w.w - 58, w.y + 4, 24, 20);
     let over_max = hover(w.x + w.w - 86, w.y + 4, 24, 20);
@@ -2189,6 +2208,7 @@ unsafe fn draw_window(index: usize, top: bool) {
         App::Network => draw_network(cx, cy, cw, ch),
         App::Editor => draw_editor(cx, cy, cw, ch, top),
         App::Browser => draw_browser(cx, cy, cw, ch, top),
+        App::Gfx => draw_gfx(cx, cy, cw, ch),
     }
     if !w.max {
         // resize grip: three stair-stepped notches in the bottom-right corner
@@ -2209,6 +2229,7 @@ unsafe fn draw_icon(app: App, x: i32, y: i32) {
         App::Network => 0x001F_7AC4,
         App::Editor => 0x008B_5CF6,
         App::Browser => 0x0018_9AD8,
+        App::Gfx => 0x0024_3042,
     };
     rect(x, y, 56, 56, tile);
     match app {
@@ -2250,6 +2271,7 @@ unsafe fn draw_icon(app: App, x: i32, y: i32) {
             rect(x + 24, y + 28, 7, 16, 0x00FF_FFFF);
             rect(x + 36, y + 18, 7, 26, 0x00FF_FFFF);
         }
+        _ => {}
     }
 }
 
@@ -2344,6 +2366,7 @@ unsafe fn draw_icon_small(app: App, x: i32, y: i32) {
         App::Network => 0x001F_7AC4,
         App::Editor => 0x008B_5CF6,
         App::Browser => 0x0018_9AD8,
+        App::Gfx => 0x0024_3042,
     };
     rect(x, y, 20, 20, c);
 }
@@ -2416,7 +2439,7 @@ unsafe fn on_press(double: bool) {
             toggle_max(index);
         } else if inside(x, y, w.x + w.w - 58, w.y + 4, 24, 20) {
             WINS[index].min = true;
-        } else if !w.max && inside(x, y, w.x + w.w - 14, w.y + w.h - 14, 14, 14) {
+        } else if !w.max && w.app != App::Gfx && inside(x, y, w.x + w.w - 14, w.y + w.h - 14, 14, 14) {
             RESIZE = Some(index);
         } else if y < w.y + TITLE {
             DRAG = Some((index, x - w.x, y - w.y));
@@ -2517,7 +2540,105 @@ unsafe fn poll_mouse() {
             DIRTY = true;
         }
     }
+    gfx_pointer(buttons, wheel);
     IN_POLL = false;
+}
+
+/// Opens or resizes the window a program draws into (see gfx.rs).
+pub unsafe fn gfx_window(width: i32, height: i32) {
+    let (window_width, window_height) = (width + 2, height + TITLE + 1);
+    if let Some(index) = find_open(App::Gfx) {
+        WINS[index].w = window_width;
+        WINS[index].h = window_height;
+        WINS[index].max = false;
+        WINS[index].min = false;
+        raise(index);
+    } else if let Some(slot) = (0..8).find(|&i| !WINS[i].open) {
+        let x = ((SW - window_width) / 2).max(0);
+        let y = ((SH - BAR - window_height) / 2).max(0);
+        WINS[slot] = Win { open: true, min: false, max: false, restore: (0, 0, 0, 0), app: App::Gfx, x, y, w: window_width, h: window_height };
+        Z[ZN] = slot as u8;
+        ZN += 1;
+        raise(slot);
+    }
+    DIRTY = true;
+}
+
+pub unsafe fn gfx_window_close() {
+    if let Some(index) = find_open(App::Gfx) {
+        remove_win(index);
+    }
+}
+
+pub unsafe fn gfx_update() {
+    DIRTY = true;
+}
+
+/// True while the program's window is the one keystrokes go to.
+pub unsafe fn gfx_focused() -> bool {
+    ZN > 0 && {
+        let top = WINS[Z[ZN - 1] as usize];
+        top.app == App::Gfx && top.open && !top.min
+    }
+}
+
+unsafe fn draw_gfx(cx: i32, cy: i32, cw: i32, ch: i32) {
+    rect(cx, cy, cw, ch, 0x0000_0000);
+    if !gfx::is_open() {
+        return;
+    }
+    let (width, height) = gfx::size();
+    let pixels = gfx::pixels();
+    let columns = (width as i32).min(cw);
+    for row in 0..(height as i32).min(ch) {
+        let y = cy + row;
+        let x0 = cx.max(0);
+        let count = (columns - (x0 - cx)).min(SW - x0);
+        if y < 0 || y >= SH || count <= 0 {
+            continue;
+        }
+        core::ptr::copy_nonoverlapping(pixels.add(row as usize * width + (x0 - cx) as usize), back().add((y * SW + x0) as usize), count as usize);
+    }
+}
+
+static mut GFX_PREVIOUS: u8 = 0;
+static mut GFX_DOWN: u8 = 0;
+static mut GFX_LAST: (i32, i32) = (-1, -1);
+
+/// Turns pointer movement, buttons and the wheel over a program's window into events for it.
+unsafe fn gfx_pointer(buttons: u8, wheel: i8) {
+    let pressed = buttons & !GFX_PREVIOUS & 3;
+    GFX_PREVIOUS = buttons & 3;
+    let Some(index) = find_open(App::Gfx).filter(|_| gfx::is_open()) else {
+        GFX_DOWN = 0;
+        return;
+    };
+    let window = WINS[index];
+    let (cx, cy, _, _) = content(&window);
+    let (width, height) = gfx::size();
+    let (x, y) = (MX - cx, MY - cy);
+    let over = !window.min && x >= 0 && y >= 0 && (x as usize) < width && (y as usize) < height && window_at(MX, MY) == Some(index);
+    let (x, y) = (x.clamp(0, width as i32 - 1), y.clamp(0, height as i32 - 1));
+    if (over || GFX_DOWN != 0) && (MX, MY) != GFX_LAST {
+        GFX_LAST = (MX, MY);
+        gfx::push(gfx::Event { kind: gfx::MOTION, x, y, value: 0 });
+    }
+    for (bit, button) in [(1u8, 1u32), (2u8, 3u32)] {
+        if pressed & bit != 0 && over {
+            GFX_DOWN |= bit;
+            gfx::push(gfx::Event { kind: gfx::BUTTON, x, y, value: button | 0x100 });
+        } else if buttons & bit == 0 && GFX_DOWN & bit != 0 {
+            GFX_DOWN &= !bit;
+            gfx::push(gfx::Event { kind: gfx::BUTTON, x, y, value: button });
+        }
+    }
+    if wheel != 0 && over {
+        let button = if wheel > 0 { 4 } else { 5 };
+        for _ in 0..wheel.unsigned_abs().min(8) {
+            gfx::push(gfx::Event { kind: gfx::BUTTON, x, y, value: button | 0x100 });
+            gfx::push(gfx::Event { kind: gfx::BUTTON, x, y, value: button });
+        }
+    }
 }
 
 /// Keyboard routing. Returns true when the focused app consumed the key; false hands it to
@@ -2593,6 +2714,7 @@ pub unsafe fn key(byte: u8) -> bool {
             key_browser(byte);
             true
         }
+        App::Gfx => false,
         App::Files => {
             if byte == 8 && FILE_DIR_LEN > 1 {
                 let dir = file_dir().as_bytes();

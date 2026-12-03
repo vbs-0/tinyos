@@ -199,9 +199,9 @@ unsafe fn build_stack(loaded: &Loaded, args: &[&[u8]]) -> Result<u64, i64> {
         return Err(-12);
     }
     let mut sp = STACK_TOP - 64;
-    let environment: [&[u8]; 4] = [b"PATH=/bin:/usr/bin", b"HOME=/", b"TERM=xterm", b"TERMINFO=/etc/terminfo"];
+    let environment: [&[u8]; 5] = [b"PATH=/bin:/usr/bin", b"HOME=/", b"TERM=xterm", b"TERMINFO=/etc/terminfo", b"NETSURFRES=/usr/share/netsurf"];
     let mut arg_pointers = [0u64; 16];
-    let mut env_pointers = [0u64; 4];
+    let mut env_pointers = [0u64; 8];
     let exec_name = push_bytes(&mut sp, args[0]);
     for (i, arg) in args.iter().enumerate().take(16) {
         arg_pointers[i] = push_bytes(&mut sp, arg);
@@ -247,7 +247,7 @@ unsafe fn build_stack(loaded: &Loaded, args: &[&[u8]]) -> Result<u64, i64> {
         put(*pointer);
     }
     put(0);
-    for pointer in env_pointers.iter() {
+    for pointer in env_pointers.iter().take(environment.len()) {
         put(*pointer);
     }
     put(0);
@@ -296,6 +296,7 @@ pub unsafe fn run(elf: &[u8], args: &[&[u8]]) -> i64 {
 
     crate::tty::reset();
     crate::desktop::term_reset_modes();
+    crate::gfx::close();
     paging::unmap_free(LOAD_BASE, LOAD_PAGES);
     paging::unmap_free(INTERP_BASE, INTERP_PAGES);
     paging::unmap_free(BRK_BASE, (BRK_MAPPED - BRK_BASE) / 4096);

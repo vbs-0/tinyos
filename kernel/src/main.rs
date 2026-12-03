@@ -29,6 +29,7 @@ mod exec;
 mod net;
 mod sock;
 mod tty;
+mod gfx;
 mod rtc;
 mod virtio_net;
 

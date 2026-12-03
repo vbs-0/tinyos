@@ -640,6 +640,25 @@ unsafe fn stat_entry(kind: u8, index: usize, is_dir: bool) -> (u32, u64) {
     }
 }
 
+/// readlink(2): copies a symlink's target into `out` and returns its length; -22 (EINVAL) when the
+/// path exists but is not a link, -2 (ENOENT) when it does not exist. musl's realpath() depends on
+/// that distinction, and so does every program that looks for its resource files with it.
+pub unsafe fn read_link(path: &str, out: *mut u8, length: usize) -> i64 {
+    let mut normalized = [0u8; 128];
+    let Some(used) = normalize(path, &mut normalized) else { return -36 };
+    if let Ok(text) = core::str::from_utf8(&normalized[..used.max(1)]) {
+        if let Some((1, index, _)) = find(if used == 0 { "/" } else { text }) {
+            if OVERLAY[index].link {
+                let target = OVERLAY[index].data;
+                let count = target.len().min(length);
+                core::ptr::copy_nonoverlapping(target.as_ptr(), out, count);
+                return count as i64;
+            }
+        }
+    }
+    if resolve(path).is_some() { -22 } else { -2 }
+}
+
 /// Returns (st_mode, size) for a path.
 pub unsafe fn stat_path(path: &str) -> Option<(u32, u64)> {
     let (kind, index, is_dir) = resolve(path)?;

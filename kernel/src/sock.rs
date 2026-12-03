@@ -24,11 +24,13 @@ struct Sock {
     rx_len: usize,
     rx_pos: usize,
     peer: [u8; 16],
+    event: bool,
+    counter: u64,
     queued: usize,
     qlen: [usize; QUEUE],
 }
 
-const NONE: Sock = Sock { used: false, stream: false, nonblock: false, eof: false, handle: -1, rx_len: 0, rx_pos: 0, peer: [0; 16], queued: 0, qlen: [0; QUEUE] };
+const NONE: Sock = Sock { used: false, stream: false, nonblock: false, eof: false, handle: -1, rx_len: 0, rx_pos: 0, peer: [0; 16], event: false, counter: 0, queued: 0, qlen: [0; QUEUE] };
 
 static mut SOCKS: [Sock; MAX] = [NONE; MAX];
 static mut RXBUF: [[u8; RX]; MAX] = [[0; RX]; MAX];
@@ -58,6 +60,19 @@ pub unsafe fn socket(domain: u64, ty: u64) -> i64 {
     for slot in 0..MAX {
         if !SOCKS[slot].used {
             SOCKS[slot] = Sock { used: true, stream: kind == 1, nonblock: ty & 0x800 != 0, ..NONE };
+            return (FD_BASE + slot as u64) as i64;
+        }
+    }
+    -24
+}
+
+/// eventfd(2): a counter descriptor. A write adds to it and a read returns it and resets it to
+/// zero; a read of zero reports EAGAIN, since nothing else could ever make it non-zero while the
+/// reader waits.
+pub unsafe fn eventfd(initial: u64, flags: u64) -> i64 {
+    for slot in 0..MAX {
+        if !SOCKS[slot].used {
+            SOCKS[slot] = Sock { used: true, stream: true, nonblock: flags & 0x800 != 0, event: true, counter: initial, ..NONE };
             return (FD_BASE + slot as u64) as i64;
         }
     }
@@ -139,6 +154,13 @@ unsafe fn dns(slot: usize, query: &[u8], peer: [u8; 16]) {
 
 pub unsafe fn sendto(fd: u64, buf: *const u8, len: usize, dest: *const u8, dest_len: u64) -> i64 {
     let Some(slot) = slot_of(fd) else { return -9 };
+    if SOCKS[slot].event {
+        if len < 8 {
+            return -22;
+        }
+        SOCKS[slot].counter = SOCKS[slot].counter.saturating_add(core::ptr::read_unaligned(buf as *const u64));
+        return 8;
+    }
     if SOCKS[slot].stream {
         if SOCKS[slot].handle < 0 {
             return -107;
@@ -181,6 +203,9 @@ unsafe fn fill(slot: usize) {
 }
 
 unsafe fn readable(slot: usize) -> bool {
+    if SOCKS[slot].event {
+        return SOCKS[slot].counter > 0;
+    }
     fill(slot);
     let sock = &SOCKS[slot];
     if sock.stream { sock.rx_pos < sock.rx_len || sock.eof } else { sock.queued > 0 }
@@ -188,6 +213,17 @@ unsafe fn readable(slot: usize) -> bool {
 
 pub unsafe fn recvfrom(fd: u64, buf: *mut u8, len: usize, src: *mut u8, src_len: *mut u32) -> i64 {
     let Some(slot) = slot_of(fd) else { return -9 };
+    if SOCKS[slot].event {
+        if len < 8 {
+            return -22;
+        }
+        if SOCKS[slot].counter == 0 {
+            return -11;
+        }
+        core::ptr::write_unaligned(buf as *mut u64, SOCKS[slot].counter);
+        SOCKS[slot].counter = 0;
+        return 8;
+    }
     if !SOCKS[slot].stream {
         if SOCKS[slot].queued == 0 {
             return -11;

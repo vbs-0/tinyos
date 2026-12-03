@@ -129,7 +129,11 @@ unsafe fn readlink(path: *const u8, buffer: *mut u8, length: usize) -> i64 {
         .and_then(|fd| fd.parse::<u64>().ok())
         .is_some_and(|fd| tty::is_terminal(fd));
     if !terminal_link {
-        return -2;
+        return match read_path(path) {
+            Some(text) if length > 0 && !buffer.is_null() => fs::read_link(text, buffer, length),
+            Some(_) => -22,
+            None => -2,
+        };
     }
     if length == 0 {
         return -22;
@@ -299,6 +303,33 @@ unsafe fn raw_read(buffer: *mut u8, length: usize) -> u64 {
                 crate::desktop::tick(false);
             }
         }
+    }
+}
+
+/// Waits up to `timeout_ms` (forever when negative) for the next keyboard or pointer event over
+/// the program's window and writes it to `buffer` as four u32 words. Returns 1, or 0 on timeout.
+unsafe fn gfx_wait(buffer: *mut u8, timeout_ms: i64) -> i64 {
+    let start = crate::apic::ticks();
+    loop {
+        crate::virtio_input::poll();
+        crate::desktop::tick(false);
+        while let Some(byte) = next_input() {
+            if !crate::desktop::key(byte) && crate::desktop::gfx_focused() {
+                crate::gfx::push(crate::gfx::Event { kind: crate::gfx::KEY, x: byte as i32, y: 0, value: 1 });
+            }
+        }
+        if let Some(event) = crate::gfx::pop() {
+            let words = buffer as *mut u32;
+            core::ptr::write_unaligned(words, event.kind);
+            core::ptr::write_unaligned(words.add(1), event.x as u32);
+            core::ptr::write_unaligned(words.add(2), event.y as u32);
+            core::ptr::write_unaligned(words.add(3), event.value);
+            return 1;
+        }
+        if timeout_ms == 0 || (timeout_ms > 0 && crate::apic::ticks().wrapping_sub(start) * 10 >= timeout_ms as u64) {
+            return 0;
+        }
+        crate::tty::idle();
     }
 }
 
@@ -684,6 +715,22 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
                 count as u64
             }
         }
+        284 => crate::sock::eventfd(arg1, 0) as u64,
+        290 => crate::sock::eventfd(arg1, arg2) as u64,
+        520 => crate::gfx::open(arg1, arg2) as u64,
+        521 => {
+            crate::desktop::gfx_update();
+            0
+        }
+        522 => gfx_wait(arg1 as *mut u8, arg2 as i64) as u64,
+        523 => {
+            crate::gfx::close();
+            0
+        }
+        517 => match read_path(arg1 as *const u8) {
+            Some(path) => fs::write_file(path, &blob()[..BLOB_LEN]) as u64,
+            None => (-2i64) as u64,
+        },
         514 => {
             crate::pipe::capture(arg1 != 0);
             0
