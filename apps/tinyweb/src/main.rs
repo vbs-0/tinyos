@@ -6,7 +6,7 @@
 
 use std::arch::asm;
 use std::ffi::CString;
-use tinyweb::{url, Canvas, Page, Resources};
+use tinyweb::{url, Canvas, Images, Page, Resources};
 
 const W: usize = 960;
 const H: usize = 640;
@@ -50,6 +50,40 @@ fn fetch(address: &str) -> Option<(u16, Vec<u8>)> {
 
 struct Net {
     base: String,
+    images: Images,
+}
+
+/// Images beyond these are skipped, so one page cannot exhaust the machine.
+const MAX_IMAGES: usize = 40;
+const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_IMAGE_PIXELS: i64 = 8_000_000;
+
+impl Net {
+    /// Fetches the bytes of one image: `data:` inline, `file:` from the disk, HTTP through the kernel.
+    fn image_bytes(address: &str) -> Option<Vec<u8>> {
+        if let Some(path) = address.strip_prefix("file://") {
+            return std::fs::read(path).ok().filter(|b| b.len() <= MAX_IMAGE_BYTES);
+        }
+        if !address.starts_with("http") {
+            return None;
+        }
+        let (status, body) = fetch(address)?;
+        (status == 200 && body.len() <= MAX_IMAGE_BYTES).then_some(body)
+    }
+
+    fn load_images(&mut self, page: &Page) {
+        let mut pixels: i64 = 0;
+        for src in page.image_sources().into_iter().take(MAX_IMAGES) {
+            if pixels >= MAX_IMAGE_PIXELS {
+                break;
+            }
+            let address = url::resolve(&self.base, &src);
+            self.images.load(&src, || Net::image_bytes(&address));
+            if let Some((w, h)) = self.images.image_size(&src) {
+                pixels += w as i64 * h as i64;
+            }
+        }
+    }
 }
 
 impl Resources for Net {
@@ -60,6 +94,12 @@ impl Resources for Net {
         }
         let (status, body) = fetch(&address)?;
         (status == 200 && body.len() < 600_000).then(|| String::from_utf8_lossy(&body).into_owned())
+    }
+    fn image_size(&mut self, src: &str) -> Option<(i32, i32)> {
+        self.images.image_size(src)
+    }
+    fn image(&self, src: &str) -> Option<(i32, i32, &[u32])> {
+        self.images.image(src)
     }
 }
 
@@ -72,6 +112,7 @@ struct Browser {
     input: String,
     editing: bool,
     page: Page,
+    net: Net,
     scroll: i32,
     history: Vec<String>,
     status: String,
@@ -109,15 +150,28 @@ impl Browser {
         if record {
             self.history.push(self.address.clone());
         }
-        let mut net = Net { base: address.clone() };
-        self.page = Page::parse(&html, &mut net);
+        self.net = Net { base: address.clone(), images: Images::new() };
+        self.page = Page::parse(&html, &mut self.net);
         self.page.set_viewport_height(H as i32 - TOP);
-        self.page.layout(W as i32 - SCROLLBAR, &mut net);
+        self.page.layout(W as i32 - SCROLLBAR, &mut self.net);
         self.address = address;
         self.input = self.address.clone();
         self.editing = false;
         self.scroll = 0;
+        if self.page.image_sources().is_empty() {
+            self.status.clear();
+            return;
+        }
+        // Text first, images second: show the page now, then fetch the images and re-layout.
+        self.status = "images...".to_string();
+        self.draw(canvas);
+        if window {
+            unsafe { syscall(521, 0, 0, 0) };
+        }
+        self.net.load_images(&self.page);
+        self.page.layout(W as i32 - SCROLLBAR, &mut self.net);
         self.status.clear();
+        println!("tinyweb: {} images decoded", self.net.images.len());
     }
 
     fn back(&mut self, canvas: &mut Canvas, window: bool) {
@@ -128,7 +182,7 @@ impl Browser {
 
     fn draw(&self, canvas: &mut Canvas) {
         canvas.fill(0xffffff);
-        self.page.paint(canvas, 0, TOP, W as i32 - SCROLLBAR, self.viewport(), self.scroll, &tinyweb::NoResources);
+        self.page.paint(canvas, 0, TOP, W as i32 - SCROLLBAR, self.viewport(), self.scroll, &self.net);
         canvas.fill_rect(0, 0, W as i32, TOP, 0xff1b_2230);
         canvas.fill_rect(6, 4, 56, 22, 0xff40_4d66);
         canvas.draw_text(14, 7, "Back", 16, 0xffff_ffff);
@@ -164,11 +218,11 @@ fn main() {
     }
     let pixels = unsafe { std::slice::from_raw_parts_mut(pixels as *mut u32, W * H) };
     let mut canvas = Canvas { pixels, width: W, height: H };
-    let mut net = Net { base: String::new() };
+    let mut net = Net { base: String::new(), images: Images::new() };
     let mut page = Page::parse(START_PAGE, &mut net);
     page.set_viewport_height(H as i32 - TOP);
     page.layout(W as i32 - SCROLLBAR, &mut net);
-    let mut browser = Browser { address: String::new(), input: String::new(), editing: false, page, scroll: 0, history: Vec::new(), status: String::new() };
+    let mut browser = Browser { address: String::new(), input: String::new(), editing: false, page, net, scroll: 0, history: Vec::new(), status: String::new() };
     if let Some(target) = std::env::args().nth(1) {
         browser.open(&target, false, &mut canvas, true);
     }
