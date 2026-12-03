@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["kernel", "emu", "pkg", "userland", "gui"]
+exclude = ["tinyweb"]
 
 [profile.release]
 panic = "abort"
