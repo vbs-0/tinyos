@@ -899,6 +899,43 @@ fn find_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     (0..=haystack.len() - needle.len()).find(|&i| haystack[i..i + needle.len()].eq_ignore_ascii_case(needle))
 }
 
+/// Extracts the href out of an `<a ...>` tag body into LINKS[slot]. Returns the length on
+/// success. javascript: and bare fragment links are skipped - they do not navigate.
+unsafe fn extract_href(tag: &[u8], slot: usize) -> Option<usize> {
+    let mut at = 0usize;
+    while at + 4 < tag.len() {
+        if tag[at..at + 4].eq_ignore_ascii_case(b"href") {
+            at += 4;
+            while at < tag.len() && matches!(tag[at], b' ' | b'=' | b'\t' | b'\n' | b'\r') {
+                at += 1;
+            }
+            if at >= tag.len() {
+                return None;
+            }
+            let quote = tag[at];
+            let (start, end) = if quote == b'"' || quote == b'\'' {
+                let start = at + 1;
+                let end = tag[start..].iter().position(|b| *b == quote).map(|p| start + p).unwrap_or(tag.len());
+                (start, end)
+            } else {
+                let start = at;
+                let end = tag[start..].iter().position(|b| *b == b' ' || *b == b'\t').map(|p| start + p).unwrap_or(tag.len());
+                (start, end)
+            };
+            let value = &tag[start..end.min(tag.len())];
+            if value.is_empty() || ci_starts(value, b"javascript:") || value[0] == b'#' {
+                return None;
+            }
+            let n = value.len().min(95);
+            (&raw mut LINKS as *mut u8).add(slot * 96).copy_from_nonoverlapping(value.as_ptr(), n);
+            LINK_LENGTHS[slot] = n;
+            return Some(n);
+        }
+        at += 1;
+    }
+    None
+}
+
 const PAGE_SIZE: usize = 65536;
 static mut PAGE: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
 static mut PAGE_LEN: usize = 0;
@@ -917,6 +954,12 @@ static mut PAGE_HISTORY: [[u8; 96]; 8] = [[0; 96]; 8];
 static mut PAGE_HISTORY_LENGTHS: [usize; 8] = [0; 8];
 static mut PAGE_HISTORY_COUNT: usize = 0;
 static mut CURRENT_LINK: usize = 16;
+
+/// Screen-cell to link-index map, rebuilt every frame as the page renders. A cell holds
+/// link index + 1, or zero for non-link text. Clicks look up their cell here.
+const GRID_COLS: usize = 160;
+const GRID_ROWS: usize = 48;
+static mut LINK_GRID: [u8; GRID_COLS * GRID_ROWS] = [0; GRID_COLS * GRID_ROWS];
 
 unsafe fn browse_status(args: core::fmt::Arguments) {
     let text = line(args);
@@ -962,6 +1005,9 @@ unsafe fn browser_load() {
         return;
     }
     let page = core::slice::from_raw_parts_mut((&raw mut PAGE) as *mut u8, PAGE_SIZE);
+    LINK_COUNT = 0;
+    LINK_SELECTED = 0;
+    CURRENT_LINK = 16;
     match net::get(host, path, page) {
         Ok((status, length)) => {
             PAGE_LEN = length;
@@ -1003,6 +1049,11 @@ unsafe fn draw_browser(cx: i32, cy: i32, cw: i32, ch: i32, focused: bool) {
     let cols = ((cw - 16) / 8).max(8) as usize;
     let rows = ((ch - 52) / 16).max(1) as usize;
     let page = core::slice::from_raw_parts((&raw const PAGE) as *const u8, PAGE_LEN);
+    (&raw mut LINK_GRID as *mut u8).write_bytes(0, GRID_COLS * GRID_ROWS);
+    // Link extraction happens during this scan, so rebuild the table every frame - the
+    // click path only ever consumes the last completed frame's table.
+    LINK_COUNT = 0;
+    CURRENT_LINK = 16;
     let mut line_no = 0usize;
     let mut col = 0usize;
     let mut in_tag = false;
@@ -1045,9 +1096,37 @@ unsafe fn draw_browser(cx: i32, cy: i32, cw: i32, ch: i32, focused: bool) {
                 }
                 continue 'scan;
             }
+            // Anchors: <a href="..."> opens a link, </a> closes it. The href is recorded so
+            // the text can be coloured, hit-tested for clicks and cycled with Tab.
+            if rest.len() > 1 && (rest[0] == b'a' || rest[0] == b'A') && matches!(rest[1], b' ' | b'\t' | b'\n' | b'\r' | b'>') {
+                if let Some(gt) = rest.iter().position(|b| *b == b'>') {
+                    if LINK_COUNT < 16 {
+                        if let Some(href_len) = extract_href(&rest[..gt], LINK_COUNT) {
+                            let _ = href_len;
+                            CURRENT_LINK = LINK_COUNT;
+                            LINK_COUNT += 1;
+                        }
+                    }
+                }
+            } else if rest.len() > 2 && rest[0] == b'/' && (rest[1] == b'a' || rest[1] == b'A') && (rest[2] == b'>' || rest[2] == b' ') {
+                CURRENT_LINK = 16;
+            }
             in_tag = true;
-            if line_no >= BROWSE_SCROLL && line_no < BROWSE_SCROLL + rows && col > 0 {
-                col = cols; // force a break at block tags
+            // Only block-level tags force a line break; inline tags like <a> or <b> flow
+            // with the text instead of splitting every phrase onto its own line.
+            let mut skip = 0usize;
+            if skip < rest.len() && rest[skip] == b'/' {
+                skip = 1;
+            }
+            let name_start = skip;
+            while skip < rest.len() && rest[skip].is_ascii_alphanumeric() {
+                skip += 1;
+            }
+            let name = &rest[name_start..skip];
+            let inline: &[&[u8]] = &[b"a", b"b", b"i", b"em", b"span", b"strong", b"u", b"s", b"small", b"big", b"code", b"font", b"sub", b"sup", b"tt", b"q", b"abbr", b"cite", b"kbd", b"mark", b"time", b"var", b"ins", b"del", b"img", b"input", b"button", b"label"];
+            let inline = inline.iter().any(|tag| name.eq_ignore_ascii_case(tag));
+            if !inline && line_no >= BROWSE_SCROLL && line_no < BROWSE_SCROLL + rows && col > 0 {
+                col = cols;
             }
             continue;
         }
@@ -1100,7 +1179,11 @@ unsafe fn draw_browser(cx: i32, cy: i32, cw: i32, ch: i32, focused: bool) {
             } else {
                 0x00C8_D8E8
             };
-            glyph(cx + 8 + col as i32 * 8, cy + 44 + (line_no - BROWSE_SCROLL) as i32 * 16, byte, colour);
+            let (sx, sy) = (col, line_no - BROWSE_SCROLL);
+            glyph(cx + 8 + sx as i32 * 8, cy + 44 + sy as i32 * 16, byte, colour);
+            if CURRENT_LINK < 16 && sx < GRID_COLS && sy < GRID_ROWS {
+                (&raw mut LINK_GRID as *mut u8).add(sy * GRID_COLS + sx).write((CURRENT_LINK + 1) as u8);
+            }
         }
         col += 1;
     }
@@ -1118,30 +1201,63 @@ unsafe fn draw_browser(cx: i32, cy: i32, cw: i32, ch: i32, focused: bool) {
     }
 }
 
+/// Resolves a link target against the current URL and loads it: absolute http(s), protocol
+/// relative, root relative and plain relative links are all handled.
+unsafe fn navigate_link(selected: usize) {
+    if selected >= LINK_COUNT {
+        return;
+    }
+    let length = LINK_LENGTHS[selected];
+    if length == 0 {
+        return;
+    }
+    let link_bytes = core::slice::from_raw_parts((&raw const LINKS) as *const u8, 16 * 96);
+    let target = &link_bytes[selected * 96..selected * 96 + length];
+    let url_bytes = core::slice::from_raw_parts((&raw const URL) as *const u8, URL_LEN);
+    let cur = if ci_starts(url_bytes, b"http://") { &url_bytes[7..] } else { url_bytes };
+    let host_len = cur.iter().position(|b| *b == b'/').unwrap_or(cur.len());
+    let mut resolved = [0u8; 96];
+    let mut used;
+    if ci_starts(target, b"http://") || ci_starts(target, b"https://") {
+        used = length.min(96);
+        resolved[..used].copy_from_slice(&target[..used]);
+    } else if length > 2 && target[0] == b'/' && target[1] == b'/' {
+        used = (length - 2).min(96);
+        resolved[..used].copy_from_slice(&target[2..2 + used]);
+    } else if target[0] == b'/' {
+        let hl = host_len.min(95);
+        resolved[..hl].copy_from_slice(&cur[..hl]);
+        used = hl;
+        let copy = length.min(96 - used);
+        resolved[used..used + copy].copy_from_slice(&target[..copy]);
+        used += copy;
+    } else {
+        // relative to the current directory: everything up to the last '/'
+        let dir_len = match cur.iter().rposition(|b| *b == b'/') {
+            Some(p) if p >= host_len => p + 1,
+            _ => host_len,
+        };
+        let dl = dir_len.min(95);
+        resolved[..dl].copy_from_slice(&cur[..dl]);
+        used = dl;
+        if used < 96 && (used == 0 || resolved[used - 1] != b'/') {
+            resolved[used] = b'/';
+            used += 1;
+        }
+        let copy = length.min(96 - used);
+        resolved[used..used + copy].copy_from_slice(&target[..copy]);
+        used += copy;
+    }
+    (&raw mut URL as *mut u8).copy_from_nonoverlapping(resolved.as_ptr(), used);
+    URL_LEN = used;
+    browser_load();
+}
+
 unsafe fn key_browser(byte: u8) {
     match byte {
         b'\n' | b'\r' => {
-            if LINK_COUNT > 0 {
-                let selected = LINK_SELECTED.min(LINK_COUNT - 1);
-                let length = LINK_LENGTHS[selected];
-                let mut target = [0u8; 96];
-                let link_bytes = core::slice::from_raw_parts((&raw const LINKS) as *const u8, 16 * 96);
-                target[..length].copy_from_slice(&link_bytes[selected * 96..selected * 96 + length]);
-                let url_bytes = core::slice::from_raw_parts((&raw const URL) as *const u8, URL_LEN);
-                let host_len = url_bytes.iter().position(|b| *b == b'/').unwrap_or(URL_LEN);
-                let host = &url_bytes[..host_len];
-                let mut resolved = [0u8; 96];
-                let mut used = 0usize;
-                if length > 0 && target[0] == b'/' {
-                    resolved[..host_len].copy_from_slice(host);
-                    used = host_len;
-                }
-                let copy = length.min(96 - used);
-                resolved[used..used + copy].copy_from_slice(&target[..copy]);
-                used += copy;
-                (&raw mut URL as *mut u8).copy_from_nonoverlapping(resolved.as_ptr(), used);
-                URL_LEN = used;
-                browser_load();
+            if LINK_COUNT > 0 && URL_FRESH {
+                navigate_link(LINK_SELECTED.min(LINK_COUNT - 1));
             } else {
                 browser_load();
             }
@@ -1218,6 +1334,15 @@ unsafe fn click_browser(cx: i32, cy: i32, cw: i32, ch: i32) {
     }
     if hover(cx + cw - 92, cy + 8, 76, 24) {
         browser_load();
+        return;
+    }
+    // Link hit test: the render pass records which link owns each screen cell.
+    let (gx, gy) = ((MX - (cx + 8)) / 8, (MY - (cy + 44)) / 16);
+    if gx >= 0 && gy >= 0 && (gx as usize) < GRID_COLS && (gy as usize) < GRID_ROWS {
+        let cell = (&raw const LINK_GRID as *const u8).add(gy as usize * GRID_COLS + gx as usize).read();
+        if cell > 0 {
+            navigate_link((cell - 1) as usize);
+        }
     }
     let _ = (cx, cy);
 }
@@ -1930,6 +2055,7 @@ unsafe fn poll_mouse() {
             match WINS[index].app {
                 App::Files => FILE_SCROLL = (FILE_SCROLL - wheel as i32).clamp(0, (ROW_COUNT as i32 - 4).max(0)),
                 App::Software => SOFT_SCROLL = (SOFT_SCROLL - wheel as i32).max(0),
+                App::Browser => BROWSE_SCROLL = (BROWSE_SCROLL as i32 - wheel as i32 * 3).clamp(0, BROWSE_LINES.saturating_sub(1) as i32) as usize,
                 _ => {}
             }
             DIRTY = true;
