@@ -150,7 +150,14 @@ unsafe fn clipboard_write(data: &[u8]) -> bool {
     true
 }
 
-const RAM_BYTES: usize = 768 << 20;
+/// Guest memory: 768 MB, or `TINYOS_RAM_MB` (at least 192) on a computer with little free memory.
+fn ram_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let mb = std::env::var("TINYOS_RAM_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(768);
+        mb.clamp(192, 3072) << 20
+    })
+}
 const FB_GPA: u64 = 0x8000_0000;
 const FB_BYTES: usize = 4 << 20;
 pub const FB_WIDTH: u32 = 1280;
@@ -355,7 +362,7 @@ fn build_guest_tables(ram: &mut [u8], image: &Image, apic_hz: u64) {
     ram[descriptor..descriptor + 48].fill(0);
     put32(ram, MEMORY_MAP, 7);
     put64(ram, MEMORY_MAP + 8, 0x10_0000);
-    put64(ram, MEMORY_MAP + 24, (RAM_BYTES as u64 - 0x10_0000) / 4096);
+    put64(ram, MEMORY_MAP + 24, (ram_bytes() as u64 - 0x10_0000) / 4096);
 
     ram[BOOT_INFO as usize..BOOT_INFO as usize + 96].fill(0);
     put64(ram, BOOT_INFO, u64::from_le_bytes(*b"TNYBOOT1"));
@@ -412,7 +419,7 @@ impl Devices {
     }
 
     unsafe fn slice(&self, gpa: u64, len: usize) -> Option<&'static mut [u8]> {
-        if gpa as usize + len > RAM_BYTES {
+        if gpa as usize + len > ram_bytes() {
             return None;
         }
         Some(std::slice::from_raw_parts_mut(self.ram.add(gpa as usize), len))
@@ -703,7 +710,7 @@ fn run_vm(pe: Vec<u8>, disk: Option<std::fs::File>) -> Result<(), String> {
             return Err(format!("WHvSetupPartition failed (0x{status:08X})"));
         }
 
-        let ram_layout = std::alloc::Layout::from_size_align(RAM_BYTES, 4096).unwrap();
+        let ram_layout = std::alloc::Layout::from_size_align(ram_bytes(), 4096).unwrap();
         let ram = std::alloc::alloc_zeroed(ram_layout);
         let fb_layout = std::alloc::Layout::from_size_align(FB_BYTES, 4096).unwrap();
         let fb = std::alloc::alloc_zeroed(fb_layout);
@@ -712,11 +719,11 @@ fn run_vm(pe: Vec<u8>, disk: Option<std::fs::File>) -> Result<(), String> {
         }
         FB_POINTER.store(fb as usize, Ordering::SeqCst);
 
-        let guest = std::slice::from_raw_parts_mut(ram, RAM_BYTES);
+        let guest = std::slice::from_raw_parts_mut(ram, ram_bytes());
         let image = load_pe(&pe, guest, LOAD_ADDRESS)?;
         build_guest_tables(guest, &image, apic_hz);
 
-        let status = (api.map_gpa)(partition, ram as *const c_void, 0, RAM_BYTES as u64, 7);
+        let status = (api.map_gpa)(partition, ram as *const c_void, 0, ram_bytes() as u64, 7);
         if status < 0 {
             return Err(format!("map RAM failed (0x{status:08X})"));
         }

@@ -59,6 +59,7 @@ pub struct Page {
     styles: Vec<style::Style>,
     layout: layout::Layout,
     title: String,
+    viewport_height: i32,
 }
 
 impl Page {
@@ -78,14 +79,19 @@ impl Page {
             }
         }
         let title = dom.find("title").map(|t| dom.text_content(t).split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
-        Page { dom, css, styles: Vec::new(), layout: layout::Layout { items: Vec::new(), links: Vec::new(), width: 0, height: 0 }, title }
+        Page { dom, css, styles: Vec::new(), layout: layout::Layout { items: Vec::new(), links: Vec::new(), width: 0, height: 0, background: 0 }, title, viewport_height: 600 }
     }
 
     /// Styles and lays the page out for a viewport `width` pixels wide.
     pub fn layout(&mut self, width: i32, res: &mut dyn Resources) {
         let sheets: Vec<css::Stylesheet> = self.css.iter().map(|text| css::parse_stylesheet(text, width)).collect();
-        self.styles = style::compute(&self.dom, &sheets, width);
+        self.styles = style::compute(&self.dom, &sheets, width, self.viewport_height);
         self.layout = layout::layout(&self.dom, &self.styles, width, res);
+    }
+
+    /// The height of the window the page is shown in, for `vh` units. Set it before `layout`.
+    pub fn set_viewport_height(&mut self, height: i32) {
+        self.viewport_height = height;
     }
 
     pub fn title(&self) -> &str {

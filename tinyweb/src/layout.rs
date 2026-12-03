@@ -27,6 +27,8 @@ pub struct Layout {
     pub links: Vec<LinkRect>,
     pub width: i32,
     pub height: i32,
+    /// The page background, which covers the whole canvas (the root's, or else the body's).
+    pub background: u32,
 }
 
 /// The built-in font is monospaced and half as wide as it is tall.
@@ -84,15 +86,23 @@ struct Cx<'a> {
     res: &'a mut dyn Resources,
     items: Vec<Item>,
     links: Vec<LinkRect>,
+    /// The element whose background went to the canvas and so is not painted again as a box.
+    canvas_owner: Option<NodeId>,
 }
 
 pub fn layout(dom: &Dom, styles: &[Style], width: i32, res: &mut dyn Resources) -> Layout {
-    let mut cx = Cx { dom, st: styles, res, items: Vec::new(), links: Vec::new() };
     let root = dom.find("html").unwrap_or(0);
+    let body = dom.find("body").filter(|&b| styles[b].background >> 24 != 0);
+    let (background, canvas_owner) = if styles[root].background >> 24 != 0 {
+        (styles[root].background, Some(root))
+    } else {
+        (body.map_or(0, |b| styles[b].background), body)
+    };
+    let mut cx = Cx { dom, st: styles, res, items: Vec::new(), links: Vec::new(), canvas_owner };
     let (mut y, mut pending) = (0, 0);
     cx.layout_box(root, 0, &mut y, width, &mut pending, false, None);
     y += pending;
-    Layout { items: cx.items, links: cx.links, width, height: y }
+    Layout { items: cx.items, links: cx.links, width, height: y, background }
 }
 
 impl<'a> Cx<'a> {
@@ -182,7 +192,7 @@ impl<'a> Cx<'a> {
         *y += (*pending).max(own_top);
         *pending = 0;
         let top = *y;
-        let background = if s.background >> 24 != 0 && s.visible {
+        let background = if s.background >> 24 != 0 && s.visible && self.canvas_owner != Some(node) {
             self.items.push(Item::Rect { x: 0, y: 0, w: 0, h: 0, color: s.background });
             Some(self.items.len() - 1)
         } else {
@@ -618,7 +628,7 @@ impl<'a> Cx<'a> {
                 if matches!(tag.as_str(), "input" | "button" | "select" | "textarea") {
                     let mut atoms = Vec::new();
                     // Controls know their own width.
-                    let probe = Cx { dom, st, res: &mut NoResources, items: Vec::new(), links: Vec::new() };
+                    let probe = Cx { dom, st, res: &mut NoResources, items: Vec::new(), links: Vec::new(), canvas_owner: None };
                     let mut probe = probe;
                     probe.control(id, tag, None, &mut atoms);
                     let w = atoms.first().map_or(0, |a| a.w);

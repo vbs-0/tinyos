@@ -27,6 +27,11 @@ image:
 test:
 	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-test.ps1
 
+# The tinyweb app is a Linux/musl program baked into the kernel as /bin/tinyweb.
+tinyweb:
+	cd apps/tinyweb && cargo build --release
+	cp apps/tinyweb/target/x86_64-unknown-linux-musl/release/tinyweb kernel/assets/tinyweb
+
 clean:
 	cargo clean
 

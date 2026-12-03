@@ -23,6 +23,23 @@ impl Canvas<'_> {
         self.pixels.fill(color & 0x00ff_ffff);
     }
 
+    fn whole(&self) -> Clip {
+        Clip { x0: 0, y0: 0, x1: self.width as i32, y1: (self.pixels.len() / self.width.max(1)) as i32 }
+    }
+
+    /// Fills a rectangle, clipped to the canvas. `color` is `0xAARRGGBB`.
+    pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
+        let clip = self.whole();
+        self.rect(&clip, x, y, w, h, color);
+    }
+
+    /// Draws a line of text with the built-in font and returns its width in pixels.
+    pub fn draw_text(&mut self, x: i32, y: i32, string: &str, size: i32, color: u32) -> i32 {
+        let clip = self.whole();
+        text(self, &clip, x, y, string, size, color, false, false, false, false);
+        string.chars().count() as i32 * cell_width(size)
+    }
+
     fn put(&mut self, clip: &Clip, x: i32, y: i32, color: u32) {
         if x < clip.x0 || y < clip.y0 || x >= clip.x1 || y >= clip.y1 {
             return;
@@ -121,6 +138,7 @@ fn text(canvas: &mut Canvas, clip: &Clip, x: i32, y: i32, text: &str, size: i32,
 /// Paints the page into the rectangle `(ox, oy, w, h)` of the canvas, `scroll` pixels down the document.
 pub fn paint(layout: &Layout, canvas: &mut Canvas, ox: i32, oy: i32, w: i32, h: i32, scroll: i32, res: &dyn Resources) {
     let clip = Clip { x0: ox.max(0), y0: oy.max(0), x1: (ox + w).min(canvas.width as i32), y1: (oy + h).min(canvas.height as i32) };
+    canvas.rect(&clip, ox, oy, w, h, layout.background);
     let shift = oy - scroll;
     let visible = |y: i32, height: i32| y + shift + height >= clip.y0 && y + shift < clip.y1;
     for item in &layout.items {

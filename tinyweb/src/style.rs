@@ -372,8 +372,47 @@ fn border_width(token: &str) -> Option<f32> {
     }
 }
 
-fn apply(style: &mut Style, parent: &Style, decl: &Declaration) {
-    let value = decl.value.trim();
+/// Rewrites `vw`, `vh`, `vmin` and `vmax` lengths into pixels for a viewport of `(width, height)`.
+fn expand_viewport_units(value: &str, viewport: (f32, f32)) -> String {
+    if !(value.contains("vw") || value.contains("vh") || value.contains("vmin") || value.contains("vmax")) {
+        return value.to_string();
+    }
+    let mut out = String::new();
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.' || (i == start && bytes[i] == b'-')) {
+            i += 1;
+        }
+        if i > start {
+            let number = value[start..i].parse::<f32>().ok();
+            let rest = &value[i..];
+            let unit = ["vmin", "vmax", "vw", "vh"].into_iter().find(|u| rest.starts_with(u));
+            if let (Some(n), Some(unit)) = (number, unit) {
+                let base = match unit {
+                    "vw" => viewport.0,
+                    "vh" => viewport.1,
+                    "vmin" => viewport.0.min(viewport.1),
+                    _ => viewport.0.max(viewport.1),
+                };
+                out.push_str(&format!("{}px", n * base / 100.0));
+                i += unit.len();
+                continue;
+            }
+            out.push_str(&value[start..i]);
+        } else {
+            let ch = value[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn apply(style: &mut Style, parent: &Style, decl: &Declaration, viewport: (f32, f32)) {
+    let expanded = expand_viewport_units(&decl.value, viewport);
+    let value = expanded.trim();
     let lower = value.to_ascii_lowercase();
     let font = style.font_size;
     let name = decl.name.as_str();
@@ -602,7 +641,8 @@ fn apply(style: &mut Style, parent: &Style, decl: &Declaration) {
 }
 
 /// Computes the style of every node. `author` are the page's stylesheets in source order.
-pub fn compute(dom: &Dom, author: &[Stylesheet], width: i32) -> Vec<Style> {
+pub fn compute(dom: &Dom, author: &[Stylesheet], width: i32, height: i32) -> Vec<Style> {
+    let viewport = (width as f32, height as f32);
     let ua = css::parse_stylesheet(UA_CSS, width);
     let mut styles: Vec<Style> = Vec::with_capacity(dom.nodes.len());
     for id in 0..dom.nodes.len() {
@@ -639,10 +679,10 @@ pub fn compute(dom: &Dom, author: &[Stylesheet], width: i32) -> Vec<Style> {
                 found.sort_by_key(|(key, _)| *key);
                 // Font size first, so em units in the other properties see the final size.
                 for (_, declaration) in found.iter().filter(|(_, d)| d.name == "font-size" || d.name == "font") {
-                    apply(&mut style, &parent_style, declaration);
+                    apply(&mut style, &parent_style, declaration, viewport);
                 }
                 for (_, declaration) in found.iter().filter(|(_, d)| d.name != "font-size") {
-                    apply(&mut style, &parent_style, declaration);
+                    apply(&mut style, &parent_style, declaration, viewport);
                 }
                 for side in 0..4 {
                     if style.border_color[side] == CURRENT {

@@ -29,6 +29,20 @@ tinyos> wc -c /bin/busybox.static
 `pkg install` downloads the real `.apk` from the Alpine CDN, checks its SHA-1 against the
 repository index, extracts it, and the shell then runs its binaries as ordinary Linux programs.
 
+## tinyweb: our own browser engine
+
+Run `tinyweb https://news.ycombinator.com/` in Terminal. It opens a window drawn by **tinyweb**, an
+HTML and CSS engine written from scratch in safe Rust (`tinyweb/`), not a port. It fetches pages
+through the kernel (HTTPS through the emulator's TLS), applies external stylesheets, lays out blocks,
+text, lists and tables, and handles the address bar (Ctrl+L), the wheel, Space and `b` to page, links
+and Backspace for Back.
+
+![Hacker News in tinyweb](docs/evidence/tinyweb-hn.png)
+
+It has no JavaScript, floats, flexbox or images yet, so modern sites look wrong; static and
+table-based pages look right. The engine is a separate crate with its own workspace and README, so
+`tinyweb/` can be published as its own repository unchanged (`git subtree split -P tinyweb`).
+
 ## The Browser app: real websites in the emulator
 
 Open **Browser** and the page you see is the real thing: the emulator runs the Chrome or Edge on your

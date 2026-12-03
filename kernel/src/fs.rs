@@ -32,6 +32,8 @@ static ENTRIES: &[Entry] = &[
     // TinyOS's SDL 1.2: draws into a program window (see gfx.rs). Base entries win over the
     // package store, so installing netsurf-framebuffer still runs this instead of sdl12-compat.
     Entry { path: "/usr/lib/libSDL-1.2.so.0", is_dir: false, data: include_bytes!("../assets/libSDL-1.2.so.0") },
+    // The tinyweb browser engine in a window (apps/tinyweb): run `tinyweb <url>`.
+    Entry { path: "/bin/tinyweb", is_dir: false, data: include_bytes!("../assets/tinyweb") },
     Entry { path: "/proc", is_dir: true, data: b"" },
     Entry { path: "/dev", is_dir: true, data: b"" },
     Entry { path: TTY_PATH, is_dir: false, data: b"" },

@@ -35,6 +35,10 @@ including every failure and its fix, lives in `docs/case-study.md`.
   pointer, dragging, maximize/restore, taskbar and start menu. Files opens files in the Editor.
 - **NetSurf**: Alpine's netsurf-framebuffer runs in a TinyOS window through a 17 KB SDL 1.2 shim;
   CSS, tables and HTTPS pages render (`docs/evidence/netsurf-https.png`). No JavaScript.
+- **tinyweb**: our own browser engine (`tinyweb/`, safe `no_std` Rust, 9 tests) and its TinyOS
+  window (`apps/tinyweb`, run `tinyweb <url>`): HTML, CSS cascade, block/inline/table layout, links,
+  scrolling, address bar. Hacker News renders (`docs/evidence/tinyweb-hn.png`). No JavaScript,
+  floats, flex/grid or images yet.
 - **Browser**: under the emulator it shows the real page, drawn by the PC's Chrome or Edge through
   the DevTools protocol (JavaScript, CSS, images, sign-ins; pointer, wheel and keys forwarded;
   `docs/evidence/browser-google-search.png`, `scripts/web-test.py`). Without a host browser, and on
