@@ -5,15 +5,22 @@
 
 use std::path::{Path, PathBuf};
 use std::{env, fs};
-use tinyweb::{Canvas, Page, Resources};
+use tinyweb::{Canvas, Images, Page, Resources};
 
 struct Files {
     directory: PathBuf,
+    images: Images,
 }
 
 impl Resources for Files {
     fn stylesheet(&mut self, href: &str) -> Option<String> {
         fs::read_to_string(self.directory.join(href)).ok()
+    }
+    fn image_size(&mut self, src: &str) -> Option<(i32, i32)> {
+        self.images.image_size(src)
+    }
+    fn image(&self, src: &str) -> Option<(i32, i32, &[u32])> {
+        self.images.image(src)
     }
 }
 
@@ -65,9 +72,14 @@ fn main() {
     let width: i32 = args.get(3).and_then(|w| w.parse().ok()).unwrap_or(800);
     let max_height: i32 = args.get(4).and_then(|h| h.parse().ok()).unwrap_or(0);
     let html = fs::read_to_string(&args[1]).expect("cannot read the page");
-    let mut files = Files { directory: Path::new(&args[1]).parent().map(Path::to_path_buf).unwrap_or_default() };
+    let mut files = Files { directory: Path::new(&args[1]).parent().map(Path::to_path_buf).unwrap_or_default(), images: Images::new() };
     let mut page = Page::parse(&html, &mut files);
+    for src in page.image_sources() {
+        let path = files.directory.join(&src);
+        files.images.load(&src, || fs::read(&path).ok());
+    }
     page.layout(width, &mut files);
+    eprintln!("{} images decoded", files.images.len());
     let height = if max_height > 0 { max_height } else { page.height().max(1) };
     let mut pixels = vec![0u32; width as usize * height as usize];
     let mut canvas = Canvas { pixels: &mut pixels, width: width as usize, height: height as usize };

@@ -14,9 +14,10 @@ categories = ["no-std", "rendering", "web-programming"]
 
 [dependencies]
 font8x8 = { version = "0.3.1", default-features = false }
-
-[dev-dependencies]
-miniz_oxide = "0.9.1"
+# zlib inflate for the PNG decoder (no_std with the alloc feature).
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+# JPEG decoding. PNG and GIF are decoded by tinyweb itself.
+zune-jpeg = { version = "0.4.14", default-features = false }
 
 [profile.release]
 opt-level = 3

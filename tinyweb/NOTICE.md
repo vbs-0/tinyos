@@ -14,4 +14,6 @@ behave:
 Third-party code that ships with this crate:
 
 - `font8x8` (MIT), the 8x8 bitmap glyphs, whose data is in the public domain.
-- `miniz_oxide` (MIT / Zlib / Apache-2.0), only for the PNG-writing example and tests.
+- `miniz_oxide` (MIT / Zlib / Apache-2.0): zlib inflate for the PNG decoder, and deflate for the
+  PNG-writing example.
+- `zune-jpeg` (MIT / Apache-2.0 / Zlib): JPEG decoding. PNG and GIF are decoded by tinyweb itself.

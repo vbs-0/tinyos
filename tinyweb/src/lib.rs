@@ -1,6 +1,6 @@
 //! tinyweb: a tiny HTML and CSS rendering engine.
 //!
-//! `no_std` (needs `alloc`), no unsafe code, no dependency but a bitmap font. Parse a page, lay it
+//! `no_std` (needs `alloc`), no unsafe code in the engine itself. Parse a page, lay it
 //! out for a width, paint it into any `&mut [u32]` framebuffer, and ask which link is under a point:
 //!
 //! ```
@@ -20,6 +20,7 @@
 extern crate alloc;
 
 pub mod css;
+pub mod decode;
 pub mod dom;
 pub mod html;
 pub mod layout;
@@ -27,6 +28,7 @@ pub mod paint;
 pub mod style;
 pub mod url;
 
+pub use decode::Raster;
 pub use paint::Canvas;
 
 use alloc::string::{String, ToString};
@@ -52,6 +54,63 @@ pub trait Resources {
 pub struct NoResources;
 
 impl Resources for NoResources {}
+
+/// An image cache: the embedder fetches the bytes (however it likes), the engine decodes them.
+/// Keys are the `src` attributes exactly as written in the page. Embedders that also load
+/// stylesheets wrap this and delegate the image methods to it.
+pub struct Images {
+    map: alloc::collections::BTreeMap<String, Option<decode::Raster>>,
+}
+
+impl Images {
+    pub fn new() -> Images {
+        Images { map: alloc::collections::BTreeMap::new() }
+    }
+
+    /// Decodes `bytes` and stores the image under `src`; a `data:` URL is decoded from itself.
+    /// Undecodable images are remembered as missing so they are not fetched twice.
+    pub fn add(&mut self, src: &str, bytes: &[u8]) {
+        if self.map.contains_key(src) {
+            return;
+        }
+        self.map.insert(src.to_string(), decode::decode(bytes));
+    }
+
+    /// Handles one image source the way a browser would: inline `data:` or embedder-fetched bytes.
+    /// `fetch` is only called for URLs that are not `data:`.
+    pub fn load(&mut self, src: &str, mut fetch: impl FnMut() -> Option<Vec<u8>>) {
+        if self.map.contains_key(src) {
+            return;
+        }
+        let bytes = if src.starts_with("data:") { decode::data_url(src) } else { fetch() };
+        match bytes {
+            Some(bytes) => self.add(src, &bytes),
+            None => {
+                self.map.insert(src.to_string(), None);
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.values().filter(|r| r.is_some()).count()
+    }
+}
+
+impl Default for Images {
+    fn default() -> Images {
+        Images::new()
+    }
+}
+
+impl Resources for Images {
+    fn image_size(&mut self, src: &str) -> Option<(i32, i32)> {
+        self.map.get(src)?.as_ref().map(|r| (r.width, r.height))
+    }
+    fn image(&self, src: &str) -> Option<(i32, i32, &[u32])> {
+        let raster = self.map.get(src)?.as_ref()?;
+        Some((raster.width, raster.height, &raster.pixels))
+    }
+}
 
 pub struct Page {
     dom: dom::Dom,
