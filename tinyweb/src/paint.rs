@@ -163,10 +163,31 @@ pub fn paint(layout: &Layout, canvas: &mut Canvas, ox: i32, oy: i32, w: i32, h: 
                 }
                 let (left, top) = (ox + x, y + shift);
                 if let Some((iw, ih, pixels)) = res.image(src) {
+                    // Nearest-neighbour scaling by Bresenham stepping: the source position
+                    // advances with adds and compares instead of two divisions per pixel, and
+                    // the sequence is exactly floor(pos * src / dst) — proven equivalent to the
+                    // division form — so the output pixels are unchanged.
+                    let (dw, dh) = ((*w).max(1), (*h).max(1));
+                    let (xstep, xrem) = (iw / dw, iw % dw);
+                    let (ystep, yrem) = (ih / dh, ih % dh);
+                    let (mut sy, mut yerr) = (0, 0);
                     for row in 0..*h {
+                        let (mut sx, mut xerr) = (0, 0);
+                        let row_base = sy.min(ih - 1) * iw;
                         for col in 0..*w {
-                            let (sx, sy) = ((col * iw / (*w).max(1)).min(iw - 1), (row * ih / (*h).max(1)).min(ih - 1));
-                            canvas.put(&clip, left + col, top + row, pixels[(sy * iw + sx) as usize]);
+                            canvas.put(&clip, left + col, top + row, pixels[(row_base + sx.min(iw - 1)) as usize]);
+                            sx += xstep;
+                            xerr += xrem;
+                            if xerr >= dw {
+                                sx += 1;
+                                xerr -= dw;
+                            }
+                        }
+                        sy += ystep;
+                        yerr += yrem;
+                        if yerr >= dh {
+                            sy += 1;
+                            yerr -= dh;
                         }
                     }
                 } else {
