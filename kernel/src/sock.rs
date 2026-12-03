@@ -275,7 +275,7 @@ unsafe fn expired(start: u64, timeout_ms: i64) -> bool {
     timeout_ms >= 0 && (crate::apic::ticks().wrapping_sub(start)) * 10 >= timeout_ms as u64
 }
 
-/// poll(2): sockets report real readiness, other descriptors are always ready.
+/// poll(2): sockets and terminals report real read readiness.
 pub unsafe fn poll(fds: *mut u8, count: usize, timeout_ms: i64) -> i64 {
     let start = crate::apic::ticks();
     loop {
@@ -295,6 +295,11 @@ pub unsafe fn poll(fds: *mut u8, count: usize, timeout_ms: i64) -> i64 {
                     }
                     None => revents = 0x20,
                 }
+            } else if fd >= 0 && crate::tty::is_terminal(fd as u64) {
+                if events & 1 != 0 && crate::tty::input_ready() {
+                    revents |= 1;
+                }
+                revents |= events & 4;
             } else if fd >= 0 {
                 revents = events & 5;
             }
@@ -306,6 +311,7 @@ pub unsafe fn poll(fds: *mut u8, count: usize, timeout_ms: i64) -> i64 {
         if ready > 0 || timeout_ms == 0 || expired(start, timeout_ms) {
             return ready;
         }
+        crate::tty::idle();
         crate::desktop::tick(true);
     }
 }
@@ -332,7 +338,13 @@ pub unsafe fn select(count: usize, read: *mut u64, write: *mut u64, timeout_ms: 
             let wants_write = want_write[w] & bit != 0;
             let socket = is_sock(fd as u64);
             let usable = if socket { slot_of(fd as u64) } else { None };
-            if wants_read && (!socket || usable.map_or(false, |slot| readable(slot))) {
+            if wants_read && if socket {
+                usable.is_some_and(|slot| readable(slot))
+            } else if crate::tty::is_terminal(fd as u64) {
+                crate::tty::input_ready()
+            } else {
+                true
+            } {
                 got_read[w] |= bit;
                 ready += 1;
             }
@@ -352,6 +364,7 @@ pub unsafe fn select(count: usize, read: *mut u64, write: *mut u64, timeout_ms: 
             }
             return ready;
         }
+        crate::tty::idle();
         crate::desktop::tick(true);
     }
 }

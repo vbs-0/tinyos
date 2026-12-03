@@ -21,6 +21,9 @@ const TITLE: i32 = 28;
 const BAR: i32 = 40;
 const COLS: usize = 80;
 const ROWS: usize = 24;
+const MAX_COLS: usize = SW as usize / 8;
+const MAX_ROWS: usize = SH as usize / 16;
+const TERM_PAD: i32 = 7;
 const CYCLES_PER_MS: u64 = 2_000_000;
 
 const TEXT: u32 = 0x00E6_EAF2;
@@ -62,7 +65,7 @@ fn app_name(app: App) -> &'static str {
 
 fn app_size(app: App) -> (i32, i32) {
     match app {
-        App::Terminal => (COLS as i32 * 8 + 14, ROWS as i32 * 16 + TITLE + 14),
+        App::Terminal => (COLS as i32 * 8 + 2 * TERM_PAD + 2, ROWS as i32 * 16 + TITLE + 2 * TERM_PAD + 1),
         App::Files => (560, 460),
         App::Software => (640, 470),
         App::Monitor => (460, 340),
@@ -121,7 +124,7 @@ static mut BOOT_FRAMES: u64 = 0;
 pub static mut SYSCALLS: u64 = 0;
 static mut HISTORY: [u8; 60] = [0; 60];
 
-static mut TERM: [[u8; COLS]; ROWS] = [[b' '; COLS]; ROWS];
+static mut TERM: [[u8; MAX_COLS]; MAX_ROWS] = [[b' '; MAX_COLS]; MAX_ROWS];
 static mut TERM_ROW: usize = 0;
 static mut TERM_COL: usize = 0;
 
@@ -287,69 +290,375 @@ pub unsafe fn init(info: GopInfo) {
 
 // ---------------------------------------------------------------- terminal
 
+// Cell attributes: bits 0-4 foreground (0 = default, n = palette index n-1), bits 5-9 background
+// (same), bit 10 bold, bit 11 underline, bit 12 reverse.
+static mut TERM_ROWS: usize = ROWS;
+static mut TERM_COLS: usize = COLS;
+static mut ATTR: [[u16; MAX_COLS]; MAX_ROWS] = [[0; MAX_COLS]; MAX_ROWS];
+static mut CUR_ATTR: u16 = 0;
+static mut SAVED_SCREEN: [[u8; MAX_COLS]; MAX_ROWS] = [[b' '; MAX_COLS]; MAX_ROWS];
+static mut SAVED_ATTR: [[u16; MAX_COLS]; MAX_ROWS] = [[0; MAX_COLS]; MAX_ROWS];
+static mut ALT_ACTIVE: bool = false;
+static mut ALT_CURSOR: (usize, usize) = (0, 0);
+static mut SAVE_CURSOR: (usize, usize) = (0, 0);
+static mut SCROLL_TOP: usize = 0;
+static mut SCROLL_BOT: usize = ROWS - 1;
+static mut CURSOR_VISIBLE: bool = true;
+static mut APP_CURSOR: bool = false;
+static mut WRAP_PENDING: bool = false;
+static mut GRAPHICS: bool = false;
+
+// 0 normal, 1 after ESC, 2 inside CSI, 3 inside OSC, 4 swallow one byte (charset, ESC #).
 static mut ESC_STATE: u8 = 0;
-static mut PARAMS: [i32; 4] = [0; 4];
+static mut PARAMS: [i32; 8] = [0; 8];
 static mut PARAM_COUNT: usize = 0;
 static mut PARAM: i32 = 0;
+static mut PRIVATE: u8 = 0;
+static mut CHARSET_SLOT: u8 = 0;
 
-unsafe fn clamp_cursor() {
-    TERM_ROW = TERM_ROW.min(ROWS - 1);
-    TERM_COL = TERM_COL.min(COLS - 1);
+const PALETTE: [u32; 16] = [
+    0x001E_222A, 0x00E0_6C75, 0x0098_C379, 0x00E5_C07B, 0x0061_AFEF, 0x00C6_78DD, 0x0056_B6C2, 0x00DC_DFE4,
+    0x005C_6370, 0x00FF_7B86, 0x00B1_E18B, 0x00F2_D08E, 0x0080_C4FF, 0x00DD_92F0, 0x0078_D0DC, 0x00FF_FFFF,
+];
+const DEFAULT_FG: u32 = 0x00C8_E6C8;
+
+/// True while a program asked for application cursor keys (ESC[?1h), as full-screen programs do.
+pub fn app_cursor() -> bool {
+    unsafe { APP_CURSOR }
 }
 
-unsafe fn erase_line(from: usize, to: usize) {
-    let mut c = from.min(COLS);
-    while c < to.min(COLS) {
-        TERM[TERM_ROW][c] = b' ';
+unsafe fn blank_row(row: usize) {
+    TERM[row] = [b' '; MAX_COLS];
+    ATTR[row] = [0; MAX_COLS];
+}
+
+unsafe fn scroll_up(count: usize) {
+    for _ in 0..count.min(SCROLL_BOT - SCROLL_TOP + 1) {
+        let mut r = SCROLL_TOP + 1;
+        while r <= SCROLL_BOT {
+            TERM[r - 1] = TERM[r];
+            ATTR[r - 1] = ATTR[r];
+            r += 1;
+        }
+        blank_row(SCROLL_BOT);
+    }
+}
+
+unsafe fn scroll_down(count: usize) {
+    for _ in 0..count.min(SCROLL_BOT - SCROLL_TOP + 1) {
+        let mut r = SCROLL_BOT;
+        while r > SCROLL_TOP {
+            TERM[r] = TERM[r - 1];
+            ATTR[r] = ATTR[r - 1];
+            r -= 1;
+        }
+        blank_row(SCROLL_TOP);
+    }
+}
+
+unsafe fn line_feed() {
+    if TERM_ROW == SCROLL_BOT {
+        scroll_up(1);
+    } else if TERM_ROW + 1 < TERM_ROWS {
+        TERM_ROW += 1;
+    }
+}
+
+unsafe fn reverse_index() {
+    if TERM_ROW == SCROLL_TOP {
+        scroll_down(1);
+    } else if TERM_ROW > 0 {
+        TERM_ROW -= 1;
+    }
+}
+
+unsafe fn erase_cells(row: usize, from: usize, to: usize) {
+    let mut c = from.min(TERM_COLS);
+    while c < to.min(TERM_COLS) {
+        TERM[row][c] = b' ';
+        ATTR[row][c] = 0;
         c += 1;
+    }
+}
+
+unsafe fn put_char(byte: u8) {
+    if WRAP_PENDING {
+        TERM_COL = 0;
+        line_feed();
+        WRAP_PENDING = false;
+    }
+    let shown = if GRAPHICS {
+        match byte {
+            b'q' => b'-',
+            b'x' => b'|',
+            b'l' | b'k' | b'm' | b'j' | b'n' | b't' | b'u' | b'v' | b'w' => b'+',
+            b'a' => b'#',
+            _ => byte,
+        }
+    } else {
+        byte
+    };
+    TERM[TERM_ROW][TERM_COL] = shown;
+    ATTR[TERM_ROW][TERM_COL] = CUR_ATTR;
+    if TERM_COL + 1 >= TERM_COLS {
+        WRAP_PENDING = true;
+    } else {
+        TERM_COL += 1;
+    }
+}
+
+unsafe fn enter_alt_screen() {
+    if ALT_ACTIVE {
+        return;
+    }
+    SAVED_SCREEN = TERM;
+    SAVED_ATTR = ATTR;
+    ALT_CURSOR = (TERM_ROW, TERM_COL);
+    ALT_ACTIVE = true;
+    for r in 0..TERM_ROWS {
+        blank_row(r);
+    }
+    TERM_ROW = 0;
+    TERM_COL = 0;
+}
+
+unsafe fn leave_alt_screen() {
+    if !ALT_ACTIVE {
+        return;
+    }
+    TERM = SAVED_SCREEN;
+    ATTR = SAVED_ATTR;
+    (TERM_ROW, TERM_COL) = ALT_CURSOR;
+    ALT_ACTIVE = false;
+}
+
+/// Puts the terminal back to its normal state after a program ends, so a program that
+/// crashed or was killed cannot leave the shell in the alternate screen or odd colours.
+pub unsafe fn term_reset_modes() {
+    leave_alt_screen();
+    CUR_ATTR = 0;
+    SCROLL_TOP = 0;
+    SCROLL_BOT = TERM_ROWS - 1;
+    CURSOR_VISIBLE = true;
+    APP_CURSOR = false;
+    GRAPHICS = false;
+    WRAP_PENDING = false;
+    ESC_STATE = 0;
+    if !exec::active() {
+        size();
+    }
+    DIRTY = true;
+}
+
+unsafe fn set_mode(on: bool) {
+    for i in 0..=PARAM_COUNT.min(7) {
+        match (PRIVATE, PARAMS[i]) {
+            (b'?', 1) => APP_CURSOR = on,
+            (b'?', 25) => CURSOR_VISIBLE = on,
+            (b'?', 47) | (b'?', 1047) | (b'?', 1049) => {
+                if on {
+                    enter_alt_screen()
+                } else {
+                    leave_alt_screen()
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn nearest_16(index: i32) -> u16 {
+    let index = index.clamp(0, 255);
+    if index < 16 {
+        return index as u16;
+    }
+    if index >= 232 {
+        return if index < 244 { 8 } else { 7 };
+    }
+    let cube = index - 16;
+    let (r, g, b) = (cube / 36, (cube / 6) % 6, cube % 6);
+    let bright = (r + g + b) > 7;
+    ((r > 2) as u16 | (((g > 2) as u16) << 1) | (((b > 2) as u16) << 2)) + if bright { 8 } else { 0 }
+}
+
+unsafe fn sgr() {
+    let mut i = 0;
+    let count = (PARAM_COUNT + 1).min(8);
+    while i < count {
+        let code = PARAMS[i];
+        match code {
+            0 => CUR_ATTR = 0,
+            1 => CUR_ATTR |= 1 << 10,
+            4 => CUR_ATTR |= 1 << 11,
+            7 => CUR_ATTR |= 1 << 12,
+            22 => CUR_ATTR &= !(1 << 10),
+            24 => CUR_ATTR &= !(1 << 11),
+            27 => CUR_ATTR &= !(1 << 12),
+            30..=37 => CUR_ATTR = (CUR_ATTR & !0x1F) | (code - 29) as u16,
+            39 => CUR_ATTR &= !0x1F,
+            40..=47 => CUR_ATTR = (CUR_ATTR & !(0x1F << 5)) | (((code - 39) as u16) << 5),
+            49 => CUR_ATTR &= !(0x1F << 5),
+            90..=97 => CUR_ATTR = (CUR_ATTR & !0x1F) | (code - 81) as u16,
+            100..=107 => CUR_ATTR = (CUR_ATTR & !(0x1F << 5)) | (((code - 91) as u16) << 5),
+            38 | 48 => {
+                let foreground = code == 38;
+                let mode = if i + 1 < count { PARAMS[i + 1] } else { 0 };
+                let color = if mode == 5 && i + 2 < count {
+                    i += 2;
+                    Some(nearest_16(PARAMS[i]) + 1)
+                } else if mode == 2 {
+                    i += 4;
+                    None
+                } else {
+                    None
+                };
+                if let Some(color) = color {
+                    if foreground {
+                        CUR_ATTR = (CUR_ATTR & !0x1F) | color;
+                    } else {
+                        CUR_ATTR = (CUR_ATTR & !(0x1F << 5)) | (color << 5);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+unsafe fn push_reply(bytes: &[u8]) {
+    for &b in bytes {
+        crate::keyboard::push_byte(b);
+    }
+}
+
+unsafe fn push_decimal(value: usize) {
+    let mut digits = [0u8; 6];
+    let (mut n, mut v) = (0, value);
+    loop {
+        digits[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while n > 0 {
+        n -= 1;
+        crate::keyboard::push_byte(digits[n]);
     }
 }
 
 unsafe fn csi_command(final_byte: u8) {
     let first = PARAMS[0].max(1) as usize;
+    let second = PARAMS[1].max(1) as usize;
+    let (rows, cols) = (TERM_ROWS, TERM_COLS);
+    WRAP_PENDING = false;
     match final_byte {
         b'H' | b'f' => {
-            TERM_ROW = (PARAMS[0].max(1) as usize - 1).min(ROWS - 1);
-            TERM_COL = (PARAMS[1].max(1) as usize - 1).min(COLS - 1);
+            TERM_ROW = (first - 1).min(rows - 1);
+            TERM_COL = (second - 1).min(cols - 1);
         }
-        b'A' => {
+        b'A' => TERM_ROW = TERM_ROW.saturating_sub(first).max(if TERM_ROW >= SCROLL_TOP { SCROLL_TOP } else { 0 }),
+        b'B' => TERM_ROW = (TERM_ROW + first).min(if TERM_ROW <= SCROLL_BOT { SCROLL_BOT } else { rows - 1 }),
+        b'C' => TERM_COL = (TERM_COL + first).min(cols - 1),
+        b'D' => TERM_COL = TERM_COL.saturating_sub(first),
+        b'E' => {
+            TERM_ROW = (TERM_ROW + first).min(rows - 1);
+            TERM_COL = 0;
+        }
+        b'F' => {
             TERM_ROW = TERM_ROW.saturating_sub(first);
+            TERM_COL = 0;
         }
-        b'B' => {
-            TERM_ROW = (TERM_ROW + first).min(ROWS - 1);
-        }
-        b'C' => {
-            TERM_COL = (TERM_COL + first).min(COLS - 1);
-        }
-        b'D' => {
-            TERM_COL = TERM_COL.saturating_sub(first);
-        }
-        b'J' => {
-            match PARAMS[0] {
-                2 | 3 => {
-                    let mut r = 0;
-                    while r < ROWS {
-                        TERM[r] = [b' '; COLS];
-                        r += 1;
-                    }
-                    TERM_ROW = 0;
-                    TERM_COL = 0;
-                }
-                _ => {
-                    erase_line(TERM_COL, COLS);
-                    let mut r = TERM_ROW + 1;
-                    while r < ROWS {
-                        TERM[r] = [b' '; COLS];
-                        r += 1;
-                    }
+        b'G' | b'`' => TERM_COL = (first - 1).min(cols - 1),
+        b'd' => TERM_ROW = (first - 1).min(rows - 1),
+        b'J' => match PARAMS[0] {
+            0 => {
+                erase_cells(TERM_ROW, TERM_COL, cols);
+                for r in TERM_ROW + 1..rows {
+                    blank_row(r);
                 }
             }
-        }
-        b'K' => match PARAMS[0] {
-            0 => erase_line(TERM_COL, COLS),
-            1 => erase_line(0, TERM_COL + 1),
-            _ => erase_line(0, COLS),
+            1 => {
+                for r in 0..TERM_ROW {
+                    blank_row(r);
+                }
+                erase_cells(TERM_ROW, 0, TERM_COL + 1);
+            }
+            _ => {
+                for r in 0..rows {
+                    blank_row(r);
+                }
+            }
         },
+        b'K' => match PARAMS[0] {
+            0 => erase_cells(TERM_ROW, TERM_COL, cols),
+            1 => erase_cells(TERM_ROW, 0, TERM_COL + 1),
+            _ => erase_cells(TERM_ROW, 0, cols),
+        },
+        b'L' => {
+            if TERM_ROW >= SCROLL_TOP && TERM_ROW <= SCROLL_BOT {
+                let saved_top = SCROLL_TOP;
+                SCROLL_TOP = TERM_ROW;
+                scroll_down(first);
+                SCROLL_TOP = saved_top;
+            }
+        }
+        b'M' => {
+            if TERM_ROW >= SCROLL_TOP && TERM_ROW <= SCROLL_BOT {
+                let saved_top = SCROLL_TOP;
+                SCROLL_TOP = TERM_ROW;
+                scroll_up(first);
+                SCROLL_TOP = saved_top;
+            }
+        }
+        b'@' => {
+            let n = first.min(cols - TERM_COL);
+            for c in (TERM_COL + n..cols).rev() {
+                TERM[TERM_ROW][c] = TERM[TERM_ROW][c - n];
+                ATTR[TERM_ROW][c] = ATTR[TERM_ROW][c - n];
+            }
+            erase_cells(TERM_ROW, TERM_COL, TERM_COL + n);
+        }
+        b'P' => {
+            let n = first.min(cols - TERM_COL);
+            let mut c = TERM_COL;
+            while c + n < cols {
+                TERM[TERM_ROW][c] = TERM[TERM_ROW][c + n];
+                ATTR[TERM_ROW][c] = ATTR[TERM_ROW][c + n];
+                c += 1;
+            }
+            erase_cells(TERM_ROW, cols - n, cols);
+        }
+        b'X' => erase_cells(TERM_ROW, TERM_COL, TERM_COL + first),
+        b'S' => scroll_up(first),
+        b'T' => scroll_down(first),
+        b'r' => {
+            let top = (PARAMS[0].max(1) as usize - 1).min(rows - 1);
+            let bottom = if PARAMS[1] <= 0 { rows - 1 } else { (PARAMS[1] as usize - 1).min(rows - 1) };
+            if top < bottom {
+                SCROLL_TOP = top;
+                SCROLL_BOT = bottom;
+            }
+            TERM_ROW = 0;
+            TERM_COL = 0;
+        }
+        b's' => SAVE_CURSOR = (TERM_ROW, TERM_COL),
+        b'u' => (TERM_ROW, TERM_COL) = SAVE_CURSOR,
+        b'm' => sgr(),
+        b'h' => set_mode(true),
+        b'l' => set_mode(false),
+        b'n' => {
+            if PARAMS[0] == 6 && PRIVATE == 0 {
+                // Cursor position report: answer as a terminal would.
+                push_reply(b"\x1b[");
+                push_decimal(TERM_ROW + 1);
+                push_reply(b";");
+                push_decimal(TERM_COL + 1);
+                push_reply(b"R");
+            }
+        }
         _ => {}
     }
     DIRTY = true;
@@ -362,114 +671,217 @@ pub unsafe fn term_write(bytes: &[u8]) {
     for &byte in bytes {
         match ESC_STATE {
             1 => {
-                if byte == b'[' {
-                    ESC_STATE = 2;
-                    PARAM_COUNT = 0;
-                    PARAM = 0;
-                    PARAMS = [0; 4];
-                } else if byte == b']' {
-                    ESC_STATE = 3;
-                } else {
-                    ESC_STATE = 0;
+                ESC_STATE = 0;
+                match byte {
+                    b'[' => {
+                        ESC_STATE = 2;
+                        PARAM_COUNT = 0;
+                        PARAM = 0;
+                        PARAMS = [0; 8];
+                        PRIVATE = 0;
+                    }
+                    b']' => ESC_STATE = 3,
+                    b'(' | b')' | b'*' | b'+' | b'#' | b' ' => {
+                        CHARSET_SLOT = byte;
+                        ESC_STATE = 4;
+                    }
+                    b'7' => SAVE_CURSOR = (TERM_ROW, TERM_COL),
+                    b'8' => (TERM_ROW, TERM_COL) = SAVE_CURSOR,
+                    b'M' => reverse_index(),
+                    b'D' => line_feed(),
+                    b'E' => {
+                        TERM_COL = 0;
+                        line_feed();
+                    }
+                    b'c' => {
+                        term_reset_modes();
+                        for r in 0..TERM_ROWS {
+                            blank_row(r);
+                        }
+                        TERM_ROW = 0;
+                        TERM_COL = 0;
+                    }
+                    _ => {}
                 }
+                DIRTY = true;
                 continue;
             }
             2 => {
                 match byte {
-                    b'0'..=b'9' => PARAM = PARAM * 10 + (byte - b'0') as i32,
-                    b';' => {
-                        if PARAM_COUNT < 4 {
+                    b'0'..=b'9' => PARAM = (PARAM * 10 + (byte - b'0') as i32).min(100_000),
+                    b';' | b':' => {
+                        if PARAM_COUNT < 7 {
                             PARAMS[PARAM_COUNT] = PARAM;
                             PARAM_COUNT += 1;
                         }
                         PARAM = 0;
                     }
-                    _ => {
-                        if PARAM_COUNT < 4 {
+                    b'?' | b'>' | b'=' | b'<' => PRIVATE = byte,
+                    0x20..=0x2F => {}
+                    0x40..=0x7E => {
+                        if PARAM_COUNT < 8 {
                             PARAMS[PARAM_COUNT] = PARAM;
                         }
                         csi_command(byte);
                         ESC_STATE = 0;
                     }
+                    0x1B => ESC_STATE = 1,
+                    _ => {}
                 }
                 continue;
             }
             3 => {
                 if byte == 7 {
                     ESC_STATE = 0;
+                } else if byte == 0x1B {
+                    ESC_STATE = 1;
                 }
+                continue;
+            }
+            4 => {
+                if CHARSET_SLOT == b'(' {
+                    GRAPHICS = byte == b'0';
+                }
+                ESC_STATE = 0;
                 continue;
             }
             _ => {}
         }
         match byte {
             0x1B => ESC_STATE = 1,
-            b'\n' => {
+            b'\n' | 0x0B | 0x0C => {
                 TERM_COL = 0;
-                TERM_ROW += 1;
-                if TERM_ROW >= ROWS {
-                    scroll_term();
-                }
+                WRAP_PENDING = false;
+                line_feed();
             }
-            b'\r' => TERM_COL = 0,
+            b'\r' => {
+                TERM_COL = 0;
+                WRAP_PENDING = false;
+            }
             8 => {
-                if TERM_COL > 0 {
-                    TERM_COL -= 1;
-                    TERM[TERM_ROW][TERM_COL] = b' ';
-                }
+                WRAP_PENDING = false;
+                TERM_COL = TERM_COL.saturating_sub(1);
             }
             b'\t' => {
-                TERM_COL = ((TERM_COL / 8) + 1) * 8;
-                clamp_cursor();
+                TERM_COL = (((TERM_COL / 8) + 1) * 8).min(TERM_COLS - 1);
+                WRAP_PENDING = false;
             }
-            32..=126 => {
-                if TERM_COL >= COLS {
-                    TERM_COL = 0;
-                    TERM_ROW += 1;
-                    if TERM_ROW >= ROWS {
-                        scroll_term();
-                    }
-                }
-                TERM[TERM_ROW][TERM_COL] = byte;
-                TERM_COL += 1;
-            }
+            0x0E | 0x0F => GRAPHICS = byte == 0x0E,
+            32..=126 => put_char(byte),
+            0xC0..=0xFF => put_char(b'?'),
             _ => {}
         }
     }
     DIRTY = true;
 }
 
-/// Terminal size reported to programs through TIOCGWINSZ.
-pub fn size() -> (u16, u16) {
-    (ROWS as u16, COLS as u16)
+fn terminal_capacity(width: i32, height: i32) -> (usize, usize) {
+    let rows = ((height - 2 * TERM_PAD) / 16).clamp(1, MAX_ROWS as i32) as usize;
+    let cols = ((width - 2 * TERM_PAD) / 8).clamp(1, MAX_COLS as i32) as usize;
+    (rows, cols)
 }
 
-unsafe fn scroll_term() {
-    let mut r = 1;
-    while r < ROWS {
-        TERM[r - 1] = TERM[r];
-        r += 1;
+fn resize_screen(
+    screen: &mut [[u8; MAX_COLS]; MAX_ROWS],
+    attrs: &mut [[u16; MAX_COLS]; MAX_ROWS],
+    cursor: (usize, usize),
+    old_rows: usize,
+    rows: usize,
+    cols: usize,
+) -> (usize, usize) {
+    // When shrinking vertically, keep the cursor and the lines immediately above it.
+    let drop = cursor.0.saturating_sub(rows - 1);
+    let keep = (old_rows - drop).min(rows);
+    screen.copy_within(drop..drop + keep, 0);
+    attrs.copy_within(drop..drop + keep, 0);
+    for r in 0..keep {
+        screen[r][cols..].fill(b' ');
+        attrs[r][cols..].fill(0);
     }
-    TERM[ROWS - 1] = [b' '; COLS];
-    TERM_ROW = ROWS - 1;
+    screen[keep..].fill([b' '; MAX_COLS]);
+    attrs[keep..].fill([0; MAX_COLS]);
+    (cursor.0 - drop, cursor.1.min(cols - 1))
+}
+
+/// Synchronizes the grid with its window when the shell is idle or an app asks for its size.
+pub unsafe fn size() -> (u16, u16) {
+    if let Some(index) = find_open(App::Terminal) {
+        let (_, _, width, height) = content(&WINS[index]);
+        let (rows, cols) = terminal_capacity(width, height);
+        if (rows, cols) != (TERM_ROWS, TERM_COLS) {
+            let old_rows = TERM_ROWS;
+            (TERM_ROW, TERM_COL) = resize_screen(
+                &mut *(&raw mut TERM), &mut *(&raw mut ATTR), (TERM_ROW, TERM_COL), old_rows, rows, cols,
+            );
+            if ALT_ACTIVE {
+                ALT_CURSOR = resize_screen(
+                    &mut *(&raw mut SAVED_SCREEN), &mut *(&raw mut SAVED_ATTR), ALT_CURSOR, old_rows, rows, cols,
+                );
+            }
+            SAVE_CURSOR = (SAVE_CURSOR.0.min(rows - 1), SAVE_CURSOR.1.min(cols - 1));
+            (TERM_ROWS, TERM_COLS) = (rows, cols);
+            SCROLL_TOP = 0;
+            SCROLL_BOT = rows - 1;
+            WRAP_PENDING = false;
+            DIRTY = true;
+        }
+    }
+    (TERM_ROWS as u16, TERM_COLS as u16)
+}
+
+unsafe fn resolve_colors(attr: u16) -> (u32, u32) {
+    let fg_index = (attr & 0x1F) as usize;
+    let bg_index = ((attr >> 5) & 0x1F) as usize;
+    let bold = attr & (1 << 10) != 0;
+    let mut fg = if fg_index == 0 {
+        if bold { 0x00F2_FFF2 } else { DEFAULT_FG }
+    } else {
+        let idx = fg_index - 1;
+        PALETTE[if bold && idx < 8 { idx + 8 } else { idx }]
+    };
+    let mut bg = if bg_index == 0 { TERM_BG } else { PALETTE[bg_index - 1] };
+    if attr & (1 << 12) != 0 {
+        core::mem::swap(&mut fg, &mut bg);
+        if fg_index == 0 && bg_index == 0 {
+            fg = TERM_BG;
+            bg = DEFAULT_FG;
+        }
+    }
+    (fg, bg)
 }
 
 unsafe fn draw_terminal(cx: i32, cy: i32, cw: i32, ch: i32, focused: bool) {
     rect(cx, cy, cw, ch, TERM_BG);
+    let (rows, cols) = terminal_capacity(cw, ch);
+    let (rows, cols) = (rows.min(TERM_ROWS), cols.min(TERM_COLS));
     let mut r = 0;
-    while r < ROWS {
-        let row = &(*(&raw const TERM))[r];
-        let mut end = COLS;
-        while end > 0 && row[end - 1] == b' ' {
-            end -= 1;
-        }
-        if end > 0 {
-            text(cx + 7, cy + 7 + r as i32 * 16, &row[..end], 0x00C8_E6C8);
+    while r < rows {
+        let y = cy + TERM_PAD + r as i32 * 16;
+        let mut c = 0;
+        while c < cols {
+            let byte = TERM[r][c];
+            let attr = ATTR[r][c];
+            if byte == b' ' && attr == 0 {
+                c += 1;
+                continue;
+            }
+            let x = cx + TERM_PAD + c as i32 * 8;
+            let (fg, bg) = resolve_colors(attr);
+            if bg != TERM_BG {
+                rect(x, y, 8, 16, bg);
+            }
+            if byte != b' ' {
+                glyph(x, y, byte, fg);
+            }
+            if attr & (1 << 11) != 0 {
+                rect(x, y + 14, 8, 1, fg);
+            }
+            c += 1;
         }
         r += 1;
     }
-    if focused && (uptime_ms() / 500) % 2 == 0 {
-        rect(cx + 7 + TERM_COL as i32 * 8, cy + 7 + TERM_ROW.min(ROWS - 1) as i32 * 16 + 12, 8, 3, GREEN);
+    if focused && CURSOR_VISIBLE && TERM_ROW < rows && TERM_COL < cols && (uptime_ms() / 500) % 2 == 0 {
+        rect(cx + TERM_PAD + TERM_COL as i32 * 8, cy + TERM_PAD + TERM_ROW as i32 * 16 + 12, 8, 3, GREEN);
     }
 }
 
@@ -983,9 +1395,17 @@ unsafe fn browser_load() {
             return;
         }
     };
-    let secure = url.starts_with("https://") || url.starts_with("HTTPS://");
-    let url = if secure { &url[8..] } else { url.strip_prefix("http://").unwrap_or(url) };
-    let (host, path) = match url.find('/') {
+    let secure = ci_starts(url_bytes, b"https://");
+    let url = if secure { &url[8..] } else if ci_starts(url_bytes, b"http://") { &url[7..] } else { url };
+    let url = url.split('#').next().unwrap_or("");
+    let mut query_path = [0u8; 96];
+    let (host, path) = match url.find(['/', '?']) {
+        Some(at) if url.as_bytes()[at] == b'?' => {
+            let query = &url.as_bytes()[at..];
+            query_path[0] = b'/';
+            query_path[1..1 + query.len()].copy_from_slice(query);
+            (&url[..at], core::str::from_utf8_unchecked(&query_path[..1 + query.len()]))
+        }
         Some(at) => (&url[..at], &url[at..]),
         None => (url, "/"),
     };
@@ -1189,6 +1609,8 @@ unsafe fn draw_browser(cx: i32, cy: i32, cw: i32, ch: i32, focused: bool) {
         let length = LINK_LENGTHS[chosen];
         say(cx + 8, cy + ch - 18, MUTED, format_args!("Tab: next link   Enter: open   "));
         text(cx + 8 + 36 * 8, cy + ch - 18, &selected[..length], ACCENT);
+    } else if PAGE_LEN > 0 {
+        say(cx + 8, cy + ch - 18, MUTED, format_args!("Text only (no JavaScript)"));
     }
     if PAGE_LEN == 0 {
         say(cx + 16, cy + 60, MUTED, format_args!("Type a URL and press Enter, or click Reload."));
@@ -1208,40 +1630,40 @@ unsafe fn navigate_link(selected: usize) {
     let link_bytes = core::slice::from_raw_parts((&raw const LINKS) as *const u8, 16 * 96);
     let target = &link_bytes[selected * 96..selected * 96 + length];
     let url_bytes = core::slice::from_raw_parts((&raw const URL) as *const u8, URL_LEN);
-    let cur = if ci_starts(url_bytes, b"http://") { &url_bytes[7..] } else { url_bytes };
-    let host_len = cur.iter().position(|b| *b == b'/').unwrap_or(cur.len());
-    let mut resolved = [0u8; 96];
-    let mut used;
-    if ci_starts(target, b"http://") || ci_starts(target, b"https://") {
-        used = length.min(96);
-        resolved[..used].copy_from_slice(&target[..used]);
-    } else if length > 2 && target[0] == b'/' && target[1] == b'/' {
-        used = (length - 2).min(96);
-        resolved[..used].copy_from_slice(&target[2..2 + used]);
-    } else if target[0] == b'/' {
-        let hl = host_len.min(95);
-        resolved[..hl].copy_from_slice(&cur[..hl]);
-        used = hl;
-        let copy = length.min(96 - used);
-        resolved[used..used + copy].copy_from_slice(&target[..copy]);
-        used += copy;
+    let scheme_len = if ci_starts(url_bytes, b"https://") {
+        8
+    } else if ci_starts(url_bytes, b"http://") {
+        7
     } else {
-        // relative to the current directory: everything up to the last '/'
-        let dir_len = match cur.iter().rposition(|b| *b == b'/') {
-            Some(p) if p >= host_len => p + 1,
-            _ => host_len,
-        };
-        let dl = dir_len.min(95);
-        resolved[..dl].copy_from_slice(&cur[..dl]);
-        used = dl;
-        if used < 96 && (used == 0 || resolved[used - 1] != b'/') {
-            resolved[used] = b'/';
-            used += 1;
-        }
-        let copy = length.min(96 - used);
-        resolved[used..used + copy].copy_from_slice(&target[..copy]);
-        used += copy;
+        0
+    };
+    let base = url_bytes.split(|&b| matches!(b, b'?' | b'#')).next().unwrap_or(url_bytes);
+    let host_end = base[scheme_len..].iter().position(|&b| b == b'/').map_or(base.len(), |p| p + scheme_len);
+    let (prefix, add_slash) = if ci_starts(target, b"http://") || ci_starts(target, b"https://") {
+        (&b""[..], false)
+    } else if target.starts_with(b"//") {
+        (if scheme_len == 8 { &b"https:"[..] } else { &b"http:"[..] }, false)
+    } else if target[0] == b'/' {
+        (&base[..host_end], false)
+    } else if target[0] == b'?' {
+        (base, base.len() == host_end)
+    } else {
+        let dir_end = base[host_end..].iter().rposition(|&b| b == b'/').map_or(host_end, |p| host_end + p + 1);
+        (&base[..dir_end], dir_end == host_end)
+    };
+    let mut resolved = [0u8; 96];
+    let start = prefix.len() + usize::from(add_slash);
+    let used = start + target.len();
+    if used >= resolved.len() {
+        browse_status(format_args!("Link URL too long"));
+        DIRTY = true;
+        return;
     }
+    resolved[..prefix.len()].copy_from_slice(prefix);
+    if add_slash {
+        resolved[prefix.len()] = b'/';
+    }
+    resolved[start..used].copy_from_slice(target);
     (&raw mut URL as *mut u8).copy_from_nonoverlapping(resolved.as_ptr(), used);
     URL_LEN = used;
     browser_load();
@@ -1679,6 +2101,9 @@ unsafe fn open_app(app: App) {
         Z[ZN] = slot as u8;
         ZN += 1;
         raise(slot);
+        if app == App::Terminal && !exec::active() {
+            size();
+        }
     }
     DIRTY = true;
 }
@@ -1698,6 +2123,9 @@ unsafe fn toggle_max(index: usize) {
         WINS[index].w = SW;
         WINS[index].h = SH - BAR;
         WINS[index].max = true;
+    }
+    if w.app == App::Terminal && !exec::active() {
+        size();
     }
     DIRTY = true;
 }
@@ -2059,6 +2487,9 @@ unsafe fn poll_mouse() {
         on_press(double);
     }
     if buttons & 1 == 0 && BUTTONS & 1 != 0 {
+        if RESIZE.is_some_and(|index| WINS[index].app == App::Terminal) && !exec::active() {
+            size();
+        }
         DRAG = None;
         ICON_DRAG = None;
         RESIZE = None;
@@ -2117,6 +2548,11 @@ pub unsafe fn paste_next() -> Option<u8> {
     None
 }
 
+/// True while pasted text is still being delivered to a program.
+pub unsafe fn paste_pending() -> bool {
+    PASTE_POS < PASTE_LEN
+}
+
 pub unsafe fn key(byte: u8) -> bool {
     if !READY || ZN == 0 {
         return false;
@@ -2127,7 +2563,7 @@ pub unsafe fn key(byte: u8) -> bool {
     }
     match focused.app {
         App::Terminal => {
-            if byte == 0x16 {
+            if byte == 0x16 && !exec::active() {
                 paste_start();
                 true
             } else {

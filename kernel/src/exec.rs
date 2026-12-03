@@ -274,6 +274,7 @@ pub unsafe fn run(elf: &[u8], args: &[&[u8]]) -> i64 {
     BRK_MAPPED = BRK_BASE;
     MMAP_NEXT = MMAP_BASE;
     LOAD_PAGES = 0;
+    crate::tty::reset();
     let result = match load(elf) {
         Ok(loaded) => {
             LOAD_PAGES = loaded.pages;
@@ -293,6 +294,8 @@ pub unsafe fn run(elf: &[u8], args: &[&[u8]]) -> i64 {
         Err(code) => code,
     };
 
+    crate::tty::reset();
+    crate::desktop::term_reset_modes();
     paging::unmap_free(LOAD_BASE, LOAD_PAGES);
     paging::unmap_free(INTERP_BASE, INTERP_PAGES);
     paging::unmap_free(BRK_BASE, (BRK_MAPPED - BRK_BASE) / 4096);

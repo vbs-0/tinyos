@@ -5,8 +5,8 @@
 
 use core::arch::{asm, global_asm};
 
-use crate::fs;
-use crate::serial;
+use crate::apk::{blob, BLOB_LEN};
+use crate::{fs, serial, tty};
 
 global_asm!(include_str!("syscall.s"));
 
@@ -30,9 +30,11 @@ pub fn stack_b_top() -> u64 {
 }
 
 static mut PATH_BUFFER: [u8; 128] = [0; 128];
-use crate::apk::{blob, BLOB_LEN};
 
 unsafe fn read_path(pointer: *const u8) -> Option<&'static str> {
+    if pointer.is_null() {
+        return None;
+    }
     let mut length = 0usize;
     while length < 127 {
         let byte = core::ptr::read_volatile(pointer.add(length));
@@ -102,6 +104,43 @@ unsafe fn do_write(pointer: *const u8, length: usize) -> usize {
         done += chunk;
     }
     length
+}
+
+unsafe fn write_fd(fd: u64, pointer: *const u8, length: usize) -> i64 {
+    if crate::sock::is_sock(fd) {
+        return crate::sock::sendto(fd, pointer, length, core::ptr::null(), 0);
+    }
+    if length == 0 {
+        return 0;
+    }
+    if fd == 1 && crate::pipe::capturing() {
+        return crate::pipe::write(core::slice::from_raw_parts(pointer, length)) as i64;
+    }
+    if tty::is_terminal(fd) {
+        return do_write(pointer, length) as i64;
+    }
+    -9
+}
+
+/// musl's ttyname() resolves /proc/self/fd/N, then checks the target's inode against fstat.
+unsafe fn readlink(path: *const u8, buffer: *mut u8, length: usize) -> i64 {
+    let terminal_link = read_path(path)
+        .and_then(|path| path.strip_prefix("/proc/self/fd/"))
+        .and_then(|fd| fd.parse::<u64>().ok())
+        .is_some_and(|fd| tty::is_terminal(fd));
+    if !terminal_link {
+        return -2;
+    }
+    if length == 0 {
+        return -22;
+    }
+    if buffer.is_null() {
+        return -14;
+    }
+    let target = fs::TTY_PATH.as_bytes();
+    let count = length.min(target.len());
+    core::ptr::copy_nonoverlapping(target.as_ptr(), buffer, count);
+    count as i64
 }
 
 unsafe fn fill_stat(buffer: *mut u8, mode: u32, size: u64, ino: u64) {
@@ -179,56 +218,160 @@ pub extern "sysv64" fn syscall_dispatch(number: u64, arg1: u64, arg2: u64, arg3:
     unsafe { dispatch(number, arg1, arg2, arg3, arg4, arg5) }
 }
 
+/// The next input byte from pasted text, the keyboard or the serial line.
+unsafe fn next_input() -> Option<u8> {
+    if let Some(byte) = crate::desktop::paste_next() {
+        return Some(byte);
+    }
+    match crate::keyboard::read_byte() {
+        Some(byte) => Some(byte),
+        None => serial::read_byte(),
+    }
+}
+
+unsafe fn echo_out(bytes: &[u8]) {
+    if crate::tty::echo() {
+        for &b in bytes {
+            serial::write_byte(b);
+        }
+        crate::desktop::term_write(bytes);
+    }
+}
+
+/// read(0) when a program turned off line mode (ncurses, editors, pagers): bytes are delivered
+/// as soon as they arrive, arrow keys become escape sequences and nothing is echoed unless asked.
+unsafe fn raw_read(buffer: *mut u8, length: usize) -> u64 {
+    let vmin = crate::tty::vmin().min(length);
+    let vtime = crate::tty::vtime();
+    let mut started = crate::apic::ticks();
+    let mut count = 0usize;
+    while count < length {
+        match crate::tty::next_pending() {
+            Some(byte) => {
+                core::ptr::write_volatile(buffer.add(count), byte);
+                count += 1;
+            }
+            None => break,
+        }
+    }
+    loop {
+        if count >= length {
+            return count as u64;
+        }
+        crate::virtio_input::poll();
+        crate::keyboard::poll_ps2();
+        match next_input() {
+            Some(byte) if crate::desktop::key(byte) => {}
+            Some(3) if crate::tty::isig() => {
+                if crate::exec::active() {
+                    crate::exec::kill(-130);
+                }
+            }
+            Some(key) => {
+                if vmin != 0 && vtime != 0 {
+                    started = crate::apic::ticks();
+                }
+                let mut sequence = [0u8; 4];
+                let n = crate::tty::translate(key, &mut sequence);
+                for (i, &byte) in sequence[..n].iter().enumerate() {
+                    if count < length {
+                        core::ptr::write_volatile(buffer.add(count), byte);
+                        count += 1;
+                    } else {
+                        crate::tty::stash(&sequence[i..n]);
+                        break;
+                    }
+                }
+                if crate::tty::echo() && (32..127).contains(&key) {
+                    echo_out(&[key]);
+                }
+            }
+            None => {
+                if count > 0 && count >= vmin {
+                    return count as u64;
+                }
+                if (vmin == 0 || (count > 0 && vtime != 0))
+                    && crate::apic::ticks().wrapping_sub(started) >= vtime * 10
+                {
+                    return count as u64;
+                }
+                crate::tty::idle();
+                crate::desktop::tick(false);
+            }
+        }
+    }
+}
+
 unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> u64 {
     crate::desktop::SYSCALLS += 1;
     crate::desktop::tick(false);
     let child = crate::exec::active();
     match number {
         0 => {
-            // read(fd, buf, len): fd 0 is serial/keyboard, fd >= 3 is a ramfs file.
             if crate::sock::is_sock(arg1) {
                 return crate::sock::recvfrom(arg1, arg2 as *mut u8, arg3 as usize, core::ptr::null_mut(), core::ptr::null_mut()) as u64;
             }
-            if arg1 == 0 {
-                let buffer = arg2 as *mut u8;
-                let length = arg3 as usize;
-                if crate::pipe::available() > 0 {
-                    let out = core::slice::from_raw_parts_mut(buffer, length);
-                    return crate::pipe::read(out) as u64;
-                }
-                if crate::pipe::stdin_is_pipe() {
-                    return 0;
+            let buffer = arg2 as *mut u8;
+            let length = arg3 as usize;
+            if length == 0 {
+                return 0;
+            }
+            if arg1 == 0 && crate::pipe::stdin_is_pipe() {
+                return crate::pipe::read(core::slice::from_raw_parts_mut(buffer, length)) as u64;
+            }
+            if tty::is_terminal(arg1) {
+                crate::desktop::tick(true);
+                if !crate::tty::canonical() {
+                    return raw_read(buffer, length);
                 }
                 let mut count = 0usize;
-                crate::desktop::tick(true);
+                crate::tty::history_rewind();
                 while count < length {
                     crate::virtio_input::poll();
                     crate::keyboard::poll_ps2();
-                    let byte = match crate::desktop::paste_next() {
-                        Some(byte) => Some(byte),
-                        None => match crate::keyboard::read_byte() {
-                            Some(byte) => Some(byte),
-                            None => serial::read_byte(),
-                        },
-                    };
-                    match byte {
+                    match next_input() {
                         Some(byte) if crate::desktop::key(byte) => {}
+                        Some(3) if crate::tty::isig() => {
+                            echo_out(b"^C\n");
+                            if crate::exec::active() {
+                                crate::exec::kill(-130);
+                            }
+                            core::ptr::write_volatile(buffer, b'\n');
+                            return 1;
+                        }
+                        Some(4) if crate::exec::active() && count == 0 => return 0,
+                        Some(0x15) => {
+                            while count > 0 {
+                                count -= 1;
+                                echo_out(&[8, b' ', 8]);
+                            }
+                        }
+                        Some(key @ (0x81 | 0x82)) if !crate::exec::active() => {
+                            let recalled = if key == 0x81 { crate::tty::history_up() } else { crate::tty::history_down() };
+                            if let Some(line) = recalled {
+                                while count > 0 {
+                                    count -= 1;
+                                    echo_out(&[8, b' ', 8]);
+                                }
+                                for &b in line.iter().take(length.saturating_sub(1)) {
+                                    core::ptr::write_volatile(buffer.add(count), b);
+                                    echo_out(&[b]);
+                                    count += 1;
+                                }
+                            }
+                        }
                         Some(byte) if byte == 8 || byte == 0x7F => {
                             if count > 0 {
                                 count -= 1;
-                                for echo in [8u8, b' ', 8u8] {
-                                    serial::write_byte(echo);
-                                    crate::desktop::term_write(&[echo]);
-                                }
+                                echo_out(&[8, b' ', 8]);
                             }
                         }
                         Some(byte) => {
                             // Control bytes (Ctrl+letter shortcuts, arrows at 0x81+) are for
-                            // GUI apps; the shell line editor only takes printable text.
+                            // GUI apps; the line editor only takes printable text.
                             if (32..127).contains(&byte) || byte == b'\n' {
                                 core::ptr::write_volatile(buffer.add(count), byte);
-                                serial::write_byte(byte);
-                                crate::desktop::term_write(&[byte]);
+                                echo_out(&[byte]);
                                 count += 1;
                                 if byte == b'\n' {
                                     break;
@@ -238,33 +381,34 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
                         None => {
                             // Sleep until the next interrupt (timer at 100 Hz, keyboard) instead of
                             // spinning, so an idle desktop does not burn a whole CPU core.
-                            asm!("sti", "hlt", "cli", options(nomem, nostack));
+                            crate::tty::idle();
                             crate::desktop::tick(false);
                         }
                     }
-                }                count as u64
+                }
+                if !crate::exec::active() {
+                    crate::tty::history_add(core::slice::from_raw_parts(buffer, count));
+                }
+                count as u64
             } else {
                 fs::read(arg1 as usize, arg2 as *mut u8, arg3 as usize) as u64
             }
         }
-        1 => {
-            if crate::sock::is_sock(arg1) {
-                return crate::sock::sendto(arg1, arg2 as *const u8, arg3 as usize, core::ptr::null(), 0) as u64;
-            }
-            if crate::pipe::capturing() {
-                let bytes = core::slice::from_raw_parts(arg2 as *const u8, arg3 as usize);
-                let n = crate::pipe::write(bytes);
-                n as u64
-            } else {
-                do_write(arg2 as *const u8, arg3 as usize) as u64
-            }
-        }
+        1 => write_fd(arg1, arg2 as *const u8, arg3 as usize) as u64,
         20 => {
             // writev(fd, iov, count)
             let mut total = 0u64;
             for i in 0..arg3 as usize {
                 let vector = (arg2 as *const u64).add(i * 2);
-                total += do_write(core::ptr::read_unaligned(vector) as *const u8, core::ptr::read_unaligned(vector.add(1)) as usize) as u64;
+                let length = core::ptr::read_unaligned(vector.add(1)) as usize;
+                let written = write_fd(arg1, core::ptr::read_unaligned(vector) as *const u8, length);
+                if written < 0 {
+                    return if total > 0 { total } else { written as u64 };
+                }
+                total += written as u64;
+                if (written as usize) < length {
+                    break;
+                }
             }
             total
         }
@@ -383,18 +527,19 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
             if crate::sock::is_sock(arg1) {
                 return crate::sock::ioctl(arg1, arg2, arg3) as u64;
             }
+            if !tty::is_terminal(arg1) {
+                return (-25i64) as u64;
+            }
             match arg2 {
                 0x5401 => {
-                    core::ptr::write_bytes(arg3 as *mut u8, 0, 60);
-                    core::ptr::write_unaligned(arg3 as *mut u32, 0x0);
-                    core::ptr::write_unaligned((arg3 as *mut u32).add(1), 0x0);
-                    core::ptr::write_unaligned((arg3 as *mut u32).add(2), 0x0);
-                    core::ptr::write_unaligned((arg3 as *mut u32).add(3), 0x0);
-                    core::ptr::write_unaligned((arg3 as *mut u8).add(16), 0x0);
-                    core::ptr::write_unaligned((arg3 as *mut u8).add(17), 0x1);
+                    crate::tty::get(arg3 as *mut u8);
                     0
                 }
-                0x5402 | 0x5403 | 0x5404 | 0x540B => 0,
+                0x5402 | 0x5403 | 0x5404 => {
+                    crate::tty::set(arg3 as *const u8);
+                    0
+                }
+                0x5405 | 0x540B | 0x5410 | 0x5414 => 0,
                 0x5413 => {
                     let (rows, cols) = crate::desktop::size();
                     core::ptr::write_unaligned(arg3 as *mut u16, rows);
@@ -441,7 +586,8 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
             core::ptr::copy_nonoverlapping(b"/\0".as_ptr(), arg1 as *mut u8, 2);
             2
         }
-        89 => (-22i64) as u64,
+        89 => readlink(arg1 as *const u8, arg2 as *mut u8, arg3 as usize) as u64,
+        267 => readlink(arg2 as *const u8, arg3 as *mut u8, arg4 as usize) as u64,
         72 => if crate::sock::is_sock(arg1) { crate::sock::fcntl(arg1, arg2, arg3) as u64 } else { 0 },
         102 | 104 | 107 | 108 => 0,
         137 => {

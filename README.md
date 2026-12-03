@@ -11,13 +11,12 @@ you install from the store lives on the disk image.
 
 Requirements: Windows 10/11 with the "Windows Hypervisor Platform" feature enabled.
 
-```
-unzip release/tinyos.zip
-run.cmd
-```
+Run `release\run.cmd` with `kernel.efi`, `emu.exe` and `disk.img` next to it. On a fresh
+checkout, build those files first (see Build). The checked-in `release/tinyos.zip` is an
+older demo and does not include the interactive browser fixes.
 
-`run.cmd` starts `emu.exe`, a ~450 KB Rust program that talks to the Windows Hypervisor
-Platform directly. A window opens with the TinyOS desktop; click it and type.
+`run.cmd` starts the Windows Hypervisor Platform emulator. A window opens with the TinyOS
+desktop; click it and type.
 
 ```
 tinyos> pkg update
@@ -30,7 +29,25 @@ tinyos> wc -c /bin/busybox.static
 `pkg install` downloads the real `.apk` from the Alpine CDN, checks its SHA-1 against the
 repository index, extracts it, and the shell then runs its binaries as ordinary Linux programs.
 
-## What exists (all verified by `make test`)
+## Browse the web
+
+Open **Browser** from the TinyOS menu and enter a URL. It shows static HTML as text with
+clickable links, Back and Reload. HTTPS in this app uses the Windows emulator's TLS.
+
+For an interactive text browser inside TinyOS, open Terminal and run:
+
+```sh
+pkg update
+pkg install w3m
+w3m https://example.com/
+```
+
+Use Tab or the arrow keys to navigate, Enter to follow a link, and `q` to quit. w3m verifies
+HTTPS certificates with its own OpenSSL. Neither browser runs JavaScript; modern web apps
+that depend on it will not work. See [w3m in TinyOS](docs/evidence/w3m-interactive.png) and
+[HTTPS link navigation in Browser](docs/evidence/browser-https-links.png).
+
+## What exists
 
 | Area | State |
 |---|---|
@@ -73,6 +90,9 @@ Boots under QEMU and drives the shell over a socket serial (ls, cat, ps, pkg, fe
 real internet, install and run busybox, a failing host, an unknown package), then boots under
 the TinyOS emulator and repeats the core flow. Everything must pass.
 
+With the emulator and kernel built, `python scripts/w3m-test.py release/disk.img` checks
+interactive link navigation, clean exit and shell history on a copy of a disk with w3m installed.
+
 ## Layout
 
 ```
@@ -91,14 +111,13 @@ release/   tinyos.zip (kernel, emu.exe, disk image, launchers)
 - One address space shared with the kernel (programs live in a separate virtual range, but there
   is no per-process page table or scheduler yet).
 - Package signatures (RSA) are not verified; only the SHA-1 from the index is checked, and the
-  index itself arrives over HTTP. The built-in browser reaches HTTPS sites through the
-  emulator (the Windows host does the TLS); on QEMU or real hardware it cannot. Programs that
-  bring their own TLS, such as w3m with OpenSSL, verify certificates themselves and work anywhere.
+  index itself arrives over HTTP. Both HTTPS browsing paths have been verified in the Windows
+  emulator, not on real hardware.
 - The Editor opens from the start menu, and double-clicking a file in Files opens it there.
 - The emulator supports one vCPU with keyboard and mouse. Under QEMU the keyboard works but the
   PS/2 mouse delivers no packets, so the desktop there is keyboard-only.
-- Full-screen terminal programs (`nano`, w3m without `-dump`) start but the terminal does not
-  yet understand enough escape sequences to draw them; `w3m -dump URL` works.
+- The terminal reports its new size to programs that query it. Automatic redraw in running
+  programs that wait for `SIGWINCH` is not supported yet.
 - Memory: the kernel image is about 6 MB. Download, extraction and index buffers are leased
   from the frame allocator only while a download or install needs them, and the package store
   grows in 8 MB chunks. With python3 and w3m installed the monitor shows about 54 MB in use.

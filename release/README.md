@@ -2,7 +2,7 @@
 
 A from-scratch x86_64 operating system and its own tiny Windows emulator, written in Rust and
 a little assembly. It boots to a desktop, downloads real Alpine Linux packages, verifies them,
-and runs the programs inside them. The whole system, emulator included, is a 0.25 MB zip.
+and runs the programs inside them. Installed software is stored separately in `disk.img`.
 
 ![TinyOS desktop: editor, files, software, monitor](docs/evidence/editor.png)
 
@@ -10,13 +10,9 @@ and runs the programs inside them. The whole system, emulator included, is a 0.2
 
 Requirements: Windows 10/11 with the "Windows Hypervisor Platform" feature enabled.
 
-```
-unzip release/tinyos.zip
-run.cmd
-```
-
-`run.cmd` starts `emu.exe`, a ~450 KB Rust program that talks to the Windows Hypervisor
-Platform directly. A window opens with the TinyOS desktop; click it and type.
+Run `run.cmd` with the current `kernel.efi`, `emu.exe` and `disk.img` next to it. The checked-in
+`tinyos.zip` is an older demo. `run.cmd` opens the TinyOS desktop in the Windows Hypervisor
+Platform emulator.
 
 ```
 tinyos> pkg update
@@ -29,7 +25,20 @@ tinyos> wc -c /bin/busybox.static
 `pkg install` downloads the real `.apk` from the Alpine CDN, checks its SHA-1 against the
 repository index, extracts it, and the shell then runs its binaries as ordinary Linux programs.
 
-## What exists (all verified by `make test`)
+## Browse the web
+
+The built-in Browser follows links in static HTML and uses host TLS for HTTPS in the Windows
+emulator. For an interactive text browser with TLS verified in the guest:
+
+```sh
+pkg update
+pkg install w3m
+w3m https://example.com/
+```
+
+Use Tab and Enter to follow links and `q` to return to the shell. Neither browser runs JavaScript.
+
+## What exists
 
 | Area | State |
 |---|---|
@@ -89,16 +98,14 @@ release/   tinyos.zip (kernel, emu.exe, disk image, launchers)
   runs scripts through our own shell, but ash itself cannot spawn external commands.
 - One address space shared with the kernel (programs live in a separate virtual range, but there
   is no per-process page table or scheduler yet).
-- Network is plain HTTP. No TLS, and package signatures (RSA) are not verified; only the
-  SHA-1 from the index is checked, and the index itself arrives over HTTP.
+- Package signatures are not verified; only the SHA-1 from the index is checked, and the
+  index itself arrives over HTTP. Both HTTPS browsing paths were verified in the emulator.
 - The Editor opens from the start menu, and double-clicking a file in Files opens it there.
 - The emulator supports one vCPU with keyboard and mouse. Under QEMU the keyboard works but the
   PS/2 mouse delivers no packets, so the desktop there is keyboard-only.
-- Interactive `nano` is blocked: ncurses refuses the terminal even though the xterm terminfo entry
-  (4,156 bytes) is present and `TERM`/`TERMINFO` reach the program.
-- Memory: the kernel image reserves ~57 MiB of static buffers (download, index, scratch, store,
-  replay, back buffer). The desktop plus several programs fit well under the 1 GiB goal, but the
-  image is not yet the minimal size it could be.
+- w3m works in the full-screen terminal. Live resize notifications to running apps are not implemented.
+- Memory: package storage grows on demand, and large download and extraction buffers are
+  allocated only when needed.
 
 The plan for the browser, store, plug and play, dual boot and mobile: `docs/designs/0005-roadmap.md`.
 Details, evidence and the failures that shaped each step: `docs/case-study.md`,

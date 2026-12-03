@@ -5,20 +5,18 @@ what is missing, and the first step that can be verified. Nothing here is claime
 
 ## 1. Browser
 
-**Exists:** `kernel/src/desktop.rs` browser app: URL bar, Reload, HTTP fetch through the kernel's
-client, HTML tag stripping, whitespace collapsing, line wrapping, wheel/arrow scrolling. It renders
-`info.cern.ch/hypertext/WWW/TheProject.html` (HTTP 200, 2,217 bytes).
+**Exists:** the built-in Browser renders static HTML as text, follows links, and has Back and
+Reload. Its HTTPS uses emulator host TLS. w3m runs interactively in the Terminal and verifies
+certificates with OpenSSL inside the guest. Neither executes JavaScript.
 
-**Missing:** images, CSS, forms, links, history, tabs, HTTPS.
+**Next milestone:** keep the text paths small. Build per-process address spaces and scheduling
+before running a graphical browser engine on untrusted pages, then provide the graphics,
+input and Linux interfaces the chosen engine needs.
 
-**Order:**
-1. **Links**: collect `<a href>` targets while rendering; Tab cycles them, Enter navigates. This makes
-   the browser actually browse.
-2. **Images**: decode PNG (we already have a stored-deflate PNG writer; the inverse needs an inflate,
-   which miniz_oxide already provides) and draw them inline.
-3. **CSS subset**: inline `style` and `<style>` blocks for color, size, bold; ignore the rest.
-4. **Forms**: `<input>`/`<button>` with GET submission.
-5. **HTTPS**: see §6.
+**Proof of a graphical browser:** render a page with CSS and images and interact with a
+JavaScript control that changes the page. Port a maintained engine rather than extending the
+kernel's tag stripper into a second web engine. Test isolation separately; rendering the page
+does not establish that it is safe to use.
 
 ## 2. Store
 
@@ -83,12 +81,13 @@ paravirtual doorbell.
 
 ## 6. Security and updates
 
-**Missing:** TLS, package signatures, A/B updates.
+**Missing:** authenticated package metadata and payloads, safe update/rollback, and built-in
+HTTPS on real hardware.
 
 **Order:**
-1. **SHA-256 + RSA verify** of the index signature using the Alpine public key shipped in the image.
-2. **HTTPS**: a minimal TLS 1.3 client is a large project; the pragmatic step is signature
-   verification over HTTP first, then TLS via a vetted implementation.
+1. **Trust model**: ship trusted repository keys, define rotation, and authenticate both the
+   index and package payloads. A checksum from an unsigned index is not a signature.
+2. **HTTPS**: use a vetted implementation where host TLS offload is unavailable.
 3. **A/B slots**: two kernel partitions plus a boot counter, as described in the architecture doc.
 
 ## 7. Desktop performance

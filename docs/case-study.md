@@ -927,3 +927,21 @@ carry their real length.
 
 The browser gained a Back button with an eight-page history (PAGE_HISTORY, separate from the terminal
 command history after a name collision), plus the Reload button it already had.
+
+## Interactive web browsing
+
+w3m could fetch and display an HTTPS page but exited before reading a key, even with emulator
+stdin open. Its `ttyname(0)` lookup failed: TinyOS had no `/dev/tty` device or matching
+`/proc/self/fd` links. w3m fell back to reading stderr, which failed. A terminal character device
+with a stable inode, terminal I/O and consistent `ioctl`/poll/select behavior fixed that path
+without implementing Linux pipes or processes.
+
+The terminal now draws ANSI colors and alternate screens, sends arrow sequences to raw-mode
+programs and reports its window size. The emulator test follows a link on a two-page HTTP
+fixture, quits w3m, and checks shell history. A separate run captured
+[w3m on a live HTTPS page](evidence/w3m-interactive.png).
+
+The built-in Browser had a different issue: resolving `/links/3/1` from
+`https://httpbingo.org/links/3/0` treated `https:` as the host. It now preserves the origin and
+follows the link with [HTTPS 200](evidence/browser-https-links.png). That fixes navigation, not
+JavaScript support; the built-in Browser is still a text viewer rather than a modern browser engine.

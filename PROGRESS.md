@@ -29,15 +29,17 @@ including every failure and its fix, lives in `docs/case-study.md`.
 - **Programs**: static and dynamic Alpine binaries in ring 3 through musl's interpreter, including
   **python3 3.14.10** (8.5 MB compressed, 698 files, 24 MB extracted) and busybox applets.
 - **Shell**: `echo ls ls -l cat ps free df mkdir rm rm -r cp cp -r mv cd pwd fetch pkg sh`, busybox
-  applets, pipelines (`ls / | wc -l` = 4), quoted arguments, scripts (`sh <file>`).
+  applets, pipelines (`ls / | wc -l`), quoted arguments, scripts (`sh <file>`).
 - **Files**: `/proc`, `sysinfo`, persistent `/notes.txt` and `/docs`, base files read-only.
 - **Desktop**: 8 apps — Terminal, Files, Editor, Browser, Software, Monitor, Tasks, Network — with
   pointer, dragging, maximize/restore, taskbar and start menu. Files opens files in the Editor.
 - **Browser**: HTTP, and HTTPS through the emulator's host TLS; strips HTML, wraps and scrolls
   text, clickable links, Back and Reload. Text only: no JavaScript, CSS or images.
-- **Sockets and w3m**: a Linux socket layer (TCP, poll/select, a local DNS answerer) lets
-  `w3m -dump https://...` run with OpenSSL verifying certificates in userspace.
-- **Terminal**: Ctrl+V pastes the Windows clipboard; idle CPU is about 2% of a core.
+- **Sockets and w3m**: Linux TCP and DNS on the emulator let w3m verify HTTPS certificates in
+  userspace. The full-screen browser stays open, follows links and returns to the shell on `q`.
+- **Terminal**: `/dev/tty`, canonical and raw input, arrow keys, Up/Down shell history, ANSI
+  colors and cursor controls, alternate screen and window size queries. Ctrl+V pastes the
+  Windows clipboard at the shell; idle CPU is about 2% of a core.
 - **Store**: the Software app searches both repos, installs with dependencies, verifies SHA-1,
   persists, and gives installed packages a **Run** button that launches them in a terminal.
 - **Plug and play**: PCI enumeration feeds a device list in Monitor.
@@ -47,10 +49,10 @@ including every failure and its fix, lives in `docs/case-study.md`.
 
 ## Open items
 
-- **Built-in browser HTTPS needs the emulator** (host TLS); on real hardware only programs with
-  their own TLS (w3m) can reach HTTPS sites.
-- Terminal escape sequences are incomplete, so full-screen programs do not draw; no up-arrow
-  command history in the shell.
+- **Browser limits**: built-in HTTPS uses emulator host TLS; w3m's own TLS works over the
+  emulator-backed Linux sockets. Neither provides modern CSS/JavaScript browsing.
+- No `SIGWINCH` for programs already running when the window resizes. Linux `pipe` and
+  `pipe2` are not implemented; the shell's staging-buffer pipelines are separate.
 - No `fork`/`execve` inside programs: `sh <file>` runs scripts through our shell, but ash cannot
   spawn external commands.
 - One shared address space; no per-process page tables or scheduler.
@@ -62,9 +64,9 @@ including every failure and its fix, lives in `docs/case-study.md`.
 
 ## Next
 
-See `docs/designs/0005-roadmap.md`: browser images and CSS, HTTPS/TLS, package store categories,
-ACPI and a device registry, the ARM64 split, dirty-rect compositing. GUI Linux applications
-(gnome-music, firefox) still need a Linux ABI layer with X11/Wayland and per-process spaces.
+Next is per-process address spaces and scheduling, then real-hardware input/network drivers
+and a package trust model. See `docs/designs/0005-roadmap.md` for the browser path and other
+work. GUI Linux applications such as Firefox still need more Linux compatibility and graphics support.
 
 ## Verification
 
@@ -74,4 +76,6 @@ make test    # scripts/smoke-test.ps1
 
 Boots under QEMU and drives the shell over a socket serial, then boots under the TinyOS emulator and
 repeats the package, exec, pipeline, script and builtin checks. Everything must pass.
+- **Interactive browser test**: `python scripts/w3m-test.py release/disk.img` follows a local
+  HTTP link in w3m, quits, and checks Up/Down command history. It uses a copy of the disk.
 - **Browser chrome**: Back (eight-page history) and Reload buttons, status in the footer; verified with `docs/evidence/browser-back.png`.

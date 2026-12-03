@@ -9,6 +9,10 @@ pub struct Entry {
     pub data: &'static [u8],
 }
 
+pub const TTY_PATH: &str = "/dev/tty";
+const TTY_INO: u64 = 2;
+const TTY_MODE: u32 = 0o020620;
+
 static ENTRIES: &[Entry] = &[
     Entry { path: "/", is_dir: true, data: b"" },
     Entry {
@@ -24,6 +28,8 @@ static ENTRIES: &[Entry] = &[
     },
     Entry { path: "/bin", is_dir: true, data: b"" },
     Entry { path: "/proc", is_dir: true, data: b"" },
+    Entry { path: "/dev", is_dir: true, data: b"" },
+    Entry { path: TTY_PATH, is_dir: false, data: b"" },
 ];
 
 pub struct Package {
@@ -424,6 +430,14 @@ pub unsafe fn close(fd: usize) -> i64 {
     0
 }
 
+fn tty_entry(kind: u8, index: usize) -> bool {
+    kind == 0 && ENTRIES[index].path == TTY_PATH
+}
+
+pub unsafe fn is_tty(fd: usize) -> bool {
+    fd < 3 || (fd < FDS.len() && FDS[fd].used && tty_entry(FDS[fd].kind, FDS[fd].index))
+}
+
 pub unsafe fn read(fd: usize, buffer: *mut u8, length: usize) -> i64 {
     if fd < 3 || fd >= FDS.len() || !FDS[fd].used || FDS[fd].is_dir {
         return -9;
@@ -498,20 +512,21 @@ pub unsafe fn getdents(fd: usize, buffer: *mut u8, length: usize) -> i64 {
             cursor += 1;
             continue;
         }
-        let (name, is_dir) = if cursor < ENTRIES.len() {
+        let (name, file_type) = if cursor < ENTRIES.len() {
             let entry = &ENTRIES[cursor];
             if !parent_matches(directory, entry.path) {
                 cursor += 1;
                 continue;
             }
-            (entry.path.rsplit('/').next().unwrap_or(""), entry.is_dir)
+            let file_type = if entry.is_dir { 4 } else if tty_entry(0, cursor) { 2 } else { 8 };
+            (entry.path.rsplit('/').next().unwrap_or(""), file_type)
         } else {
             let entry = &OVERLAY[cursor - ENTRIES.len()];
             if !entry.used || !parent_matches(directory, entry.path) {
                 cursor += 1;
                 continue;
             }
-            (entry.path.rsplit('/').next().unwrap_or(""), entry.is_dir)
+            (entry.path.rsplit('/').next().unwrap_or(""), if entry.is_dir { 4 } else { 8 })
         };
 
         let record_length = (19 + name.len() + 1 + 7) & !7;
@@ -519,10 +534,10 @@ pub unsafe fn getdents(fd: usize, buffer: *mut u8, length: usize) -> i64 {
             break;
         }
         let record = buffer.add(written);
-        core::ptr::write_volatile(record as *mut u64, (cursor + 1) as u64);
+        core::ptr::write_volatile(record as *mut u64, if file_type == 2 { TTY_INO } else { (cursor + 1) as u64 });
         core::ptr::write_volatile(record.add(8) as *mut u64, 0);
         core::ptr::write_volatile(record.add(16) as *mut u16, record_length as u16);
-        core::ptr::write_volatile(record.add(18), if is_dir { 4u8 } else { 8u8 });
+        core::ptr::write_volatile(record.add(18), file_type);
         let mut byte = 0usize;
         while byte < name.len() {
             core::ptr::write_volatile(record.add(19 + byte), name.as_bytes()[byte]);
@@ -610,20 +625,34 @@ pub unsafe fn package_remove(name: &str) -> i64 {
 pub unsafe fn file_data(path: &str) -> Option<&'static [u8]> {
     match resolve(path)? {
         (_, _, true) => None,
+        (kind, index, _) if tty_entry(kind, index) => None,
         (kind, index, false) => Some(data_of(kind, index)),
+    }
+}
+
+unsafe fn stat_entry(kind: u8, index: usize, is_dir: bool) -> (u32, u64) {
+    if is_dir {
+        (0o040755, 0)
+    } else if tty_entry(kind, index) {
+        (TTY_MODE, 0)
+    } else {
+        (0o100755, data_of(kind, index).len() as u64)
     }
 }
 
 /// Returns (st_mode, size) for a path.
 pub unsafe fn stat_path(path: &str) -> Option<(u32, u64)> {
     let (kind, index, is_dir) = resolve(path)?;
-    Some(if is_dir { (0o040755, 0) } else { (0o100755, data_of(kind, index).len() as u64) })
+    Some(stat_entry(kind, index, is_dir))
 }
 
 /// A stable, unique inode number per file: musl's loader compares (dev, ino) to decide
 /// whether a library is already loaded, so every file must report a different one.
 pub unsafe fn ino_of_fd(fd: usize) -> u64 {
-    if fd < 3 || fd >= FDS.len() || !FDS[fd].used {
+    if is_tty(fd) {
+        return TTY_INO;
+    }
+    if fd >= FDS.len() || !FDS[fd].used {
         return 1;
     }
     ((FDS[fd].kind as u64 + 1) << 32) | (FDS[fd].index as u64 + 16)
@@ -631,6 +660,7 @@ pub unsafe fn ino_of_fd(fd: usize) -> u64 {
 
 pub unsafe fn ino_of_path(path: &str) -> u64 {
     match resolve(path) {
+        Some((kind, index, _)) if tty_entry(kind, index) => TTY_INO,
         Some((kind, index, _)) => ((kind as u64 + 1) << 32) | (index as u64 + 16),
         None => 1,
     }
@@ -638,13 +668,13 @@ pub unsafe fn ino_of_path(path: &str) -> u64 {
 
 pub unsafe fn stat_fd(fd: usize) -> Option<(u32, u64)> {
     if fd < 3 {
-        return Some((0o020620, 0));
+        return Some((TTY_MODE, 0));
     }
     if fd >= FDS.len() || !FDS[fd].used {
         return None;
     }
     let file = FDS[fd];
-    Some(if file.is_dir { (0o040755, 0) } else { (0o100755, data_of(file.kind, file.index).len() as u64) })
+    Some(stat_entry(file.kind, file.index, file.is_dir))
 }
 
 /// Removes an overlay entry (base entries are read-only). Returns 0 or a negative errno.
@@ -726,7 +756,7 @@ pub unsafe fn fd_data(fd: usize) -> Option<&'static [u8]> {
 }
 
 pub unsafe fn lseek(fd: usize, offset: i64, whence: u64) -> i64 {
-    if fd < 3 || fd >= FDS.len() || !FDS[fd].used || FDS[fd].is_dir {
+    if is_tty(fd) || fd >= FDS.len() || !FDS[fd].used || FDS[fd].is_dir {
         return -29;
     }
     let length = data_of(FDS[fd].kind, FDS[fd].index).len() as i64;

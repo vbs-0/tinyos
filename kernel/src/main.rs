@@ -28,6 +28,7 @@ mod pv;
 mod exec;
 mod net;
 mod sock;
+mod tty;
 mod rtc;
 mod virtio_net;
 
