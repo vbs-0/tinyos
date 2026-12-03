@@ -118,6 +118,16 @@ pub extern "sysv64" fn isr_dispatch(frame: *mut u64) {
         unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags)) };
         serial::write_str(" cr2=");
         serial::write_hex(cr2);
+        let user_rsp = unsafe { *frame.add(20) };
+        serial::write_str(" rsp=");
+        serial::write_hex(user_rsp);
+        serial::write_str(" stack:");
+        let mut at = 0u64;
+        while at < 6 {
+            serial::write_str(" ");
+            serial::write_hex(unsafe { core::ptr::read_volatile((user_rsp + at * 8) as *const u64) });
+            at += 1;
+        }
         serial::write_str("\n");
         if crate::exec::active() {
             unsafe { crate::exec::kill(-11) };

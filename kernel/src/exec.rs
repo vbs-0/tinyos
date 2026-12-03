@@ -367,6 +367,11 @@ pub unsafe fn sys_mmap(address: u64, length: u64, prot: u64, flags: u64, fd: u64
     if !mapped {
         return -12;
     }
+    if flags & 0x10 != 0 {
+        // MAP_FIXED replaces whatever was there, so the range starts zeroed (musl maps a
+        // library's .bss this way over memory it reserved earlier).
+        core::ptr::write_bytes(base as *mut u8, 0, size as usize);
+    }
     if flags & 0x20 == 0 {
         if let Some(data) = crate::fs::fd_data(fd as usize) {
             let start = offset as usize;
