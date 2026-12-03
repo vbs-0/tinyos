@@ -473,7 +473,25 @@ unsafe fn install_tree(index: &[u8], name: &str, depth: usize, visiting: &mut [b
         }
         visiting[slot] = false;
     }
-    install_one(name, record)
+    let code = install_one(name, record);
+    if code == 0 {
+        // Alpine lists these only as recommendations, but a program that links OpenSSL cannot
+        // verify any certificate without the CA bundle, and one that links ncurses cannot find
+        // its terminal description without terminfo.
+        let deps = field(record, b'D');
+        for (token, extra) in [
+            (&b"so:libssl.so.3"[..], "ca-certificates-bundle"),
+            (&b"so:libcrypto.so.3"[..], "ca-certificates-bundle"),
+            (&b"so:libncursesw.so.6"[..], "ncurses-terminfo-base"),
+        ] {
+            if contains(deps, token) && !crate::fs::overlay_has_owner(extra) {
+                if let Some(extra_record) = find_record(index, extra.as_bytes()) {
+                    let _ = install_one(extra, extra_record);
+                }
+            }
+        }
+    }
+    code
 }
 
 /// Downloads, verifies and extracts one package record.

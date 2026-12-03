@@ -327,25 +327,14 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
             Some(path) => fs::make_dir(path) as u64,
             None => (-2i64) as u64,
         },
-        84 => match read_path(arg1 as *const u8) {
+        84 | 87 => match read_path(arg1 as *const u8) {
             Some(path) => fs::remove_path(path) as u64,
             None => (-2i64) as u64,
         },
         2 | 257 => {
             let pointer = if number == 2 { arg1 } else { arg2 };
             match read_path(pointer as *const u8) {
-                Some(path) => {
-                    let fd = fs::open(path);
-                    if path.contains(".so") || path.contains("terminfo") || path.contains("termcap") {
-                        serial::write_str("open ");
-                        serial::write_str(path);
-                        serial::write_str(" fd=");
-                        serial::write_dec(fd as u64);
-                        serial::write_str("
-");
-                    }
-                    fd as u64
-                }
+                Some(path) => fs::open(path) as u64,
                 None => (-2i64) as u64,
             }
         }
@@ -370,21 +359,6 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
             }
         }
         5 => {
-            if arg1 as usize >= 3 {
-                serial::write_str("fstat fd=");
-                serial::write_dec(arg1);
-                match fs::stat_fd(arg1 as usize) {
-                    Some((mode, size)) => {
-                        serial::write_str(" mode=");
-                        serial::write_hex(mode as u64);
-                        serial::write_str(" size=");
-                        serial::write_dec(size);
-                    }
-                    None => serial::write_str(" none"),
-                }
-                serial::write_str(" done");
-                serial::write_str("|");
-            }
             match fs::stat_fd(arg1 as usize) {
                 Some((mode, size)) => {
                     fill_stat(arg2 as *mut u8, mode, size, fs::ino_of_fd(arg1 as usize));
@@ -393,22 +367,7 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
                 None => (-9i64) as u64,
             }
         }
-        8 => {
-            let result = fs::lseek(arg1 as usize, arg2 as i64, arg3);
-            if arg1 as usize >= 3 {
-                serial::write_str("lseek fd=");
-                serial::write_dec(arg1);
-                serial::write_str(" off=");
-                serial::write_dec(arg2 as u64);
-                serial::write_str(" whence=");
-                serial::write_dec(arg3);
-                serial::write_str(" => ");
-                serial::write_dec(result as u64);
-                serial::write_str("
-");
-            }
-            result as u64
-        }
+        8 => fs::lseek(arg1 as usize, arg2 as i64, arg3) as u64,
         9 => crate::exec::sys_mmap(arg1, arg2, arg3, arg4, arg5, crate::syscall::syscall_arg6) as u64,
         10 | 13 | 14 | 131 | 273 | 24 => 0,
         11 => crate::exec::sys_munmap(arg1, arg2) as u64,
