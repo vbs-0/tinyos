@@ -716,6 +716,7 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
             }
         }
         284 => crate::sock::eventfd(arg1, 0) as u64,
+        324 => 0, // membarrier: nothing to flush on one core
         290 => crate::sock::eventfd(arg1, arg2) as u64,
         520 => crate::gfx::open(arg1, arg2) as u64,
         521 => {

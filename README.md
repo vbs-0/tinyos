@@ -37,13 +37,12 @@ Alpine's **NetSurf framebuffer** build, with a small SDL shim that draws into a 
 ```sh
 pkg update
 pkg install netsurf-framebuffer
-# the shim is on the host: serve scripts/sdl-shim/libSDL-1.2.so.0 and fetch it into /usr/lib
-fetch http://<host>/libSDL-1.2.so.0 /usr/lib/libSDL-1.2.so.0
 netsurf-fb -f sdl -w 800 -h 560 https://example.com/
 ```
 
-`python scripts/setup-netsurf.py release/disk.img` does the install, the shim and a render check in
-one go. NetSurf has no JavaScript engine, so JavaScript-only sites (Google, most web apps) still do
+The SDL 1.2 shim ships inside the kernel image (`kernel/assets/libSDL-1.2.so.0`), so there is
+nothing to download after the package install. `python scripts/setup-netsurf.py release/disk.img`
+does the install and a render check in one go. NetSurf has no JavaScript engine, so JavaScript-only sites (Google, most web apps) still do
 not work; static and server-rendered pages do.
 
 ## Browse the web
