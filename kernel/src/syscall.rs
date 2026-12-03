@@ -170,6 +170,9 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
     match number {
         0 => {
             // read(fd, buf, len): fd 0 is serial/keyboard, fd >= 3 is a ramfs file.
+            if crate::sock::is_sock(arg1) {
+                return crate::sock::recvfrom(arg1, arg2 as *mut u8, arg3 as usize, core::ptr::null_mut(), core::ptr::null_mut()) as u64;
+            }
             if arg1 == 0 {
                 let buffer = arg2 as *mut u8;
                 let length = arg3 as usize;
@@ -224,6 +227,9 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
             }
         }
         1 => {
+            if crate::sock::is_sock(arg1) {
+                return crate::sock::sendto(arg1, arg2 as *const u8, arg3 as usize, core::ptr::null(), 0) as u64;
+            }
             if crate::pipe::capturing() {
                 let bytes = core::slice::from_raw_parts(arg2 as *const u8, arg3 as usize);
                 let n = crate::pipe::write(bytes);
@@ -242,6 +248,45 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
             total
         }
         25 => crate::exec::sys_mremap(arg1, arg2, arg3, arg4) as u64,
+        46 => crate::sock::sendmsg(arg1, arg2 as *const u8) as u64,
+        47 => crate::sock::recvmsg(arg1, arg2 as *mut u8) as u64,
+        41 => crate::sock::socket(arg1, arg2) as u64,
+        42 => crate::sock::connect(arg1, arg2 as *const u8, arg3) as u64,
+        44 => crate::sock::sendto(arg1, arg2 as *const u8, arg3 as usize, arg5 as *const u8, crate::syscall::syscall_arg6) as u64,
+        45 => crate::sock::recvfrom(arg1, arg2 as *mut u8, arg3 as usize, arg5 as *mut u8, crate::syscall::syscall_arg6 as *mut u32) as u64,
+        48 | 49 | 54 => 0,
+        51 | 52 => {
+            core::ptr::write_bytes(arg2 as *mut u8, 0, 16);
+            *(arg2 as *mut u16) = 2;
+            if arg3 != 0 {
+                *(arg3 as *mut u32) = 16;
+            }
+            0
+        }
+        55 => {
+            if arg4 != 0 {
+                *(arg4 as *mut u32) = 0;
+            }
+            if arg5 != 0 {
+                *(arg5 as *mut u32) = 4;
+            }
+            0
+        }
+        7 => crate::sock::poll(arg1 as *mut u8, arg2 as usize, arg3 as i32 as i64) as u64,
+        271 => {
+            let timeout = if arg3 == 0 { -1 } else { core::ptr::read_unaligned(arg3 as *const i64) * 1000 + core::ptr::read_unaligned((arg3 as *const i64).add(1)) / 1_000_000 };
+            crate::sock::poll(arg1 as *mut u8, arg2 as usize, timeout) as u64
+        }
+        23 | 270 => {
+            let timeout = if arg5 == 0 {
+                -1
+            } else if number == 23 {
+                core::ptr::read_unaligned(arg5 as *const i64) * 1000 + core::ptr::read_unaligned((arg5 as *const i64).add(1)) / 1000
+            } else {
+                core::ptr::read_unaligned(arg5 as *const i64) * 1000 + core::ptr::read_unaligned((arg5 as *const i64).add(1)) / 1_000_000
+            };
+            crate::sock::select(arg1 as usize, arg2 as *mut u64, arg3 as *mut u64, timeout) as u64
+        }
         83 => match read_path(arg1 as *const u8) {
             Some(path) => fs::make_dir(path) as u64,
             None => (-2i64) as u64,
@@ -268,7 +313,7 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
                 None => (-2i64) as u64,
             }
         }
-        3 => fs::close(arg1 as usize) as u64,
+        3 => if crate::sock::is_sock(arg1) { crate::sock::close(arg1) as u64 } else { fs::close(arg1 as usize) as u64 },
         4 | 6 | 262 => {
             let (pointer, buffer) = if number == 262 { (arg2, arg3) } else { (arg1, arg2) };
             if number == 262 && core::ptr::read_volatile(pointer as *const u8) == 0 {
@@ -334,6 +379,9 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
         12 => crate::exec::sys_brk(arg1),
         16 => {
             // ioctl: enough of a terminal for ncurses (termios + window size).
+            if crate::sock::is_sock(arg1) {
+                return crate::sock::ioctl(arg1, arg2, arg3) as u64;
+            }
             match arg2 {
                 0x5401 => {
                     core::ptr::write_bytes(arg3 as *mut u8, 0, 60);
@@ -357,7 +405,7 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
                 _ => (-25i64) as u64,
             }
         }
-        21 | 269 => {
+        21 | 269 | 439 => {
             let pointer = if number == 21 { arg1 } else { arg2 };
             match read_path(pointer as *const u8).and_then(|path| fs::stat_path(path)) {
                 Some(_) => 0,
@@ -393,7 +441,8 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
             2
         }
         89 => (-22i64) as u64,
-        72 | 102 | 104 | 107 | 108 => 0,
+        72 => if crate::sock::is_sock(arg1) { crate::sock::fcntl(arg1, arg2, arg3) as u64 } else { 0 },
+        102 | 104 | 107 | 108 => 0,
         137 => {
             let base = arg2 as *mut u8;
             core::ptr::write_bytes(base, 0, 88);
