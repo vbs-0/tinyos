@@ -152,14 +152,21 @@ pub unsafe fn search(term: &[u8], out: &mut [u8]) -> usize {
         }
         let version = field(record, b'V');
         let description = field(record, b'T');
-        let line_len = name.len() + 1 + version.len() + 2 + description.len().min(60) + 1;
+        let line_len = name.len() + 1 + version.len() + 2 + description.len().min(60) + 13;
         if written + line_len > out.len() {
             break;
         }
-        for part in [name, b" ", version, b"  ", &description[..description.len().min(60)], b"\n"] {
+        for part in [name, b" ", version, b"  ", &description[..description.len().min(60)]] {
             out[written..written + part.len()].copy_from_slice(part);
             written += part.len();
         }
+        if crate::fs::overlay_has_owner(core::str::from_utf8_unchecked(name)) {
+            let marker = b" [installed]";
+            out[written..written + marker.len()].copy_from_slice(marker);
+            written += marker.len();
+        }
+        out[written] = b'\n';
+        written += 1;
     }
     written
 }
