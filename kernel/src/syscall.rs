@@ -114,6 +114,18 @@ unsafe fn fill_stat(buffer: *mut u8, mode: u32, size: u64, ino: u64) {
     core::ptr::write_unaligned(buffer.add(64) as *mut u64, size.div_ceil(512));
 }
 
+static mut WALL_BASE: u64 = 0;
+
+/// Unix seconds at boot: the host clock (through the paravirtual interface) minus uptime.
+/// Without a host clock the guest reports a fixed recent date rather than 1970.
+unsafe fn wall_base() -> u64 {
+    if WALL_BASE == 0 {
+        let now = if crate::pv::present() { crate::pv::call(crate::pv::OP_TIME, 0, 0, 0, 0) } else { 0 };
+        WALL_BASE = if now > 0 { (now as u64).saturating_sub(crate::apic::ticks() / 100) } else { 1_790_000_000 };
+    }
+    WALL_BASE
+}
+
 static mut ARGV_STORE: [[u8; 128]; 16] = [[0; 128]; 16];
 
 unsafe fn sys_spawn(path_pointer: u64, argv_pointer: u64) -> u64 {
@@ -473,10 +485,11 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
         }
         110 => 1,
         158 => crate::exec::sys_arch_prctl(arg1, arg2) as u64,
-        201 => crate::apic::ticks() / 100,
+        201 => crate::apic::ticks() / 100 + wall_base(),
         228 => {
             let ticks = crate::apic::ticks();
-            core::ptr::write_unaligned(arg2 as *mut u64, ticks / 100);
+            let offset = if arg1 == 0 || arg1 == 5 { wall_base() } else { 0 };
+            core::ptr::write_unaligned(arg2 as *mut u64, ticks / 100 + offset);
             core::ptr::write_unaligned((arg2 as *mut u64).add(1), (ticks % 100) * 10_000_000);
             0
         }

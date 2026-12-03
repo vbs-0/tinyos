@@ -15,6 +15,7 @@ pub const OP_NET_SEND: u32 = 6;
 pub const OP_NET_RECV: u32 = 7;
 pub const OP_NET_CLOSE: u32 = 8;
 pub const OP_NET_HTTPS: u32 = 40;
+pub const OP_TIME: u32 = 41;
 pub const OP_POWEROFF: u32 = 11;
 pub const OP_BLK_WRITE: u32 = 13;
 pub const OP_CLIP_READ: u32 = 14;

@@ -441,6 +441,10 @@ impl Devices {
                 }
                 0
             }
+            41 => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs() as i64)
+                .unwrap_or(0),
             40 => {
                 // HTTPS fetch through host TLS: a = guest "host /path", b = out buffer, c = capacity.
                 let Some(request) = self.slice(a, 512) else { return -14 };
