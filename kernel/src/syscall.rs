@@ -200,12 +200,16 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
                             }
                         }
                         Some(byte) => {
-                            core::ptr::write_volatile(buffer.add(count), byte);
-                            serial::write_byte(byte);
-                            crate::desktop::term_write(&[byte]);
-                            count += 1;
-                            if byte == b'\n' {
-                                break;
+                            // Control bytes (Ctrl+letter shortcuts, arrows at 0x81+) are for
+                            // GUI apps; the shell line editor only takes printable text.
+                            if (32..127).contains(&byte) || byte == b'\n' {
+                                core::ptr::write_volatile(buffer.add(count), byte);
+                                serial::write_byte(byte);
+                                crate::desktop::term_write(&[byte]);
+                                count += 1;
+                                if byte == b'\n' {
+                                    break;
+                                }
                             }
                         }
                         None => {

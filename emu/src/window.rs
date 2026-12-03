@@ -1,7 +1,10 @@
 //! Win32 window that presents the guest framebuffer and feeds keystrokes to the guest.
 //!
 //! Plain user32/gdi32 calls, no crates. The guest framebuffer is host memory shared with
-//! the hypervisor, so painting is a single StretchDIBits per frame (30 Hz timer).
+//! the hypervisor, so painting is a single StretchDIBits per frame. A dedicated present
+//! thread repaints at ~60 Hz straight into the window DC: a WM_TIMER-driven InvalidateRect
+//! tops out at 30 Hz and starves entirely while mouse-move messages flood the queue, which
+//! made the pointer feel like 15 fps.
 
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
@@ -70,8 +73,6 @@ extern "system" {
     fn DispatchMessageW(msg: *const Msg) -> isize;
     fn DefWindowProcW(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize;
     fn PostQuitMessage(code: i32);
-    fn SetTimer(hwnd: Hwnd, id: usize, elapsed: u32, callback: *mut c_void) -> usize;
-    fn InvalidateRect(hwnd: Hwnd, rect: *const Rect, erase: i32) -> i32;
     fn BeginPaint(hwnd: Hwnd, paint: *mut [u64; 16]) -> *mut c_void;
     fn EndPaint(hwnd: Hwnd, paint: *const [u64; 16]) -> i32;
     fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
@@ -80,6 +81,85 @@ extern "system" {
     fn SetCursor(cursor: *mut c_void) -> *mut c_void;
     fn SetCapture(hwnd: Hwnd) -> Hwnd;
     fn ReleaseCapture() -> i32;
+    fn GetDC(hwnd: Hwnd) -> *mut c_void;
+    fn ReleaseDC(hwnd: Hwnd, dc: *mut c_void) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn Sleep(ms: u32);
+}
+
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(period: u32) -> u32;
+    fn timeEndPeriod(period: u32) -> u32;
+}
+
+static HWND_SHARED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Blits the shared framebuffer into the window at its client size. Called from WM_PAINT
+/// and from the present thread.
+unsafe fn present(hwnd: Hwnd, hdc: *mut c_void) {
+    let framebuffer = FB_POINTER.load(Ordering::SeqCst);
+    if framebuffer == 0 {
+        return;
+    }
+    let mut client = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+    GetClientRect(hwnd, &mut client);
+    if client.right <= 0 || client.bottom <= 0 {
+        return;
+    }
+    let info = BitmapInfoHeader {
+        size: 40,
+        width: FB_WIDTH as i32,
+        height: -(FB_HEIGHT as i32),
+        planes: 1,
+        bit_count: 32,
+        compression: 0,
+        size_image: 0,
+        x_pels: 0,
+        y_pels: 0,
+        colors_used: 0,
+        colors_important: 0,
+    };
+    SetStretchBltMode(hdc, 4); // HALFTONE
+    StretchDIBits(
+        hdc,
+        0,
+        0,
+        client.right,
+        client.bottom,
+        0,
+        0,
+        FB_WIDTH as i32,
+        FB_HEIGHT as i32,
+        framebuffer as *const c_void,
+        &info,
+        0,
+        0x00CC_0020,
+    );
+}
+
+/// Repaints the window straight into its DC at ~60 Hz, independent of the message queue.
+/// Mouse input floods the queue during movement and starves timer/paint messages, so the
+/// present path must not depend on either.
+fn present_loop() {
+    unsafe {
+        timeBeginPeriod(1);
+        while !QUIT.load(Ordering::SeqCst) {
+            let hwnd = HWND_SHARED.load(Ordering::SeqCst) as Hwnd;
+            if !hwnd.is_null() {
+                let hdc = GetDC(hwnd);
+                if !hdc.is_null() {
+                    present(hwnd, hdc);
+                    ReleaseDC(hwnd, hdc);
+                }
+            }
+            Sleep(15);
+        }
+        timeEndPeriod(1);
+    }
 }
 
 #[link(name = "gdi32")]
@@ -95,43 +175,11 @@ fn wide(text: &str) -> Vec<u16> {
 unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize {
     match message {
         0x000F => {
-            // WM_PAINT
+            // WM_PAINT (rare - the present thread repaints continuously; this covers
+            // Windows-initiated repaints after minimize/uncover)
             let mut paint = [0u64; 16];
             let hdc = BeginPaint(hwnd, &mut paint);
-            let framebuffer = FB_POINTER.load(Ordering::SeqCst);
-            if framebuffer != 0 {
-                let mut client = Rect { left: 0, top: 0, right: 0, bottom: 0 };
-                GetClientRect(hwnd, &mut client);
-                let info = BitmapInfoHeader {
-                    size: 40,
-                    width: FB_WIDTH as i32,
-                    height: -(FB_HEIGHT as i32),
-                    planes: 1,
-                    bit_count: 32,
-                    compression: 0,
-                    size_image: 0,
-                    x_pels: 0,
-                    y_pels: 0,
-                    colors_used: 0,
-                    colors_important: 0,
-                };
-                SetStretchBltMode(hdc, 4); // HALFTONE
-                StretchDIBits(
-                    hdc,
-                    0,
-                    0,
-                    client.right,
-                    client.bottom,
-                    0,
-                    0,
-                    FB_WIDTH as i32,
-                    FB_HEIGHT as i32,
-                    framebuffer as *const c_void,
-                    &info,
-                    0,
-                    0x00CC_0020,
-                );
-            }
+            present(hwnd, hdc);
             EndPaint(hwnd, &paint);
             0
         }
@@ -169,17 +217,28 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: usize, l
                 DefWindowProcW(hwnd, message, wparam, lparam)
             }
         }
-        0x0113 => {
-            // WM_TIMER
-            InvalidateRect(hwnd, std::ptr::null(), 0);
+        0x0100 => {
+            // WM_KEYDOWN: arrows never produce WM_CHAR, so encode them here in the
+            // guest's 0x81-0x84 range (matching virtio-input).
+            let byte = match wparam {
+                0x26 => Some(0x81u8), // VK_UP
+                0x28 => Some(0x82),   // VK_DOWN
+                0x25 => Some(0x83),   // VK_LEFT
+                0x27 => Some(0x84),   // VK_RIGHT
+                _ => None,
+            };
+            if let Some(byte) = byte {
+                INPUT.lock().unwrap().push_back(byte);
+            }
             0
         }
         0x0102 => {
-            // WM_CHAR
+            // WM_CHAR: printable characters, plus control bytes 1-26 so that
+            // Ctrl+A/C/S/V/X reach the guest (Ctrl+letter arrives as a control byte).
             let character = wparam as u32;
             let byte = match character {
                 13 => Some(b'\n'),
-                8 | 9 | 32..=126 => Some(character as u8),
+                1..=7 | 8 | 9 | 10..=26 | 32..=126 => Some(character as u8),
                 _ => None,
             };
             if let Some(byte) = byte {
@@ -233,9 +292,10 @@ pub fn run() {
             eprintln!("emu: could not create a window");
             return;
         }
+        HWND_SHARED.store(hwnd as usize, Ordering::SeqCst);
         ShowWindow(hwnd, 5);
         SetForegroundWindow(hwnd);
-        SetTimer(hwnd, 1, 33, null_mut());
+        std::thread::spawn(present_loop);
         let mut message = Msg { hwnd: null_mut(), message: 0, wparam: 0, lparam: 0, time: 0, x: 0, y: 0 };
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
             TranslateMessage(&message);

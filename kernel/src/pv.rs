@@ -16,6 +16,8 @@ pub const OP_NET_RECV: u32 = 7;
 pub const OP_NET_CLOSE: u32 = 8;
 pub const OP_POWEROFF: u32 = 11;
 pub const OP_BLK_WRITE: u32 = 13;
+pub const OP_CLIP_READ: u32 = 14;
+pub const OP_CLIP_WRITE: u32 = 15;
 
 #[repr(C, align(64))]
 struct Call {

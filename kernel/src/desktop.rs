@@ -113,6 +113,9 @@ static mut DIRTY: bool = true;
 static mut LAST_TICK: u64 = 0;
 static mut LAST_SECOND: u64 = 0;
 static mut LAST_HOVER: u64 = 0;
+static mut HOVER_MX: i32 = -1;
+static mut HOVER_MY: i32 = -1;
+static mut BLINK_PHASE: bool = false;
 static mut BOOT_TSC: u64 = 0;
 static mut BOOT_FRAMES: u64 = 0;
 pub static mut SYSCALLS: u64 = 0;
@@ -633,12 +636,104 @@ unsafe fn click_files(cx: i32, cy: i32, cw: i32, ch: i32, double: bool) {
 
 static mut EDIT_PATH: [u8; 64] = [0; 64];
 static mut EDIT_PATH_LEN: usize = 0;
-static mut EDIT_BUF: [u8; 4096] = [0; 4096];
+static mut EDIT_BUF: [u8; 8192] = [0; 8192];
 static mut EDIT_LEN: usize = 0;
 static mut EDIT_CURSOR: usize = 0;
 static mut EDIT_DIRTY: bool = false;
 static mut EDIT_STATUS: [u8; 48] = [0; 48];
 static mut EDIT_STATUS_LEN: usize = 0;
+static mut SEL_ACTIVE: bool = false;
+static mut SEL_ANCHOR: usize = 0;
+static mut CLIPBOARD: [u8; 8192] = [0; 8192];
+static mut CLIP_LEN: usize = 0;
+
+unsafe fn sel_range() -> Option<(usize, usize)> {
+    if SEL_ACTIVE && SEL_ANCHOR != EDIT_CURSOR {
+        Some((SEL_ANCHOR.min(EDIT_CURSOR), SEL_ANCHOR.max(EDIT_CURSOR)))
+    } else {
+        None
+    }
+}
+
+/// Copies the guest clipboard onto the Windows clipboard when running under the emulator.
+unsafe fn clip_push_host() {
+    if crate::pv::present() && CLIP_LEN > 0 {
+        crate::pv::call(crate::pv::OP_CLIP_WRITE, (&raw const CLIPBOARD) as u64, CLIP_LEN as u64, 0, 0);
+    }
+}
+
+/// Pulls the Windows clipboard into the guest clipboard when running under the emulator.
+/// CRLF is normalized to LF so pasted text lines up with the editor's newlines.
+unsafe fn clip_pull_host() {
+    if crate::pv::present() {
+        let n = crate::pv::call(crate::pv::OP_CLIP_READ, (&raw mut CLIPBOARD) as u64, CLIPBOARD.len() as u64, 0, 0);
+        if n > 0 {
+            CLIP_LEN = (n as usize).min(CLIPBOARD.len());
+            // strip \r in place
+            let buf = &raw mut CLIPBOARD as *mut u8;
+            let (mut read, mut write) = (0usize, 0usize);
+            while read < CLIP_LEN {
+                let byte = buf.add(read).read();
+                read += 1;
+                if byte != b'\r' {
+                    buf.add(write).write(byte);
+                    write += 1;
+                }
+            }
+            CLIP_LEN = write;
+        }
+    }
+}
+
+unsafe fn editor_delete_range(lo: usize, hi: usize) {
+    let buf = &raw mut EDIT_BUF as *mut u8;
+    buf.add(lo).copy_from((&raw const EDIT_BUF as *const u8).add(hi), EDIT_LEN - hi);
+    EDIT_LEN -= hi - lo;
+    EDIT_CURSOR = lo;
+    SEL_ACTIVE = false;
+    EDIT_DIRTY = true;
+}
+
+unsafe fn editor_copy(cut: bool) {
+    let Some((lo, hi)) = sel_range() else {
+        editor_status(format_args!("Nothing selected"));
+        return;
+    };
+    let n = (hi - lo).min(CLIPBOARD.len());
+    (&raw mut CLIPBOARD as *mut u8).copy_from_nonoverlapping((&raw const EDIT_BUF as *const u8).add(lo), n);
+    CLIP_LEN = n;
+    clip_push_host();
+    if cut {
+        editor_delete_range(lo, hi);
+        editor_status(format_args!("Cut {} bytes", n));
+    } else {
+        editor_status(format_args!("Copied {} bytes", n));
+    }
+}
+
+unsafe fn editor_paste() {
+    clip_pull_host();
+    if CLIP_LEN == 0 {
+        editor_status(format_args!("Clipboard empty"));
+        return;
+    }
+    if let Some((lo, hi)) = sel_range() {
+        editor_delete_range(lo, hi);
+    }
+    let room = EDIT_BUF.len() - EDIT_LEN;
+    let n = CLIP_LEN.min(room);
+    if n == 0 {
+        editor_status(format_args!("Buffer full"));
+        return;
+    }
+    let buf = &raw mut EDIT_BUF as *mut u8;
+    buf.add(EDIT_CURSOR + n).copy_from((&raw const EDIT_BUF as *const u8).add(EDIT_CURSOR), EDIT_LEN - EDIT_CURSOR);
+    buf.add(EDIT_CURSOR).copy_from_nonoverlapping((&raw const CLIPBOARD) as *const u8, n);
+    EDIT_LEN += n;
+    EDIT_CURSOR += n;
+    EDIT_DIRTY = true;
+    editor_status(format_args!("Pasted {} bytes", n));
+}
 
 unsafe fn editor_path() -> &'static str {
     core::str::from_utf8_unchecked(core::slice::from_raw_parts((&raw const EDIT_PATH) as *const u8, EDIT_PATH_LEN))
@@ -688,6 +783,7 @@ unsafe fn draw_editor(cx: i32, cy: i32, cw: i32, ch: i32, focused: bool) {
     say_right(cx + cw - 8, cy + 6, GREEN, format_args!("{}", core::str::from_utf8_unchecked(status)));
 
     let buffer = core::slice::from_raw_parts((&raw const EDIT_BUF) as *const u8, EDIT_LEN);
+    let selection = sel_range();
     let mut row = 0usize;
     let mut col = 0usize;
     let mut cursor_row = 0usize;
@@ -710,8 +806,15 @@ unsafe fn draw_editor(cx: i32, cy: i32, cw: i32, ch: i32, focused: bool) {
                 row += 1;
                 col = 0;
             }
-            if row < rows && byte >= 32 && byte < 127 {
-                glyph(cx + 8 + col as i32 * 8, cy + 28 + row as i32 * 16, byte, TEXT);
+            if row < rows {
+                if let Some((lo, hi)) = selection {
+                    if i >= lo && i < hi {
+                        rect(cx + 8 + col as i32 * 8, cy + 28 + row as i32 * 16, 8, 16, 0x0026_4A7A);
+                    }
+                }
+                if byte >= 32 && byte < 127 {
+                    glyph(cx + 8 + col as i32 * 8, cy + 28 + row as i32 * 16, byte, TEXT);
+                }
             }
             col += 1;
         }
@@ -721,19 +824,32 @@ unsafe fn draw_editor(cx: i32, cy: i32, cw: i32, ch: i32, focused: bool) {
         rect(cx + 8 + cursor_col as i32 * 8, cy + 28 + cursor_row as i32 * 16 + 14, 8, 2, GREEN);
     }
     rect(cx, cy + ch - 22, cw, 1, 0x0030_3A4D);
-    say(cx + 8, cy + ch - 18, MUTED, format_args!("Ctrl+S save    Ctrl+Q close    {} chars", EDIT_LEN));
+    say(cx + 8, cy + ch - 18, MUTED, format_args!("Ctrl+S save  Ctrl+Q close  Ctrl+A/C/X/V select/copy/cut/paste  {} chars", EDIT_LEN));
 }
 
 unsafe fn key_editor(byte: u8) {
     match byte {
-        0x0B => editor_save(),
-        0x0C => {
+        0x13 => editor_save(), // Ctrl+S
+        0x11 => {
+            // Ctrl+Q
             if let Some(index) = find_open(App::Editor) {
                 close_win(index);
             }
         }
+        0x01 => {
+            // Ctrl+A: select all
+            SEL_ANCHOR = 0;
+            EDIT_CURSOR = EDIT_LEN;
+            SEL_ACTIVE = true;
+            editor_status(format_args!("Selected {} bytes", EDIT_LEN));
+        }
+        0x03 => editor_copy(false), // Ctrl+C
+        0x18 => editor_copy(true),  // Ctrl+X
+        0x16 => editor_paste(),     // Ctrl+V
         8 | 0x7F => {
-            if EDIT_CURSOR > 0 {
+            if let Some((lo, hi)) = sel_range() {
+                editor_delete_range(lo, hi);
+            } else if EDIT_CURSOR > 0 {
                 let at = EDIT_CURSOR - 1;
                 (&raw mut EDIT_BUF as *mut u8).add(at).copy_from((&raw const EDIT_BUF as *const u8).add(at + 1), EDIT_LEN - at - 1);
                 EDIT_LEN -= 1;
@@ -742,10 +858,14 @@ unsafe fn key_editor(byte: u8) {
             }
         }
         b'\n' | b'\r' => editor_insert(b'\n'),
-        0x11 => EDIT_CURSOR = EDIT_CURSOR.saturating_sub(1),
-        0x12 => EDIT_CURSOR = (EDIT_CURSOR + 1).min(EDIT_LEN),
-        0x13 => EDIT_CURSOR = EDIT_CURSOR.saturating_sub(1),
-        0x14 => EDIT_CURSOR = (EDIT_CURSOR + 1).min(EDIT_LEN),
+        0x81 | 0x83 => {
+            SEL_ACTIVE = false;
+            EDIT_CURSOR = EDIT_CURSOR.saturating_sub(1);
+        }
+        0x82 | 0x84 => {
+            SEL_ACTIVE = false;
+            EDIT_CURSOR = (EDIT_CURSOR + 1).min(EDIT_LEN);
+        }
         32..=126 => editor_insert(byte),
         _ => return,
     }
@@ -753,6 +873,9 @@ unsafe fn key_editor(byte: u8) {
 }
 
 unsafe fn editor_insert(byte: u8) {
+    if let Some((lo, hi)) = sel_range() {
+        editor_delete_range(lo, hi);
+    }
     if EDIT_LEN >= EDIT_BUF.len() {
         editor_status(format_args!("Buffer full"));
         return;
@@ -765,7 +888,7 @@ unsafe fn editor_insert(byte: u8) {
 }
 // ---------------------------------------------------------------- browser
 
-const PAGE_SIZE: usize = 16384;
+const PAGE_SIZE: usize = 65536;
 static mut PAGE: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
 static mut PAGE_LEN: usize = 0;
 static mut URL: [u8; 96] = [0; 96];
@@ -806,11 +929,27 @@ unsafe fn browser_load() {
             return;
         }
     };
+    if url.starts_with("https://") || url.starts_with("HTTPS://") {
+        PAGE_LEN = 0;
+        LINK_COUNT = 0;
+        browse_status(format_args!("HTTPS needs TLS, which TinyOS does not have yet - try an http:// page"));
+        URL_FRESH = true;
+        DIRTY = true;
+        return;
+    }
     let url = url.strip_prefix("http://").unwrap_or(url);
     let (host, path) = match url.find('/') {
         Some(at) => (&url[..at], &url[at..]),
         None => (url, "/"),
     };
+    if host.is_empty() {
+        PAGE_LEN = 0;
+        LINK_COUNT = 0;
+        browse_status(format_args!("Invalid URL"));
+        URL_FRESH = true;
+        DIRTY = true;
+        return;
+    }
     let page = core::slice::from_raw_parts_mut((&raw mut PAGE) as *mut u8, PAGE_SIZE);
     match net::get(host, path, page) {
         Ok((status, length)) => {
@@ -956,8 +1095,40 @@ unsafe fn key_browser(byte: u8) {
                 URL_LEN -= 1;
             }
         }
-        0x12 => BROWSE_SCROLL = (BROWSE_SCROLL + 1).min(BROWSE_LINES.saturating_sub(1)),
-        0x11 => BROWSE_SCROLL = BROWSE_SCROLL.saturating_sub(1),
+        0x82 => BROWSE_SCROLL = (BROWSE_SCROLL + 1).min(BROWSE_LINES.saturating_sub(1)),
+        0x81 => BROWSE_SCROLL = BROWSE_SCROLL.saturating_sub(1),
+        0x03 => {
+            // Ctrl+C: copy the URL
+            let n = URL_LEN.min(CLIPBOARD.len());
+            (&raw mut CLIPBOARD as *mut u8).copy_from_nonoverlapping((&raw const URL) as *const u8, n);
+            CLIP_LEN = n;
+            clip_push_host();
+            browse_status(format_args!("Copied URL"));
+        }
+        0x18 => {
+            // Ctrl+X: copy the URL and clear the bar
+            let n = URL_LEN.min(CLIPBOARD.len());
+            (&raw mut CLIPBOARD as *mut u8).copy_from_nonoverlapping((&raw const URL) as *const u8, n);
+            CLIP_LEN = n;
+            clip_push_host();
+            URL_LEN = 0;
+            URL_FRESH = false;
+        }
+        0x16 => {
+            // Ctrl+V: paste into the URL bar (printable characters only)
+            clip_pull_host();
+            if URL_FRESH {
+                URL_LEN = 0;
+                URL_FRESH = false;
+            }
+            let clip = core::slice::from_raw_parts((&raw const CLIPBOARD) as *const u8, CLIP_LEN);
+            for byte in clip {
+                if *byte >= 32 && *byte < 127 && URL_LEN < 95 {
+                    core::ptr::write((&raw mut URL as *mut u8).add(URL_LEN), *byte);
+                    URL_LEN += 1;
+                }
+            }
+        }
         32..=126 => {
             if URL_FRESH {
                 URL_LEN = 0;
@@ -1439,14 +1610,30 @@ unsafe fn draw_icon(app: App, x: i32, y: i32) {
 const ICON_X: i32 = 20;
 const ICON_Y: i32 = 18;
 const ICON_STEP: i32 = 96;
+static mut ICON_POS: [(i32, i32); 8] = [(0, 0); 8];
+static mut ICON_POS_SET: bool = false;
+static mut ICON_DRAG: Option<(usize, i32, i32)> = None;
+
+unsafe fn icon_pos(index: usize) -> (i32, i32) {
+    if !ICON_POS_SET {
+        for i in 0..8 {
+            ICON_POS[i] = (ICON_X, ICON_Y + i as i32 * ICON_STEP);
+        }
+        ICON_POS_SET = true;
+    }
+    ICON_POS[index]
+}
 
 unsafe fn draw_scene() {
     gradient(0, SH, 0x000C_1730, 0x001E_3B6E);
     for (i, app) in APPS.iter().enumerate() {
-        let y = ICON_Y + i as i32 * ICON_STEP;
-        draw_icon(*app, ICON_X, y);
+        let (ix, iy) = icon_pos(i);
+        if hover(ix - 8, iy - 4, 72, 84) {
+            rect(ix - 8, iy - 4, 72, 84, 0x0018_2A48);
+        }
+        draw_icon(*app, ix, iy);
         let name = app_name(*app);
-        text(ICON_X + 28 - name.len() as i32 * 4, y + 62, name.as_bytes(), TEXT);
+        text(ix + 28 - name.len() as i32 * 4, iy + 62, name.as_bytes(), TEXT);
     }
     let mut z = 0;
     while z < ZN {
@@ -1604,9 +1791,13 @@ unsafe fn on_press(double: bool) {
         return;
     }
     for (i, app) in APPS.iter().enumerate() {
-        let iy = ICON_Y + i as i32 * ICON_STEP;
-        if inside(x, y, ICON_X - 8, iy - 4, 72, 84) && double {
-            open_app(*app);
+        let (ix, iy) = icon_pos(i);
+        if inside(x, y, ix - 8, iy - 4, 72, 84) {
+            if double {
+                open_app(*app);
+            } else {
+                ICON_DRAG = Some((i, x - ix, y - iy));
+            }
         }
     }
     DIRTY = true;
@@ -1634,6 +1825,11 @@ unsafe fn poll_mouse() {
             WINS[index].y = (y - dy).clamp(0, SH - BAR - TITLE);
             DIRTY = true;
         }
+        if let Some((icon, dx, dy)) = ICON_DRAG {
+            ICON_POS[icon].0 = (x - dx).clamp(0, SW - 72);
+            ICON_POS[icon].1 = (y - dy).clamp(0, SH - BAR - 84);
+            DIRTY = true;
+        }
         // Moving the pointer only blits the cursor; hover changes are picked up by the
         // periodic refresh in 	ick.
     }
@@ -1647,6 +1843,7 @@ unsafe fn poll_mouse() {
     }
     if buttons & 1 == 0 && BUTTONS & 1 != 0 {
         DRAG = None;
+        ICON_DRAG = None;
         RELEASED_AT = clock;
     }
     BUTTONS = buttons;
@@ -1748,7 +1945,14 @@ pub unsafe fn tick(force: bool) {
     poll_mouse();
     if now.wrapping_sub(LAST_HOVER) > 100 * CYCLES_PER_MS {
         LAST_HOVER = now;
-        DIRTY = true;
+        // Hover feedback only needs a redraw when the pointer actually moved; a stationary
+        // scene changing under the pointer sets DIRTY through its own path. Redrawing the
+        // whole scene 10x a second regardless wasted most of the frame budget.
+        if MX != HOVER_MX || MY != HOVER_MY {
+            HOVER_MX = MX;
+            HOVER_MY = MY;
+            DIRTY = true;
+        }
     }
     if now.wrapping_sub(LAST_SECOND) > 1000 * CYCLES_PER_MS {
         LAST_SECOND = now;
@@ -1759,7 +1963,21 @@ pub unsafe fn tick(force: bool) {
             i += 1;
         }
         HISTORY[59] = (used * 100 / total.max(1)) as u8;
-        DIRTY = true;
+        if (0..ZN).any(|i| WINS[Z[i] as usize].app == App::Monitor && WINS[Z[i] as usize].open && !WINS[Z[i] as usize].min) {
+            DIRTY = true;
+        }
+    }
+    // Text carets blink at 2 Hz; redraw when the phase flips while a caret-owning window is
+    // focused. This replaces the redraws the old unconditional hover dirty used to provide.
+    if ZN > 0 {
+        let focused = WINS[Z[ZN - 1] as usize];
+        if matches!(focused.app, App::Terminal | App::Editor | App::Browser) && focused.open && !focused.min {
+            let phase = (uptime_ms() / 500) % 2 == 0;
+            if phase != BLINK_PHASE {
+                BLINK_PHASE = phase;
+                DIRTY = true;
+            }
+        }
     }
     if DIRTY {
         DIRTY = false;

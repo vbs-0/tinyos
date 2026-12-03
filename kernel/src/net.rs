@@ -170,7 +170,84 @@ pub fn is_up() -> bool {
 }
 
 /// Plain-HTTP GET. Writes the response body to `out` and returns (status, body length).
+/// Follows up to four redirects; a redirect to https fails honestly because there is no TLS.
 pub unsafe fn get(host: &str, path: &str, out: &mut [u8]) -> Result<(u16, usize), &'static str> {
+    let mut host_buf = [0u8; 96];
+    let mut path_buf = [0u8; 192];
+    let hl = host.len().min(95);
+    host_buf[..hl].copy_from_slice(&host.as_bytes()[..hl]);
+    let pl = path.len().min(191);
+    path_buf[..pl].copy_from_slice(&path.as_bytes()[..pl]);
+    let (mut host_len, mut path_len) = (hl, pl);
+    for _ in 0..5 {
+        let h = core::str::from_utf8(&host_buf[..host_len]).map_err(|_| "bad host")?;
+        let p = core::str::from_utf8(&path_buf[..path_len]).map_err(|_| "bad path")?;
+        let (status, body) = get_once(h, p, out)?;
+        if !(301..=304).contains(&status) && status != 307 && status != 308 {
+            return Ok((status, body));
+        }
+        let location = core::slice::from_raw_parts((&raw const LOCATION) as *const u8, LOCATION_LEN);
+        let location = match core::str::from_utf8(location) {
+            Ok(location) if !location.is_empty() => location,
+            _ => return Ok((status, body)),
+        };
+        if location.starts_with("https://") {
+            return Err("redirects to https, which needs TLS");
+        }
+        // location borrows the static, so copy it before the next request overwrites it
+        let mut copy = [0u8; 256];
+        let cl = location.len().min(255);
+        copy[..cl].copy_from_slice(&location.as_bytes()[..cl]);
+        let location = core::str::from_utf8(&copy[..cl]).map_err(|_| "bad redirect")?;
+        if location.starts_with("//") {
+            // protocol-relative: //host/path - parse as host+path below
+            let trimmed = &location[2..];
+            let (h2, p2) = match trimmed.find('/') {
+                Some(at) => (&trimmed[..at], &trimmed[at..]),
+                None => (trimmed, "/"),
+            };
+            let n = h2.len().min(95);
+            host_buf[..n].copy_from_slice(h2.as_bytes());
+            host_len = n;
+            let m = p2.len().min(191);
+            path_buf[..m].copy_from_slice(p2.as_bytes());
+            path_len = m;
+        } else if location.starts_with('/') {
+            // same host, absolute path
+            let m = location.len().min(191);
+            path_buf[..m].copy_from_slice(location.as_bytes());
+            path_len = m;
+        } else {
+            // absolute http URL or a bare relative path
+            let stripped = location.strip_prefix("http://").unwrap_or(location);
+            if location.starts_with("http") {
+                let (h2, p2) = match stripped.find('/') {
+                    Some(at) => (&stripped[..at], &stripped[at..]),
+                    None => (stripped, "/"),
+                };
+                let n = h2.len().min(95);
+                host_buf[..n].copy_from_slice(h2.as_bytes());
+                host_len = n;
+                let m = p2.len().min(191);
+                path_buf[..m].copy_from_slice(p2.as_bytes());
+                path_len = m;
+            } else {
+                // bare relative redirect: treat as a root path on the same host
+                path_buf[0] = b'/';
+                let m = stripped.len().min(190);
+                path_buf[1..1 + m].copy_from_slice(&stripped.as_bytes()[..m]);
+                path_len = m + 1;
+            }
+        }
+    }
+    Err("too many redirects")
+}
+
+static mut LOCATION: [u8; 256] = [0; 256];
+static mut LOCATION_LEN: usize = 0;
+
+unsafe fn get_once(host: &str, path: &str, out: &mut [u8]) -> Result<(u16, usize), &'static str> {
+    LOCATION_LEN = 0;
     if HOST {
         return get_host(host, path, out);
     }
@@ -228,8 +305,9 @@ pub unsafe fn get(host: &str, path: &str, out: &mut [u8]) -> Result<(u16, usize)
         while socket.can_recv() {
             let space = out.len() - length;
             if space == 0 {
+                // Truncated pages still render - stop reading rather than failing outright.
                 socket.abort();
-                return Err("response larger than buffer");
+                return parse_response(out, length);
             }
             let taken = socket
                 .recv(|data| {
@@ -264,6 +342,27 @@ fn parse_response(out: &mut [u8], length: usize) -> Result<(u16, usize), &'stati
         parts.next();
         parts.next().and_then(|code| core::str::from_utf8(code).ok()).and_then(|code| code.parse().ok()).unwrap_or(0)
     };
+    // Extract the Location header (case-insensitive) for redirect following.
+    unsafe {
+        LOCATION_LEN = 0;
+        let headers = &response[..header_end];
+        let mut at = 0;
+        while at < headers.len() {
+            let end = headers[at..].iter().position(|b| *b == b'\n').map(|p| at + p + 1).unwrap_or(headers.len());
+            let line = &headers[at..end];
+            at = end;
+            if line.len() > 9 && line[..8].eq_ignore_ascii_case(b"location") {
+                if let Some(colon) = line.iter().position(|b| *b == b':') {
+                    let value = &line[colon + 1..];
+                    let value = core::str::from_utf8(value).unwrap_or("").trim();
+                    let n = value.len().min(255);
+                    (&raw mut LOCATION as *mut u8).copy_from_nonoverlapping(value.as_ptr(), n);
+                    LOCATION_LEN = n;
+                }
+                break;
+            }
+        }
+    }
     let body = length - header_end;
     unsafe { RECEIVED += length as u64 };
     out.copy_within(header_end..length, 0);
@@ -315,8 +414,9 @@ unsafe fn get_host(host: &str, path: &str, out: &mut [u8]) -> Result<(u16, usize
     let mut idle = 0u32;
     loop {
         if received == out.len() {
+            // Truncated pages still render - stop reading rather than failing outright.
             pv::call(pv::OP_NET_CLOSE, handle as u64, 0, 0, 0);
-            return Err("response larger than buffer");
+            return parse_response(out, received);
         }
         let count = pv::call(pv::OP_NET_RECV, handle as u64, out.as_mut_ptr().add(received) as u64, (out.len() - received) as u64, 0);
         if count > 0 {

@@ -25,6 +25,65 @@ type Partition = *mut c_void;
 extern "system" {
     fn LoadLibraryW(name: *const u16) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+    fn GlobalLock(handle: *mut c_void) -> *mut c_void;
+    fn GlobalUnlock(handle: *mut c_void) -> i32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn OpenClipboard(hwnd: *mut c_void) -> i32;
+    fn EmptyClipboard() -> i32;
+    fn CloseClipboard() -> i32;
+    fn SetClipboardData(format: u32, handle: *mut c_void) -> *mut c_void;
+    fn GetClipboardData(format: u32) -> *mut c_void;
+}
+
+const CF_TEXT: u32 = 1;
+const GMEM_MOVEABLE: u32 = 0x0002;
+
+/// Copies the Windows clipboard into `out` (as CF_TEXT). Returns the byte count.
+unsafe fn clipboard_read(out: &mut [u8]) -> usize {
+    if OpenClipboard(std::ptr::null_mut()) == 0 {
+        return 0;
+    }
+    let mut copied = 0;
+    let handle = GetClipboardData(CF_TEXT);
+    if !handle.is_null() {
+        let text = GlobalLock(handle);
+        if !text.is_null() {
+            let bytes = std::ffi::CStr::from_ptr(text as *const i8).to_bytes();
+            copied = bytes.len().min(out.len());
+            out[..copied].copy_from_slice(&bytes[..copied]);
+            GlobalUnlock(handle);
+        }
+    }
+    CloseClipboard();
+    copied
+}
+
+/// Replaces the Windows clipboard with the given text.
+unsafe fn clipboard_write(data: &[u8]) -> bool {
+    if OpenClipboard(std::ptr::null_mut()) == 0 {
+        return false;
+    }
+    EmptyClipboard();
+    let handle = GlobalAlloc(GMEM_MOVEABLE, data.len() + 1);
+    if handle.is_null() {
+        CloseClipboard();
+        return false;
+    }
+    let target = GlobalLock(handle);
+    if target.is_null() {
+        CloseClipboard();
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(data.as_ptr(), target as *mut u8, data.len());
+    *(target as *mut u8).add(data.len()) = 0;
+    GlobalUnlock(handle);
+    SetClipboardData(CF_TEXT, handle);
+    CloseClipboard();
+    true
 }
 
 const RAM_BYTES: usize = 256 << 20;
@@ -392,6 +451,14 @@ impl Devices {
             11 => {
                 self.poweroff = true;
                 0
+            }
+            14 => {
+                let Some(buffer) = self.slice(a, b as usize) else { return -14 };
+                clipboard_read(buffer) as i64
+            }
+            15 => {
+                let Some(data) = self.slice(a, b as usize) else { return -14 };
+                if clipboard_write(data) { 0 } else { -1 }
             }
             _ => -38,
         }
