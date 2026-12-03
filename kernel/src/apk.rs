@@ -99,31 +99,76 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Downloads the repository index, inflates it and returns the package count.
-pub unsafe fn update(host: &str, path: &str) -> Result<usize, &'static str> {
+/// Byte offset inside INDEX where the community repository begins; records before it
+/// come from main. Installation uses this to build the download path for the right repo.
+static mut REPO_SPLIT: usize = 0;
+
+/// Copies the lines install and search need (P, V, D, T, C, p plus blank record
+/// separators) from `src` into INDEX at `at`, returning the number of bytes written.
+unsafe fn compact(src: &[u8], at: usize) -> usize {
+    let index = &raw mut INDEX as *mut u8;
+    let mut written = 0usize;
+    for line in src.split(|b| b == &b'\n') {
+        let keep = line.is_empty()
+            || (line.len() >= 2 && line[1] == b':' && matches!(line[0], b'P' | b'V' | b'D' | b'T' | b'C' | b'p'));
+        if !keep {
+            continue;
+        }
+        if at + written + line.len() + 1 >= INDEX_SIZE {
+            break;
+        }
+        core::ptr::copy_nonoverlapping(line.as_ptr(), index.add(at + written), line.len());
+        written += line.len();
+        *index.add(at + written) = b'\n';
+        written += 1;
+    }
+    written
+}
+
+/// Downloads one repository index archive, inflates it into SCRATCH and compacts the
+/// APKINDEX text into INDEX at `at`. Returns the compacted length.
+unsafe fn load_repo(host: &str, path: &str, at: usize) -> Result<usize, &'static str> {
     let blob = core::slice::from_raw_parts_mut((&raw mut BLOB) as *mut u8, BLOB_SIZE);
     let (status, length) = crate::net::get(host, path, blob)?;
     if status != 200 {
         return Err("repository returned an error status");
     }
-    BLOB_LEN = length;
-    let index = core::slice::from_raw_parts_mut((&raw mut INDEX) as *mut u8, INDEX_SIZE);
+    let scratch = core::slice::from_raw_parts_mut((&raw mut SCRATCH) as *mut u8, SCRATCH_SIZE);
     let mut position = 0usize;
-    let (start, end) = loop {
+    loop {
         if position + 18 > length {
             return Err("no APKINDEX in archive");
         }
-        let (used, written) = gunzip(&blob[position..length], index)?;
-        if let Some(range) = tar_find(&index[..written], "APKINDEX") {
-            break range;
+        let (used, written) = gunzip(&blob[position..length], scratch)?;
+        if let Some((start, end)) = tar_find(&scratch[..written], "APKINDEX") {
+            return Ok(compact(&scratch[start..end], at));
         }
         position += used;
+    }
+}
+
+pub unsafe fn update(host: &str, _path: &str) -> Result<usize, &'static str> {
+    REPO_SPLIT = 0;
+    INDEX_RANGE = (0, 0);
+    let main_len = load_repo(host, "/alpine/latest-stable/main/x86_64/APKINDEX.tar.gz", 0)?;
+    REPO_SPLIT = main_len;
+    let community_len = match load_repo(host, "/alpine/latest-stable/community/x86_64/APKINDEX.tar.gz", main_len) {
+        Ok(length) => length,
+        Err(reason) => {
+            serial::write_str("apk: community index unavailable: ");
+            serial::write_str(reason);
+            serial::write_str("\n");
+            0
+        }
     };
-    INDEX_RANGE = (start, end);
-    PACKAGES = index[start..end].split(|b| b == &b'\n').filter(|l| l.starts_with(b"P:")).count();
+    let total = main_len + community_len;
+    INDEX_RANGE = (0, total);
+    let index = core::slice::from_raw_parts((&raw const INDEX) as *const u8, INDEX_SIZE);
+    PACKAGES = index[..total].split(|b| b == &b'\n').filter(|l| l.starts_with(b"P:")).count();
     serial::write_str("apk: index ");
     serial::write_dec(PACKAGES as u64);
     serial::write_str(" packages, ");
-    serial::write_dec((end - start) as u64);
+    serial::write_dec(total as u64);
     serial::write_str(" bytes\n");
     Ok(PACKAGES)
 }
@@ -434,7 +479,12 @@ unsafe fn install_one(name: &str, record: &[u8]) -> i64 {
     let checksum = field(record, b'C');
     let mut url = [0u8; 200];
     let mut length = 0usize;
-    for part in [&b"/alpine/latest-stable/main/x86_64/"[..], name.as_bytes(), b"-", version, b".apk"] {
+    let base: &[u8] = if record.as_ptr() as usize - (&raw const INDEX) as usize >= REPO_SPLIT {
+        b"/alpine/latest-stable/community/x86_64/"
+    } else {
+        b"/alpine/latest-stable/main/x86_64/"
+    };
+    for part in [base, name.as_bytes(), b"-", version, b".apk"] {
         if length + part.len() > url.len() {
             return -36;
         }
