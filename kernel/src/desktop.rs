@@ -2080,6 +2080,42 @@ unsafe fn poll_mouse() {
 
 /// Keyboard routing. Returns true when the focused app consumed the key; false hands it to
 /// the shell.
+static mut PASTE: [u8; 4096] = [0; 4096];
+static mut PASTE_LEN: usize = 0;
+static mut PASTE_POS: usize = 0;
+
+/// Ctrl+V in the terminal: loads the host clipboard into a queue that the shell's input
+/// loop drains as if the text had been typed.
+unsafe fn paste_start() {
+    clip_pull_host();
+    let mut len = 0usize;
+    for i in 0..CLIP_LEN {
+        let byte = CLIPBOARD[i];
+        let byte = match byte {
+            b'\n' => b'\n',
+            b'\t' => b' ',
+            32..=126 => byte,
+            _ => continue,
+        };
+        if len == PASTE.len() {
+            break;
+        }
+        PASTE[len] = byte;
+        len += 1;
+    }
+    PASTE_LEN = len;
+    PASTE_POS = 0;
+}
+
+/// The next pasted byte, if a paste is still being delivered.
+pub unsafe fn paste_next() -> Option<u8> {
+    if PASTE_POS < PASTE_LEN {
+        PASTE_POS += 1;
+        return Some(PASTE[PASTE_POS - 1]);
+    }
+    None
+}
+
 pub unsafe fn key(byte: u8) -> bool {
     if !READY || ZN == 0 {
         return false;
@@ -2089,7 +2125,14 @@ pub unsafe fn key(byte: u8) -> bool {
         return false;
     }
     match focused.app {
-        App::Terminal => false,
+        App::Terminal => {
+            if byte == 0x16 {
+                paste_start();
+                true
+            } else {
+                false
+            }
+        }
         App::Software => {
             key_software(byte);
             DIRTY = true;

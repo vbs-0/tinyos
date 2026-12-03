@@ -200,9 +200,12 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
                 while count < length {
                     crate::virtio_input::poll();
                     crate::keyboard::poll_ps2();
-                    let byte = match crate::keyboard::read_byte() {
+                    let byte = match crate::desktop::paste_next() {
                         Some(byte) => Some(byte),
-                        None => serial::read_byte(),
+                        None => match crate::keyboard::read_byte() {
+                            Some(byte) => Some(byte),
+                            None => serial::read_byte(),
+                        },
                     };
                     match byte {
                         Some(byte) if crate::desktop::key(byte) => {}
