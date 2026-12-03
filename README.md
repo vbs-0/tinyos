@@ -43,6 +43,10 @@ Chrome or Edge installed on the PC, and keeps its cookies in `%LOCALAPPDATA%\Tin
 Without a host browser (or with `TINYOS_NO_WEBVIEW=1`) and on real hardware, the Browser falls back
 to its own text renderer. `python scripts/web-test.py release/disk.img` checks it end to end.
 
+Using it: click the page to type into it, click the address bar (or press Ctrl+L) to type an
+address, then press Enter. The first visit may show Google's "Choose Chrome" box; click
+"Do not use Chrome" once and the profile remembers it.
+
 ## A real browser engine inside TinyOS: NetSurf
 
 The built-in Browser only shows text. For CSS, tables, images and real page layout, TinyOS runs
