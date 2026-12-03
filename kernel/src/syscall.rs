@@ -262,6 +262,27 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
         25 => crate::exec::sys_mremap(arg1, arg2, arg3, arg4) as u64,
         46 => crate::sock::sendmsg(arg1, arg2 as *const u8) as u64,
         47 => crate::sock::recvmsg(arg1, arg2 as *mut u8) as u64,
+        19 => {
+            // readv(fd, iov, count): musl's stdio reads files through this.
+            let mut total = 0u64;
+            for i in 0..arg3 as usize {
+                let base = core::ptr::read_unaligned((arg2 as *const u64).add(i * 2));
+                let len = core::ptr::read_unaligned((arg2 as *const u64).add(i * 2 + 1));
+                if len == 0 {
+                    continue;
+                }
+                let got = dispatch(0, arg1, base, len, 0, 0) as i64;
+                if got < 0 {
+                    return if total > 0 { total } else { got as u64 };
+                }
+                total += got as u64;
+                if (got as u64) < len {
+                    break;
+                }
+            }
+            total
+        }
+        122 | 123 => 0,
         41 => crate::sock::socket(arg1, arg2) as u64,
         42 => crate::sock::connect(arg1, arg2 as *const u8, arg3) as u64,
         44 => crate::sock::sendto(arg1, arg2 as *const u8, arg3 as usize, arg5 as *const u8, crate::syscall::syscall_arg6) as u64,
@@ -312,7 +333,7 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
             match read_path(pointer as *const u8) {
                 Some(path) => {
                     let fd = fs::open(path);
-                    if path.contains(".so") {
+                    if path.contains(".so") || path.contains("terminfo") || path.contains("termcap") {
                         serial::write_str("open ");
                         serial::write_str(path);
                         serial::write_str(" fd=");
