@@ -410,13 +410,15 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
         },
         504 => match read_path(arg1 as *const u8) {
             Some(url) => {
-                let url = url.strip_prefix("http://").unwrap_or(url);
+                let secure = url.starts_with("https://");
+                let url = if secure { &url[8..] } else { url.strip_prefix("http://").unwrap_or(url) };
                 let (host, path) = match url.find('/') {
                     Some(i) => (&url[..i], &url[i..]),
                     None => (url, "/"),
                 };
                 let blob = core::slice::from_raw_parts_mut((&raw mut BLOB) as *mut u8, BLOB_SIZE);
-                match crate::net::get(host, path, blob) {
+                let fetched = if secure { crate::net::get_https(host, path, blob) } else { crate::net::get(host, path, blob) };
+                match fetched {
                     Ok((status, length)) => {
                         BLOB_LEN = length;
                         ((status as u64) << 32) | length as u64

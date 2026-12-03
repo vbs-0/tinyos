@@ -30,6 +30,70 @@ extern "system" {
     fn GlobalUnlock(handle: *mut c_void) -> i32;
 }
 
+#[link(name = "winhttp")]
+extern "system" {
+    fn WinHttpOpen(agent: *const u16, access: u32, proxy: *const u16, bypass: *const u16, flags: u32) -> *mut c_void;
+    fn WinHttpConnect(session: *mut c_void, server: *const u16, port: u16, reserved: u32) -> *mut c_void;
+    fn WinHttpOpenRequest(connect: *mut c_void, verb: *const u16, object: *const u16, version: *const u16, referrer: *const u16, types: *const *const u16, flags: u32) -> *mut c_void;
+    fn WinHttpSendRequest(request: *mut c_void, headers: *const u16, headers_len: u32, optional: *const c_void, optional_len: u32, total: u64, context: usize) -> i32;
+    fn WinHttpReceiveResponse(request: *mut c_void, reserved: *mut c_void) -> i32;
+    fn WinHttpQueryHeaders(request: *mut c_void, level: u32, name: *const u16, buffer: *mut c_void, length: *mut u32, index: *mut u32) -> i32;
+    fn WinHttpReadData(request: *mut c_void, buffer: *mut c_void, wanted: u32, read: *mut u32) -> i32;
+    fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
+}
+
+/// Fetches an https URL on the host through WinHTTP so the guest gets plaintext
+/// without implementing TLS. Returns (status, body length) or a negative error.
+fn https_get(host: &str, path: &str, out: &mut [u8]) -> i64 {
+    unsafe {
+        let session = WinHttpOpen(wide("TinyOS/1.0").as_ptr(), 0, std::ptr::null(), std::ptr::null(), 0);
+        if session.is_null() {
+            return -5;
+        }
+        let connect = WinHttpConnect(session, wide(host).as_ptr(), 443, 0);
+        if connect.is_null() {
+            WinHttpCloseHandle(session);
+            return -5;
+        }
+        let request = WinHttpOpenRequest(connect, wide("GET").as_ptr(), wide(path).as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 0x0080_0000);
+        if request.is_null() {
+            WinHttpCloseHandle(connect);
+            WinHttpCloseHandle(session);
+            return -5;
+        }
+        let mut result = -5i64;
+        if WinHttpSendRequest(request, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) != 0
+            && WinHttpReceiveResponse(request, std::ptr::null_mut()) != 0
+        {
+            let mut status = [0u8; 8];
+            let mut length = status.len() as u32;
+            let mut index = 0u32;
+            let mut code = 0u16;
+            // WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER returns a DWORD.
+            if WinHttpQueryHeaders(request, 19 | 0x2000_0000, std::ptr::null(), status.as_mut_ptr() as *mut c_void, &mut length, &mut index) != 0 {
+                code = u32::from_le_bytes(status[..4].try_into().unwrap()) as u16;
+            }
+            let mut written = 0usize;
+            loop {
+                if written >= out.len() {
+                    break;
+                }
+                let mut read = 0u32;
+                let want = ((out.len() - written).min(1 << 20)) as u32;
+                if WinHttpReadData(request, out[written..].as_mut_ptr() as *mut c_void, want, &mut read) == 0 || read == 0 {
+                    break;
+                }
+                written += read as usize;
+            }
+            result = ((code as i64) << 32) | written as i64;
+        }
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connect);
+        WinHttpCloseHandle(session);
+        result
+    }
+}
+
 #[link(name = "user32")]
 extern "system" {
     fn OpenClipboard(hwnd: *mut c_void) -> i32;
@@ -376,6 +440,17 @@ impl Devices {
                     return -5;
                 }
                 0
+            }
+            40 => {
+                // HTTPS fetch through host TLS: a = guest "host /path", b = out buffer, c = capacity.
+                let Some(request) = self.slice(a, 512) else { return -14 };
+                let end = request.iter().position(|b| *b == 0).unwrap_or(request.len());
+                let host = String::from_utf8_lossy(&request[..end]).to_string();
+                let rest = &request[end.saturating_add(1)..];
+                let rest_end = rest.iter().position(|b| *b == 0).unwrap_or(rest.len());
+                let path = String::from_utf8_lossy(&rest[..rest_end]).to_string();
+                let Some(out) = self.slice(b, c as usize) else { return -14 };
+                https_get(&host, &path, out)
             }
             4 => {
                 let Some(name) = self.slice(a, b as usize) else { return -14 };

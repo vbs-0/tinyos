@@ -169,6 +169,28 @@ pub fn is_up() -> bool {
     unsafe { (*(&raw const STACK)).as_ref().map_or(false, |s| s.configured) }
 }
 
+/// HTTPS GET through the emulator's host TLS offload (WinHTTP). On real hardware there is
+/// no TLS yet, so it fails honestly.
+pub unsafe fn get_https(host: &str, path: &str, out: &mut [u8]) -> Result<(u16, usize), &'static str> {
+    if !crate::pv::present() {
+        return Err("HTTPS needs TLS, which TinyOS does not have on real hardware yet");
+    }
+    let mut request = [0u8; 320];
+    let mut length = 0usize;
+    for part in [host.as_bytes(), &[0u8][..], path.as_bytes(), &[0u8][..]] {
+        if length + part.len() > request.len() {
+            return Err("url too long");
+        }
+        request[length..length + part.len()].copy_from_slice(part);
+        length += part.len();
+    }
+    let result = crate::pv::call(crate::pv::OP_NET_HTTPS, request.as_ptr() as u64, out.as_mut_ptr() as u64, out.len() as u64, 0);
+    if result < 0 {
+        return Err("https fetch failed");
+    }
+    Ok(((result >> 32) as u16, (result & 0xFFFF_FFFF) as usize))
+}
+
 /// Plain-HTTP GET. Writes the response body to `out` and returns (status, body length).
 /// Follows up to four redirects; a redirect to https fails honestly because there is no TLS.
 pub unsafe fn get(host: &str, path: &str, out: &mut [u8]) -> Result<(u16, usize), &'static str> {
@@ -191,8 +213,12 @@ pub unsafe fn get(host: &str, path: &str, out: &mut [u8]) -> Result<(u16, usize)
             Ok(location) if !location.is_empty() => location,
             _ => return Ok((status, body)),
         };
-        if location.starts_with("https://") {
-            return Err("redirects to https, which needs TLS");
+        if let Some(rest) = location.strip_prefix("https://") {
+            let (host, path) = match rest.find('/') {
+                Some(at) => (&rest[..at], &rest[at..]),
+                None => (rest, "/"),
+            };
+            return get_https(host, path, out);
         }
         // location borrows the static, so copy it before the next request overwrites it
         let mut copy = [0u8; 256];

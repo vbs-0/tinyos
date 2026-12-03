@@ -983,15 +983,8 @@ unsafe fn browser_load() {
             return;
         }
     };
-    if url.starts_with("https://") || url.starts_with("HTTPS://") {
-        PAGE_LEN = 0;
-        LINK_COUNT = 0;
-        browse_status(format_args!("HTTPS needs TLS, which TinyOS does not have yet - try an http:// page"));
-        URL_FRESH = true;
-        DIRTY = true;
-        return;
-    }
-    let url = url.strip_prefix("http://").unwrap_or(url);
+    let secure = url.starts_with("https://") || url.starts_with("HTTPS://");
+    let url = if secure { &url[8..] } else { url.strip_prefix("http://").unwrap_or(url) };
     let (host, path) = match url.find('/') {
         Some(at) => (&url[..at], &url[at..]),
         None => (url, "/"),
@@ -1008,11 +1001,12 @@ unsafe fn browser_load() {
     LINK_COUNT = 0;
     LINK_SELECTED = 0;
     CURRENT_LINK = 16;
-    match net::get(host, path, page) {
+    let fetched = if secure { net::get_https(host, path, page) } else { net::get(host, path, page) };
+    match fetched {
         Ok((status, length)) => {
             PAGE_LEN = length;
             BROWSE_SCROLL = 0;
-            browse_status(format_args!("HTTP {} - {} bytes", status, length));
+            browse_status(format_args!("{} {} - {} bytes", if secure { "HTTPS" } else { "HTTP" }, status, length));
         }
         Err(reason) => {
             PAGE_LEN = 0;
