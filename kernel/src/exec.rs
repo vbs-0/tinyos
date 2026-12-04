@@ -37,6 +37,11 @@ static mut BRK_MAPPED: u64 = BRK_BASE;
 static mut MMAP_NEXT: u64 = MMAP_BASE;
 static mut BRK_PAGES: u64 = 0;
 static mut MMAP_PAGES: u64 = 0;
+// Freed mmap regions, kept sorted by base and coalesced. Without reuse the bump pointer only
+// ever climbs, so a process that churns large allocations (a JS engine compiling a bundle)
+// exhausts the whole mmap gigabyte in a minute while physical memory is still mostly free.
+static mut MMAP_FREE: [(u64, u64); 512] = [(0, 0); 512];
+static mut MMAP_FREE_LEN: usize = 0;
 static mut NAME: [u8; 24] = [0; 24];
 static mut NAME_LEN: usize = 0;
 static mut RANDOM: u64 = 0x2545_F491_4F6C_DD1D;
@@ -285,6 +290,7 @@ pub unsafe fn run(elf: &[u8], args: &[&[u8]]) -> i64 {
     BRK_CUR = BRK_BASE;
     BRK_MAPPED = BRK_BASE;
     MMAP_NEXT = MMAP_BASE;
+    MMAP_FREE_LEN = 0;
     LOAD_PAGES = 0;
     BRK_PAGES = 0;
     MMAP_PAGES = 0;
@@ -347,6 +353,108 @@ pub unsafe fn sys_brk(request: u64) -> u64 {
     request
 }
 
+/// First-fit allocation from the freed-region list; falls back to the bump pointer. Returns
+/// 0 when nothing can satisfy the request within the mmap arena.
+unsafe fn mmap_alloc(size: u64) -> u64 {
+    let mut best: Option<usize> = None;
+    let mut i = 0;
+    while i < MMAP_FREE_LEN {
+        let (base, pages) = MMAP_FREE[i];
+        if pages * 4096 >= size && (best.is_none() || pages < MMAP_FREE[best.unwrap()].1) {
+            best = Some(i);
+        }
+        i += 1;
+    }
+    if let Some(slot) = best {
+        let (base, pages) = MMAP_FREE[slot];
+        if pages * 4096 == size {
+            MMAP_FREE_LEN -= 1;
+            MMAP_FREE[slot] = MMAP_FREE[MMAP_FREE_LEN];
+        } else {
+            MMAP_FREE[slot] = (base + size, pages - size / 4096);
+        }
+        return base;
+    }
+    if MMAP_NEXT + size > MMAP_LIMIT {
+        return 0;
+    }
+    let base = MMAP_NEXT;
+    MMAP_NEXT += size;
+    base
+}
+
+/// Removes any free-list coverage of [base, base+size): required when memory is claimed by
+/// a path outside the allocator (MAP_FIXED replacements, in-place mremap growth), or the
+/// same address space would later be handed out twice.
+unsafe fn mmap_carve(base: u64, size: u64) {
+    let end = base + size;
+    let mut i = 0;
+    while i < MMAP_FREE_LEN {
+        let (fb, fp) = MMAP_FREE[i];
+        let fend = fb + fp * 4096;
+        if fb >= end || fend <= base {
+            i += 1;
+            continue;
+        }
+        // Overlap: keep the non-overlapping prefix/suffix pieces.
+        MMAP_FREE_LEN -= 1;
+        MMAP_FREE[i] = MMAP_FREE[MMAP_FREE_LEN];
+        if fb < base && MMAP_FREE_LEN < MMAP_FREE.len() {
+            MMAP_FREE[MMAP_FREE_LEN] = (fb, (base - fb) / 4096);
+            MMAP_FREE_LEN += 1;
+        }
+        if fend > end && MMAP_FREE_LEN < MMAP_FREE.len() {
+            MMAP_FREE[MMAP_FREE_LEN] = (end, (fend - end) / 4096);
+            MMAP_FREE_LEN += 1;
+        }
+        i = 0;
+    }
+}
+
+/// Returns a region to the free list, coalescing with neighbours. Regions that end where the
+/// bump pointer stands shrink it instead, which is what keeps a steady-state heap small.
+unsafe fn mmap_release(base: u64, size: u64) {
+    if base + size == MMAP_NEXT {
+        MMAP_NEXT = base;
+        // Newly exposed tail may join a free region that ends at the old pointer.
+        let mut i = 0;
+        while i < MMAP_FREE_LEN {
+            let (fb, fp) = MMAP_FREE[i];
+            if fb + fp * 4096 == MMAP_NEXT {
+                MMAP_NEXT = fb;
+                MMAP_FREE_LEN -= 1;
+                MMAP_FREE[i] = MMAP_FREE[MMAP_FREE_LEN];
+                i = 0;
+                continue;
+            }
+            i += 1;
+        }
+        return;
+    }
+    // Coalesce with any adjacent region first; otherwise heavy interleaved churn fills the
+    // table with neighbour fragments that can never satisfy a large request.
+    let mut region = (base, size / 4096);
+    let mut i = 0;
+    while i < MMAP_FREE_LEN {
+        let (fb, fp) = MMAP_FREE[i];
+        if fb + fp * 4096 == region.0 {
+            region = (fb, fp + region.1);
+        } else if region.0 + region.1 * 4096 == fb {
+            region = (region.0, region.1 + fp);
+        } else {
+            i += 1;
+            continue;
+        }
+        MMAP_FREE_LEN -= 1;
+        MMAP_FREE[i] = MMAP_FREE[MMAP_FREE_LEN];
+        i = 0;
+    }
+    if MMAP_FREE_LEN < MMAP_FREE.len() {
+        MMAP_FREE[MMAP_FREE_LEN] = region;
+        MMAP_FREE_LEN += 1;
+    }
+}
+
 pub unsafe fn sys_mmap(address: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> i64 {
     if length == 0 {
         return -22;
@@ -357,13 +465,15 @@ pub unsafe fn sys_mmap(address: u64, length: u64, prot: u64, flags: u64, fd: u64
     } else if flags & 0x10 != 0 {
         return -12;
     } else {
-        let base = MMAP_NEXT;
-        if base + size > MMAP_LIMIT {
+        let base = mmap_alloc(size);
+        if base == 0 {
             return -12;
         }
-        MMAP_NEXT += size;
         base
     };
+    if flags & 0x10 != 0 {
+        mmap_carve(base, size);
+    }
     let mut fresh = 0u64;
     let mut probe = base;
     while probe < base + size {
@@ -424,6 +534,7 @@ pub unsafe fn sys_mremap(old_address: u64, old_size: u64, new_size: u64, flags: 
         page += 1;
     }
     if free_after && old_address >= MMAP_BASE && old_address + new_pages * 4096 <= MMAP_LIMIT {
+        mmap_carve(old_address + old_pages * 4096, (new_pages - old_pages) * 4096);
         if !map_range(old_address + old_pages * 4096, (new_pages - old_pages) * 4096, true, false) {
             return -12;
         }
@@ -438,17 +549,17 @@ pub unsafe fn sys_mremap(old_address: u64, old_size: u64, new_size: u64, flags: 
         return -12;
     }
     let size = new_pages * 4096;
-    let base = MMAP_NEXT;
-    if base + size > MMAP_LIMIT {
+    let base = mmap_alloc(size);
+    if base == 0 {
         return -12;
     }
-    MMAP_NEXT += size;
     if !map_range(base, size, true, false) {
         return -12;
     }
     core::ptr::copy_nonoverlapping(old_address as *const u8, base as *mut u8, (old_pages * 4096) as usize);
     paging::unmap_free(old_address, old_pages);
     MMAP_PAGES = MMAP_PAGES.saturating_sub(old_pages).saturating_add(new_pages);
+    mmap_release(old_address, old_pages * 4096);
     base as i64
 }
 
@@ -465,6 +576,9 @@ pub unsafe fn sys_munmap(address: u64, length: u64) -> i64 {
         }
         paging::unmap_free(address, pages);
         MMAP_PAGES = MMAP_PAGES.saturating_sub(present);
+        if present == pages {
+            mmap_release(address, pages * 4096);
+        }
     }
     0
 }

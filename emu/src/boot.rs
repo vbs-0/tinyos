@@ -150,11 +150,13 @@ unsafe fn clipboard_write(data: &[u8]) -> bool {
     true
 }
 
-/// Guest memory: 768 MB, or `TINYOS_RAM_MB` (at least 192) on a computer with little free memory.
+/// Guest memory: 1536 MB, or `TINYOS_RAM_MB` (at least 192) on a computer with little free memory.
+/// The allocation is committed but demand-zeroed, so untouched gigabytes cost no physical memory;
+/// heavy JavaScript bundles genuinely need the headroom.
 fn ram_bytes() -> usize {
     static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| {
-        let mb = std::env::var("TINYOS_RAM_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(768);
+        let mb = std::env::var("TINYOS_RAM_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1536);
         mb.clamp(192, 3072) << 20
     })
 }
@@ -671,15 +673,32 @@ pub fn run(options: Options) -> Result<(), String> {
     }
     if let Some((path, seconds)) = options.shot.clone() {
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(seconds));
-            let pointer = FB_POINTER.load(Ordering::SeqCst);
-            if pointer != 0 {
-                let bytes = unsafe { std::slice::from_raw_parts(pointer as *const u8, (FB_WIDTH * FB_HEIGHT * 4) as usize) };
-                match shot::write_png(&path, bytes, FB_WIDTH, FB_HEIGHT) {
-                    Ok(()) => eprintln!("emu: framebuffer saved to {path}"),
-                    Err(error) => eprintln!("emu: screenshot failed: {error}"),
+            let snap = |out: &str| {
+                let pointer = FB_POINTER.load(Ordering::SeqCst);
+                if pointer != 0 {
+                    let bytes = unsafe { std::slice::from_raw_parts(pointer as *const u8, (FB_WIDTH * FB_HEIGHT * 4) as usize) };
+                    match shot::write_png(out, bytes, FB_WIDTH, FB_HEIGHT) {
+                        Ok(()) => eprintln!("emu: framebuffer saved to {out}"),
+                        Err(error) => eprintln!("emu: screenshot failed: {error}"),
+                    }
                 }
+            };
+            if path.contains("%d") {
+                // A path with %d shoots every interval, numbered, until the vm stops: one boot
+                // captures a memory or rendering curve instead of a single frame.
+                let mut frame = 0u32;
+                loop {
+                    std::thread::sleep(Duration::from_secs(seconds.max(1)));
+                    if QUIT.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    snap(&path.replace("%d", &frame.to_string()));
+                    frame += 1;
+                }
+                return;
             }
+            std::thread::sleep(Duration::from_secs(seconds));
+            snap(&path);
             QUIT.store(true, Ordering::SeqCst);
         });
     }
