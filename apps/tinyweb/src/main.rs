@@ -771,6 +771,11 @@ struct Browser {
     /// touch the engine until this falls due (a pointer moving over the page used to run every
     /// timer check, and with it a script evaluation, on each motion event).
     js_due: Option<Instant>,
+    /// The latest pointer position in page coordinates, waiting for the next hover-processing
+    /// slot. Motion events arrive far faster than hover feedback can be perceived, so they are
+    /// coalesced here and hit-testing plus any restyle runs at frame rate instead of per event.
+    pointer_pending: Option<(i32, i32)>,
+    hovered_at: Instant,
 }
 
 /// The DejaVu typefaces baked into the program: regular, bold and monospace, 192 KB together.
@@ -850,6 +855,20 @@ impl Browser {
     }
 
     /// Loads new images and lays the page out again until nothing new turns up.
+    /// Hit-tests the coalesced pointer position at most once per frame interval. Returns true
+    /// when the hover change actually restyled something, so the caller repaints only then.
+    fn process_pointer(&mut self) -> bool {
+        let Some((x, y)) = self.pointer_pending else { return false };
+        if self.hovered_at.elapsed() < Duration::from_millis(30) {
+            return false;
+        }
+        self.pointer_pending = None;
+        self.hovered_at = Instant::now();
+        let hover = self.page.hit_test(x, y, self.scroll);
+        self.page.set_hover(hover);
+        self.page.is_stale()
+    }
+
     fn settle(&mut self) {
         self.page.refresh(&mut self.net);
         for _ in 0..3 {
@@ -1292,7 +1311,7 @@ fn main() {
     install_fonts(&mut page);
     page.set_viewport_height(H as i32 - TOP);
     page.layout(W as i32 - SCROLLBAR, &mut net);
-    let mut browser = Browser { address: "about:start".to_string(), html: String::new(), input: String::new(), editing: false, page, net, js: None, scroll: 0, interacted: false, history: Vec::new(), forward: Vec::new(), loading: false, pages: PageCache::new(), js_due: None };
+    let mut browser = Browser { address: "about:start".to_string(), html: String::new(), input: String::new(), editing: false, page, net, js: None, scroll: 0, interacted: false, history: Vec::new(), forward: Vec::new(), loading: false, pages: PageCache::new(), js_due: None, pointer_pending: None, hovered_at: Instant::now() - Duration::from_millis(100) };
     if let Some(target) = std::env::args().nth(1) {
         browser.open(&target, false, false, &mut canvas, true);
     }
@@ -1302,8 +1321,15 @@ fn main() {
         if QUIT.with(|q| q.get()) {
             break;
         }
-        let timeout = browser.next_timeout();
+        let mut timeout = browser.next_timeout();
+        if browser.pointer_pending.is_some() {
+            timeout = timeout.min(35);
+        }
         browser.service(&mut canvas);
+        if browser.process_pointer() {
+            browser.settle();
+            browser.present(&mut canvas, true);
+        }
         if QUIT.with(|q| q.get()) {
             break;
         }
@@ -1359,15 +1385,9 @@ fn main() {
             },
             2 => {
                 if y >= TOP {
-                    let hover = browser.page.hit_test(x, y - TOP, browser.scroll);
-                    browser.page.set_hover(hover);
-                    if !browser.page.is_stale() {
-                        continue;
-                    }
-                    browser.settle();
-                } else {
-                    continue;
+                    browser.pointer_pending = Some((x, y - TOP));
                 }
+                continue;
             }
             _ => continue,
         }
