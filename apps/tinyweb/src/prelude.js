@@ -397,6 +397,19 @@ const fetches = new Map();
 let pollerId = 0;
 function pollFetches() {
   for (const [id, h] of [...fetches]) {
+    if (h.streamResolve && !h.headed) {
+      let hd = null;
+      try { hd = JSON.parse(__fhead(id)); } catch (e) { hd = null; }
+      if (hd && hd.status) {
+        h.headed = true;
+        fetches.delete(id);
+        const res = new Response(new Uint8Array(0), { status: hd.status, url: '', type: hd.type });
+        res._sid = id;
+        res.body = makeStream(id);
+        h.streamResolve(res);
+        continue;
+      }
+    }
     let st = 0;
     try { st = __fpoll(id); } catch (e) { st = -1; }
     if (st === 0) continue;
@@ -406,16 +419,68 @@ function pollFetches() {
     if (!r || !r.status) { h.fail(); continue; }
     h.done(r);
   }
-  if (!fetches.size && pollerId) { clearInterval(pollerId); pollerId = 0; }
+  pumpStreams();
+  if (!fetches.size && !streams.size && pollerId) { clearInterval(pollerId); pollerId = 0; }
 }
 function track(id, handlers) { fetches.set(id, handlers); if (!pollerId) pollerId = setInterval(pollFetches, 10); }
+
+// Streaming bodies: each read() queues a waiter, the poller pulls whatever bytes the host job
+// has since produced and hands them out in order. The end of the transfer settles every
+// remaining reader with done.
+const streams = new Map();
+function pumpStreams() {
+  for (const [id, st] of [...streams]) {
+    let r = null;
+    try { r = JSON.parse(__fread(id, 65536)); } catch (e) { r = { chunk: '', done: true }; }
+    if (r && r.chunk) st.chunks.push(b64ToBytes(r.chunk));
+    if (!r || r.done) st.ended = true;
+    while (st.waiters.length && (st.chunks.length || st.ended)) {
+      const w = st.waiters.shift();
+      if (st.chunks.length) w({ value: st.chunks.shift(), done: false });
+      else w({ value: undefined, done: true });
+    }
+    if (st.ended) { while (st.waiters.length) st.waiters.shift()({ value: undefined, done: true }); streams.delete(id); }
+  }
+}
+function makeStream(id) {
+  streams.set(id, { waiters: [], chunks: [], ended: false });
+  if (!pollerId) pollerId = setInterval(pollFetches, 10);
+  const cancel = () => { try { __fabort(id); } catch (e) {} const st = streams.get(id); if (st) { while (st.waiters.length) st.waiters.shift()({ value: undefined, done: true }); streams.delete(id); } return Promise.resolve(); };
+  return {
+    getReader() {
+      return {
+        read() { const st = streams.get(id); if (!st) return Promise.resolve({ value: undefined, done: true }); return new Promise(res => st.waiters.push(res)); },
+        cancel,
+        releaseLock() {},
+      };
+    },
+    cancel,
+    locked: false,
+  };
+}
+function drainStream(res) {
+  const reader = res.body.getReader();
+  const parts = [];
+  const step = () => reader.read().then(({ value, done }) => {
+    if (done) {
+      const len = parts.reduce((n, p) => n + p.length, 0);
+      const out = new Uint8Array(len);
+      let o = 0;
+      for (const p of parts) { out.set(p, o); o += p.length; }
+      return out;
+    }
+    if (value) parts.push(value);
+    return step();
+  });
+  return step();
+}
 
 class Response {
   constructor(body, init) { init = init || {}; this._bytes = body instanceof Uint8Array ? body : new TextEncoder().encode(body == null ? '' : String(body)); this.status = init.status === undefined ? 200 : init.status; this.ok = this.status >= 200 && this.status < 300; this.statusText = init.statusText || ''; this.url = init.url || ''; this.headers = new Headers(init.headers || (init.type ? { 'content-type': init.type } : {})); this.redirected = false; this.type = 'basic'; this.bodyUsed = false; this.body = null; }
   _take() { if (this.bodyUsed) throw new TypeError('Body has already been consumed'); this.bodyUsed = true; return this._bytes; }
-  text() { return Promise.resolve(new TextDecoder().decode(this._take())); }
+  text() { if (this._sid != null) return drainStream(this).then(b => new TextDecoder().decode(b)); return Promise.resolve(new TextDecoder().decode(this._take())); }
   json() { return this.text().then(t => JSON.parse(t)); }
-  arrayBuffer() { const b = this._take(); const out = new Uint8Array(b.length); out.set(b); return Promise.resolve(out.buffer); }
+  arrayBuffer() { if (this._sid != null) return drainStream(this).then(b => { const out = new Uint8Array(b.length); out.set(b); return out.buffer; }); const b = this._take(); const out = new Uint8Array(b.length); out.set(b); return Promise.resolve(out.buffer); }
   blob() { const b = this._take(); const type = this.headers.get('content-type') || ''; return Promise.resolve({ size: b.length, type, text: () => Promise.resolve(new TextDecoder().decode(b)), arrayBuffer: () => { const out = new Uint8Array(b.length); out.set(b); return Promise.resolve(out.buffer); } }); }
   clone() { return new Response(this._bytes, { status: this.status, statusText: this.statusText, url: this.url, headers: this.headers }); }
 }
@@ -435,7 +500,7 @@ g.fetch = (input, init) => new Promise((resolve, reject) => {
   let id = -1;
   try { id = __fstart(String(init.method || (input && input.method) || 'GET').toUpperCase(), url, headerLines(init.headers || (input && input.headers)), b64); } catch (e) { id = -1; }
   if (id < 0) return reject(new TypeError('Failed to fetch'));
-  fetches.set(id, { done: r => resolve(new Response(b64ToBytes(r.body), { status: r.status, url: r.url, type: r.type })), fail: () => reject(new TypeError('Failed to fetch')) });
+  fetches.set(id, { streamResolve: resolve, headed: false, done: r => { if (!fetches.has(id)) return; resolve(new Response(b64ToBytes(r.body), { status: r.status, url: r.url, type: r.type })); }, fail: () => reject(new TypeError('Failed to fetch')) });
   if (!pollerId) pollerId = setInterval(pollFetches, 10);
   if (init.signal) init.signal.addEventListener('abort', () => { if (fetches.delete(id)) { try { __fabort(id); } catch (e) {} reject(init.signal.reason || abortError()); } }, { once: true });
 });

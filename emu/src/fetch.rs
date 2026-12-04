@@ -183,7 +183,15 @@ fn run(job: &Job, method: &str, url: &str, headers: &str, body: &[u8]) -> Option
         if WinHttpQueryHeaders(request.0, QUERY_CONTENT_LENGTH_NUMBER, std::ptr::null(), total.as_mut_ptr() as *mut c_void, &mut length, &mut index) != 0 {
             job.total.store(u64::from(u32::from_le_bytes(total)), Ordering::SeqCst);
         }
-        let mut received = Vec::new();
+        // The head lands as soon as it is known and every chunk is appended to the shared reply
+        // the moment it arrives, so a guest reading the job sees the response as a stream rather
+        // than only once it has finished.
+        {
+            let mut reply = job.result.lock().ok()?;
+            reply.status = status;
+            reply.headers = lines.into_bytes();
+        }
+        let mut received_len = 0usize;
         let mut chunk = vec![0u8; 64 * 1024];
         loop {
             if job.cancel.load(Ordering::SeqCst) {
@@ -193,13 +201,13 @@ fn run(job: &Job, method: &str, url: &str, headers: &str, body: &[u8]) -> Option
             if WinHttpReadData(request.0, chunk.as_mut_ptr() as *mut c_void, chunk.len() as u32, &mut read) == 0 || read == 0 {
                 break;
             }
-            received.extend_from_slice(&chunk[..read as usize]);
-            job.received.store(received.len() as u64, Ordering::SeqCst);
-            if received.len() > MAX_BODY {
+            job.result.lock().ok()?.body.extend_from_slice(&chunk[..read as usize]);
+            received_len += read as usize;
+            job.received.store(received_len as u64, Ordering::SeqCst);
+            if received_len > MAX_BODY {
                 break;
             }
         }
-        *job.result.lock().ok()? = Reply { status, headers: lines.into_bytes(), body: received };
     }
     Some(())
 }

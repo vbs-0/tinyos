@@ -35,6 +35,8 @@ pub struct JobGlue {
     pub poll: fn(i64) -> i64,
     pub finish: fn(i64) -> Option<(u16, Vec<u8>, String, String)>,
     pub abort: fn(i64),
+    pub head: fn(i64) -> (u16, String),
+    pub read: fn(i64, usize) -> (Vec<u8>, bool),
 }
 
 fn glue() -> JobGlue {
@@ -595,5 +597,14 @@ fn install(ctx: &mut Context) {
     native!(ctx, "__fabort", 1, |a, c| {
         (glue().abort)(arg_id(a, 0, c)? as i64);
         Ok(JsValue::undefined())
+    });
+    native!(ctx, "__fhead", 1, |a, c| {
+        let (status, kind) = (glue().head)(arg_id(a, 0, c)? as i64);
+        Ok(string(&format!("{{\"status\":{status},\"type\":{}}}", json_escape(&kind))))
+    });
+    native!(ctx, "__fread", 2, |a, c| {
+        let (id, max) = (arg_id(a, 0, c)? as i64, arg_id(a, 1, c)?.max(0) as usize);
+        let (chunk, done) = (glue().read)(id, max.min(256 * 1024));
+        Ok(string(&format!("{{\"chunk\":{},\"done\":{done}}}", json_escape(&base64_encode(&chunk)))))
     });
 }

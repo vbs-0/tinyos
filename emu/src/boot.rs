@@ -596,6 +596,8 @@ impl Devices {
                     0 => job.received.load(Ordering::SeqCst) as i64,
                     1 => job.total.load(Ordering::SeqCst) as i64,
                     2 => job.result.lock().unwrap().headers.len() as i64,
+                    3 => job.result.lock().unwrap().status as i64,
+                    4 => job.result.lock().unwrap().body.len() as i64,
                     _ => -22,
                 }
             }

@@ -426,6 +426,8 @@ fn http(method: &str, address: &str, body: Option<Vec<u8>>) -> Option<(u16, Vec<
 struct JsJob {
     host: usize,
     started: Instant,
+    head: Option<(u16, Vec<(String, String)>)>,
+    streamed: bool,
     method: String,
     url: String,
     headers: Vec<(String, String)>,
@@ -475,7 +477,7 @@ fn jsjob_start(method: &str, address: &str, headers: &str, body: Option<Vec<u8>>
             Ok(b) => Ok((200u16, b, String::new(), address.to_string())),
             Err(_) => Err(()),
         });
-        return jsjob_alloc(JsJob { host: usize::MAX, started: Instant::now(), method: method.to_string(), url: address.to_string(), headers: Vec::new(), body: Vec::new(), hops: 0, done });
+        return jsjob_alloc(JsJob { host: usize::MAX, started: Instant::now(), head: None, streamed: false, method: method.to_string(), url: address.to_string(), headers: Vec::new(), body: Vec::new(), hops: 0, done });
     }
     if !address.starts_with("http") || HOST_OFF.with(|h| h.get()) {
         return -1;
@@ -484,7 +486,7 @@ fn jsjob_start(method: &str, address: &str, headers: &str, body: Option<Vec<u8>>
     if !bytes.is_empty() && !hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
         hdrs.push(("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string()));
     }
-    let mut job = JsJob { host: usize::MAX, started: Instant::now(), method: method.to_string(), url: address.to_string(), headers: hdrs, body: bytes, hops: 0, done: None };
+    let mut job = JsJob { host: usize::MAX, started: Instant::now(), head: None, streamed: false, method: method.to_string(), url: address.to_string(), headers: hdrs, body: bytes, hops: 0, done: None };
     match jsjob_send(&mut job) {
         Ok(()) => jsjob_alloc(job),
         Err(()) => -1,
@@ -509,6 +511,51 @@ fn jsjob_poll(id: i64) -> i64 {
             job.done = Some(Err(()));
             return -1;
         }
+        // The head is read the moment it lands rather than at completion, so streaming
+        // consumers can start on the first bytes, and redirects are answered without
+        // downloading the body they would only discard.
+        if job.head.is_none() {
+            let status = unsafe { syscall(534, job.host, 3, 0) };
+            if status > 0 {
+                let header_len = unsafe { syscall(534, job.host, 2, 0) }.max(0) as usize;
+                let raw_headers = read_job(job.host, 0, header_len);
+                let headers: Vec<(String, String)> = String::from_utf8_lossy(&raw_headers)
+                    .lines()
+                    .filter_map(|line| line.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
+                    .collect();
+                job.head = Some((status as u16, headers));
+            }
+        }
+        if let Some((status, headers)) = job.head.clone() {
+            let header = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
+            let redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
+            if let Some(location) = header("location").filter(|_| redirect) {
+                CLIENT.with(|c| c.borrow_mut().absorb_cookies(&job.url, &headers, now()));
+                unsafe { syscall(533, job.host, 0, 0) };
+                if job.hops < 10 {
+                    job.hops += 1;
+                    job.url = tinyweb::url::resolve(&job.url, &location);
+                    if matches!(status, 301 | 302 | 303) && job.method != "HEAD" {
+                        if job.method != "GET" {
+                            job.method = "GET".to_string();
+                        }
+                        job.body.clear();
+                        job.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("content-length"));
+                    }
+                    job.head = None;
+                    job.streamed = false;
+                    return match jsjob_send(job) {
+                        Ok(()) => 0,
+                        Err(()) => {
+                            job.done = Some(Err(()));
+                            -1
+                        }
+                    };
+                }
+                job.done = Some(Err(()));
+                return -1;
+            }
+        }
         let got = host_poll(job.host);
         if got == -11 {
             return 0;
@@ -518,41 +565,30 @@ fn jsjob_poll(id: i64) -> i64 {
             job.done = Some(Err(()));
             return -1;
         }
-        let raw = host_result(job.host, got);
-        CLIENT.with(|c| c.borrow_mut().absorb_cookies(&job.url, &raw.headers, now()));
-        let header = |name: &str| raw.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
-        let redirect = matches!(raw.status, 301 | 302 | 303 | 307 | 308);
-        if let Some(location) = header("location").filter(|_| redirect) {
-            if job.hops < 10 {
-                job.hops += 1;
-                job.url = tinyweb::url::resolve(&job.url, &location);
-                if matches!(raw.status, 301 | 302 | 303) && job.method != "HEAD" {
-                    if job.method != "GET" {
-                        job.method = "GET".to_string();
-                    }
-                    job.body.clear();
-                    job.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("content-length"));
-                }
-                return match jsjob_send(job) {
-                    Ok(()) => 0,
-                    Err(()) => {
-                        job.done = Some(Err(()));
-                        -1
-                    }
-                };
-            }
+        if job.streamed {
+            // Streamed jobs are finished inside jsjob_read once the reader has drained the
+            // tail; closing here would throw away bytes that arrived but were never read.
+            return 0;
+        }
+        let Some((status, headers)) = job.head.clone() else {
+            unsafe { syscall(533, job.host, 0, 0) };
             job.done = Some(Err(()));
             return -1;
-        }
-        if raw.body.len() > 64 * 1024 * 1024 {
-            job.done = Some(Err(()));
-            return -1;
-        }
-        let decoded = CLIENT.with(|c| c.borrow().decode_body(header("content-encoding").as_deref(), raw.body));
+        };
+        CLIENT.with(|c| c.borrow_mut().absorb_cookies(&job.url, &headers, now()));
+        let header = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
         let kind = header("content-type").unwrap_or_default();
+        let body_len = unsafe { syscall(534, job.host, 4, 0) }.max(0) as usize;
+        let body = read_job(job.host, 1, body_len);
+        unsafe { syscall(533, job.host, 0, 0) };
+        if body_len > 64 * 1024 * 1024 {
+            job.done = Some(Err(()));
+            return -1;
+        }
+        let decoded = CLIENT.with(|c| c.borrow().decode_body(header("content-encoding").as_deref(), body));
         match decoded {
             Ok(bytes) => {
-                job.done = Some(Ok((raw.status, bytes, kind, job.url.clone())));
+                job.done = Some(Ok((status, bytes, kind, job.url.clone())));
                 1
             }
             Err(_) => {
@@ -560,6 +596,53 @@ fn jsjob_poll(id: i64) -> i64 {
                 -1
             }
         }
+    })
+}
+
+/// The head of a response whose headers have landed: status and content type, or zeros while
+/// the request is still on its way out.
+fn jsjob_head(id: i64) -> (u16, String) {
+    if id <= 0 {
+        return (0, String::new());
+    }
+    JS_JOBS.with(|t| {
+        let table = t.borrow();
+        let Some(job) = table.get(id as usize - 1).and_then(|slot| slot.as_ref()) else { return (0, String::new()) };
+        match &job.head {
+            Some((status, headers)) => {
+                let kind = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone()).unwrap_or_default();
+                (*status, kind)
+            }
+            None => (0, String::new()),
+        }
+    })
+}
+
+/// Reads whatever body bytes have arrived since the last read, marking the job as streamed.
+/// The flag says whether the transfer is over and everything was consumed.
+fn jsjob_read(id: i64, max: usize) -> (Vec<u8>, bool) {
+    if id <= 0 {
+        return (Vec::new(), true);
+    }
+    JS_JOBS.with(|t| {
+        let mut table = t.borrow_mut();
+        let Some(job) = table.get_mut(id as usize - 1).and_then(|slot| slot.as_mut()) else { return (Vec::new(), true) };
+        if job.done.is_some() {
+            return (Vec::new(), true);
+        }
+        job.streamed = true;
+        let chunk = read_job(job.host, 1, max);
+        let over = host_poll(job.host) != -11;
+        if over && chunk.is_empty() {
+            unsafe { syscall(533, job.host, 0, 0) };
+            let (status, kind) = match &job.head {
+                Some((st, headers)) => (*st, headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone()).unwrap_or_default()),
+                None => (0, String::new()),
+            };
+            job.done = Some(Ok((status, Vec::new(), kind, job.url.clone())));
+            return (chunk, true);
+        }
+        (chunk, false)
     })
 }
 
@@ -585,7 +668,7 @@ fn jsjob_abort(id: i64) {
     });
 }
 
-const JS_GLUE: js::JobGlue = js::JobGlue { start: jsjob_start, poll: jsjob_poll, finish: jsjob_finish, abort: jsjob_abort };
+const JS_GLUE: js::JobGlue = js::JobGlue { start: jsjob_start, poll: jsjob_poll, finish: jsjob_finish, abort: jsjob_abort, head: jsjob_head, read: jsjob_read };
 
 struct Net {
     base: String,
