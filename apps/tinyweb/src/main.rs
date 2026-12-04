@@ -244,7 +244,7 @@ impl Exchange for Host {
                 }
                 return Ok(host_result(job, got));
             }
-            if started.elapsed() > Duration::from_secs(120) || !pump(Some(job)) {
+            if started.elapsed() > Duration::from_secs(15) || !pump(Some(job)) {
                 unsafe { syscall(533, job, 0, 0) };
                 return Err(NetError::Io);
             }
@@ -298,7 +298,7 @@ fn fetch_all(urls: &[String]) -> Vec<Option<(u16, Vec<u8>)>> {
         }
         set_status(&format!("Images {}/{}", urls.len() - pending, urls.len()));
         let active = jobs.iter().flatten().copied().next();
-        if started.elapsed() > Duration::from_secs(120) || !pump(active) {
+        if started.elapsed() > Duration::from_secs(10) || !pump(active) {
             for job in jobs.iter_mut().flatten() {
                 unsafe { syscall(533, *job, 0, 0) };
             }

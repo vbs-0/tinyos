@@ -364,7 +364,7 @@ impl Default for Client {
 
 impl Client {
     pub fn new() -> Client {
-        Client { jar: CookieJar::default(), user_agent: "Mozilla/5.0 (X11; Linux x86_64) tinyweb/0.2 TinyOS".to_string(), max_body: 64 * 1024 * 1024, max_redirects: 10, idle: Vec::new() }
+        Client { jar: CookieJar::default(), user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0".to_string(), max_body: 64 * 1024 * 1024, max_redirects: 10, idle: Vec::new() }
     }
 
     /// Fetches the request, following redirects. `now` is the Unix time for cookie expiry.

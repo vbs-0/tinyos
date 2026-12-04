@@ -27,7 +27,7 @@ extern "system" {
     fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
 }
 
-const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) tinyweb/0.2 TinyOS";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0";
 const FLAG_SECURE: u32 = 0x0080_0000;
 const OPTION_DISABLE_FEATURE: u32 = 63;
 const DISABLE_COOKIES: u32 = 0x1;
@@ -58,7 +58,7 @@ fn session() -> *mut c_void {
     *SESSION.get_or_init(|| unsafe {
         let session = WinHttpOpen(wide(USER_AGENT).as_ptr(), 0, std::ptr::null(), std::ptr::null(), 0);
         if !session.is_null() {
-            WinHttpSetTimeouts(session, 15_000, 15_000, 30_000, 60_000);
+            WinHttpSetTimeouts(session, 10_000, 10_000, 15_000, 20_000);
         }
         session as usize
     }) as *mut c_void
