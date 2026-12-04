@@ -19,8 +19,74 @@ thread_local! {
     static SCROLL_Y: Cell<i32> = const { Cell::new(0) };
     static VIEWPORT: Cell<(i32, i32)> = const { Cell::new((960, 610)) };
     static FETCH: RefCell<Option<fn(&str, &str, Option<Vec<u8>>) -> Option<(u16, Vec<u8>, String)>>> = const { RefCell::new(None) };
+    static GLUE: RefCell<Option<JobGlue>> = const { RefCell::new(None) };
     static COOKIES: RefCell<Option<fn(&str, Option<&str>) -> String>> = const { RefCell::new(None) };
     static LOGGED: RefCell<u32> = const { RefCell::new(0) };
+}
+
+/// Host network jobs for `fetch` and `XMLHttpRequest`: the guest starts them and the host does the
+/// transfer on its own threads, so scripts never freeze the browser waiting for a response. The
+/// functions are supplied by the embedder; `start` returns a job id (negative means it could not
+/// start), `poll` reports 0 pending / 1 ready / negative failed, `finish` consumes a ready job and
+/// `abort` discards one.
+#[derive(Clone, Copy)]
+pub struct JobGlue {
+    pub start: fn(&str, &str, &str, Option<Vec<u8>>) -> i64,
+    pub poll: fn(i64) -> i64,
+    pub finish: fn(i64) -> Option<(u16, Vec<u8>, String, String)>,
+    pub abort: fn(i64),
+}
+
+fn glue() -> JobGlue {
+    GLUE.with(|g| *g.borrow()).expect("job glue installed")
+}
+
+/// Response bodies cross as base64 so binary downloads survive the trip through a UTF-8 string.
+fn base64_encode(bytes: &[u8]) -> String {
+    const C: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len() / 3 * 4 + 4);
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0] as u32;
+        let b = chunk.get(1).copied().unwrap_or(0) as u32;
+        let d = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (a << 16) | (b << 8) | d;
+        out.push(C[(n >> 18) as usize & 63] as char);
+        out.push(C[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { C[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { C[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    if text.is_empty() {
+        return Some(Vec::new());
+    }
+    let val = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for &c in text.as_bytes() {
+        if c == b'=' || c == 0x0d || c == 0x0a {
+            continue;
+        }
+        acc = (acc << 6) | val(c)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 /// A navigation a script asked for.
@@ -92,8 +158,9 @@ pub struct Js {
 }
 
 impl Js {
-    pub fn new(fetch: fn(&str, &str, Option<Vec<u8>>) -> Option<(u16, Vec<u8>, String)>, cookies: fn(&str, Option<&str>) -> String) -> Js {
+    pub fn new(fetch: fn(&str, &str, Option<Vec<u8>>) -> Option<(u16, Vec<u8>, String)>, cookies: fn(&str, Option<&str>) -> String, jobs: JobGlue) -> Js {
         FETCH.with(|f| *f.borrow_mut() = Some(fetch));
+        GLUE.with(|g| *g.borrow_mut() = Some(jobs));
         COOKIES.with(|c| *c.borrow_mut() = Some(cookies));
         let mut context = Context::default();
         context.runtime_limits_mut().set_loop_iteration_limit(5_000_000);
@@ -503,5 +570,30 @@ fn install(ctx: &mut Context) {
             ),
             None => "{\"status\":0,\"url\":\"\",\"type\":\"\",\"body\":\"\"}".to_string(),
         }))
+    });
+    native!(ctx, "__fstart", 4, |a, c| {
+        let (method, url, headers, body64) = (arg_str(a, 0, c)?, arg_str(a, 1, c)?, arg_str(a, 2, c)?, arg_str(a, 3, c)?);
+        let address = tinyweb::url::resolve(page().base(), &url);
+        let body = if body64.is_empty() { None } else { base64_decode(&body64) };
+        Ok(JsValue::from((glue().start)(&method, &address, &headers, body) as i32))
+    });
+    native!(ctx, "__fpoll", 1, |a, c| {
+        Ok(JsValue::from((glue().poll)(arg_id(a, 0, c)? as i64) as i32))
+    });
+    native!(ctx, "__ffinish", 1, |a, c| {
+        let id = arg_id(a, 0, c)? as i64;
+        Ok(string(&match (glue().finish)(id) {
+            Some((status, bytes, content_type, url)) => format!(
+                "{{\"status\":{status},\"url\":{},\"type\":{},\"body\":{}}}",
+                json_escape(&url),
+                json_escape(&content_type),
+                json_escape(&base64_encode(&bytes))
+            ),
+            None => "{\"status\":0,\"url\":\"\",\"type\":\"\",\"body\":\"\"}".to_string(),
+        }))
+    });
+    native!(ctx, "__fabort", 1, |a, c| {
+        (glue().abort)(arg_id(a, 0, c)? as i64);
+        Ok(JsValue::undefined())
     });
 }

@@ -420,6 +420,167 @@ fn http(method: &str, address: &str, body: Option<Vec<u8>>) -> Option<(u16, Vec<
     request(method, address, body, kind).map(|(status, body, kind, _)| (status, body, kind))
 }
 
+/// One in-flight script request. The host does each transfer on its own thread; a logical job is a
+/// chain of host jobs when redirects are followed, so scripts see one job that ends at the final
+/// response. `done` is set once the final response (or failure) is in.
+struct JsJob {
+    host: usize,
+    method: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    hops: u32,
+    done: Option<Result<(u16, Vec<u8>, String, String), ()>>,
+}
+
+thread_local! {
+    static JS_JOBS: RefCell<Vec<Option<JsJob>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn jsjob_alloc(job: JsJob) -> i64 {
+    JS_JOBS.with(|t| {
+        let mut table = t.borrow_mut();
+        for (i, slot) in table.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(job);
+                return (i + 1) as i64;
+            }
+        }
+        table.push(Some(job));
+        table.len() as i64
+    })
+}
+
+/// Starts one hop of a script request on the host, with the cookie jar's headers applied.
+fn jsjob_send(job: &mut JsJob) -> Result<(), ()> {
+    let req = Request { method: job.method.clone(), url: job.url.clone(), headers: job.headers.clone(), body: job.body.clone() };
+    let prepared = CLIENT.with(|c| c.borrow_mut().prepare_headers(&req, now()));
+    match host_start(&WireRequest { method: &req.method, url: &req.url, headers: &prepared, body: &req.body }) {
+        Ok(handle) => {
+            job.host = handle;
+            Ok(())
+        }
+        Err(_) => Err(()),
+    }
+}
+
+/// `fetch` and `XMLHttpRequest` start here: headers arrive as newline-separated `name: value`
+/// pairs, the body is already decoded bytes. `file:` reads finish synchronously inside a completed
+/// job so the JavaScript side only ever deals with one shape.
+fn jsjob_start(method: &str, address: &str, headers: &str, body: Option<Vec<u8>>) -> i64 {
+    let bytes = body.unwrap_or_default();
+    if let Some(path) = address.strip_prefix("file://") {
+        let done = Some(match std::fs::read(path) {
+            Ok(b) => Ok((200u16, b, String::new(), address.to_string())),
+            Err(_) => Err(()),
+        });
+        return jsjob_alloc(JsJob { host: usize::MAX, method: method.to_string(), url: address.to_string(), headers: Vec::new(), body: Vec::new(), hops: 0, done });
+    }
+    if !address.starts_with("http") || HOST_OFF.with(|h| h.get()) {
+        return -1;
+    }
+    let mut hdrs: Vec<(String, String)> = headers.lines().filter_map(|line| line.split_once(':')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).filter(|(k, _)| !k.is_empty()).collect();
+    if !bytes.is_empty() && !hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+        hdrs.push(("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string()));
+    }
+    let mut job = JsJob { host: usize::MAX, method: method.to_string(), url: address.to_string(), headers: hdrs, body: bytes, hops: 0, done: None };
+    match jsjob_send(&mut job) {
+        Ok(()) => jsjob_alloc(job),
+        Err(()) => -1,
+    }
+}
+
+/// Drives one job forward a step: nothing while the host is still transferring, a further hop on a
+/// redirect (the same rules the synchronous loader follows), or completion with the body decoded.
+fn jsjob_poll(id: i64) -> i64 {
+    if id <= 0 {
+        return -1;
+    }
+    JS_JOBS.with(|t| {
+        let mut table = t.borrow_mut();
+        let Some(slot) = table.get_mut(id as usize - 1) else { return -1 };
+        let Some(job) = slot.as_mut() else { return -1 };
+        if let Some(done) = &job.done {
+            return if done.is_ok() { 1 } else { -1 };
+        }
+        let got = host_poll(job.host);
+        if got == -11 {
+            return 0;
+        }
+        if got < 0 {
+            unsafe { syscall(533, job.host, 0, 0) };
+            job.done = Some(Err(()));
+            return -1;
+        }
+        let raw = host_result(job.host, got);
+        CLIENT.with(|c| c.borrow_mut().absorb_cookies(&job.url, &raw.headers, now()));
+        let header = |name: &str| raw.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
+        let redirect = matches!(raw.status, 301 | 302 | 303 | 307 | 308);
+        if let Some(location) = header("location").filter(|_| redirect) {
+            if job.hops < 10 {
+                job.hops += 1;
+                job.url = tinyweb::url::resolve(&job.url, &location);
+                if matches!(raw.status, 301 | 302 | 303) && job.method != "HEAD" {
+                    if job.method != "GET" {
+                        job.method = "GET".to_string();
+                    }
+                    job.body.clear();
+                    job.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("content-length"));
+                }
+                return match jsjob_send(job) {
+                    Ok(()) => 0,
+                    Err(()) => {
+                        job.done = Some(Err(()));
+                        -1
+                    }
+                };
+            }
+            job.done = Some(Err(()));
+            return -1;
+        }
+        if raw.body.len() > 64 * 1024 * 1024 {
+            job.done = Some(Err(()));
+            return -1;
+        }
+        let decoded = CLIENT.with(|c| c.borrow().decode_body(header("content-encoding").as_deref(), raw.body));
+        let kind = header("content-type").unwrap_or_default();
+        match decoded {
+            Ok(bytes) => {
+                job.done = Some(Ok((raw.status, bytes, kind, job.url.clone())));
+                1
+            }
+            Err(_) => {
+                job.done = Some(Err(()));
+                -1
+            }
+        }
+    })
+}
+
+fn jsjob_finish(id: i64) -> Option<(u16, Vec<u8>, String, String)> {
+    if id <= 0 {
+        return None;
+    }
+    JS_JOBS.with(|t| t.borrow_mut().get_mut(id as usize - 1)?.take()?.done?.ok())
+}
+
+fn jsjob_abort(id: i64) {
+    if id <= 0 {
+        return;
+    }
+    JS_JOBS.with(|t| {
+        if let Some(slot) = t.borrow_mut().get_mut(id as usize - 1) {
+            if let Some(job) = slot.take() {
+                if job.done.is_none() && job.host != usize::MAX {
+                    unsafe { syscall(533, job.host, 0, 0) };
+                }
+            }
+        }
+    });
+}
+
+const JS_GLUE: js::JobGlue = js::JobGlue { start: jsjob_start, poll: jsjob_poll, finish: jsjob_finish, abort: jsjob_abort };
+
 struct Net {
     base: String,
     images: Images,
@@ -634,7 +795,7 @@ impl Browser {
         self.present(canvas, window);
         self.js = None;
         if !address.starts_with("about:") && !ABORT.with(|a| a.get()) {
-            let mut engine = js::Js::new(http, cookies);
+            let mut engine = js::Js::new(http, cookies, JS_GLUE);
             engine.set_viewport(W as i32 - SCROLLBAR, self.viewport(), 0);
             engine.run_page(&mut self.page);
             self.js = Some(engine);

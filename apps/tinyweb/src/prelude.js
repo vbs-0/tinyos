@@ -385,19 +385,92 @@ g.__tick = function () {
 
 // ---- network --------------------------------------------------------------------------
 class Headers { constructor(i) { this.m = {}; if (i) for (const [k, v] of Array.isArray(i) ? i : Object.entries(i)) this.m[String(k).toLowerCase()] = String(v); } get(k) { return this.m[String(k).toLowerCase()] ?? null; } set(k, v) { this.m[String(k).toLowerCase()] = String(v); } has(k) { return String(k).toLowerCase() in this.m; } append(k, v) { this.set(k, v); } delete(k) { delete this.m[String(k).toLowerCase()]; } forEach(f) { for (const k in this.m) f(this.m[k], k); } entries() { return Object.entries(this.m)[Symbol.iterator](); } }
+function b64ToBytes(b64) { const bin = atob(b64 || ''); const a = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i); return a; }
+function bytesToB64(bytes) { let s = ''; for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]); return btoa(s); }
+function headerLines(h) { if (!h) return ''; const hh = h instanceof Headers ? h : new Headers(h); const out = []; hh.forEach((v, k) => out.push(k + ': ' + v)); return out.join('\n'); }
+function abortError() { const e = new Error('The operation was aborted.'); e.name = 'AbortError'; return e; }
+
+// Script requests run as host jobs: the network transfer happens on a host thread while the
+// browser keeps painting and answering input, and a 10 ms poller settles the promises as
+// responses land. The poller only exists while at least one request is in flight.
+const fetches = new Map();
+let pollerId = 0;
+function pollFetches() {
+  for (const [id, h] of [...fetches]) {
+    let st = 0;
+    try { st = __fpoll(id); } catch (e) { st = -1; }
+    if (st === 0) continue;
+    fetches.delete(id);
+    let r = null;
+    if (st === 1) try { r = JSON.parse(__ffinish(id)); } catch (e) { r = null; }
+    if (!r || !r.status) { h.fail(); continue; }
+    h.done(r);
+  }
+  if (!fetches.size && pollerId) { clearInterval(pollerId); pollerId = 0; }
+}
+function track(id, handlers) { fetches.set(id, handlers); if (!pollerId) pollerId = setInterval(pollFetches, 10); }
+
 class Response {
-  constructor(body, init) { init = init || {}; this._body = body == null ? '' : String(body); this.status = init.status === undefined ? 200 : init.status; this.ok = this.status >= 200 && this.status < 300; this.statusText = init.statusText || ''; this.url = init.url || ''; this.headers = new Headers(init.headers || (init.type ? { 'content-type': init.type } : {})); this.redirected = false; this.type = 'basic'; this.bodyUsed = false; }
-  text() { return Promise.resolve(this._body); } json() { return Promise.resolve().then(() => JSON.parse(this._body)); } blob() { return Promise.resolve({ size: this._body.length, text: () => Promise.resolve(this._body) }); } arrayBuffer() { return Promise.resolve(new TextEncoder().encode(this._body).buffer); } clone() { return new Response(this._body, this); }
+  constructor(body, init) { init = init || {}; this._bytes = body instanceof Uint8Array ? body : new TextEncoder().encode(body == null ? '' : String(body)); this.status = init.status === undefined ? 200 : init.status; this.ok = this.status >= 200 && this.status < 300; this.statusText = init.statusText || ''; this.url = init.url || ''; this.headers = new Headers(init.headers || (init.type ? { 'content-type': init.type } : {})); this.redirected = false; this.type = 'basic'; this.bodyUsed = false; this.body = null; }
+  _take() { if (this.bodyUsed) throw new TypeError('Body has already been consumed'); this.bodyUsed = true; return this._bytes; }
+  text() { return Promise.resolve(new TextDecoder().decode(this._take())); }
+  json() { return this.text().then(t => JSON.parse(t)); }
+  arrayBuffer() { const b = this._take(); const out = new Uint8Array(b.length); out.set(b); return Promise.resolve(out.buffer); }
+  blob() { const b = this._take(); const type = this.headers.get('content-type') || ''; return Promise.resolve({ size: b.length, type, text: () => Promise.resolve(new TextDecoder().decode(b)), arrayBuffer: () => { const out = new Uint8Array(b.length); out.set(b); return Promise.resolve(out.buffer); } }); }
+  clone() { return new Response(this._bytes, { status: this.status, statusText: this.statusText, url: this.url, headers: this.headers }); }
 }
 g.Headers = Headers; g.Response = Response; g.Request = class { constructor(u, i) { this.url = String(u); Object.assign(this, i || {}); } };
-g.fetch = (input, init) => new Promise((resolve, reject) => { init = init || {}; const url = typeof input === 'string' || input instanceof URL ? String(input) : input.url; addTimer(() => { const r = JSON.parse(__fetch(String(init.method || (input && input.method) || 'GET').toUpperCase(), url, '', init.body == null ? '' : String(init.body))); if (!r.status) return reject(new TypeError('Failed to fetch')); resolve(new Response(r.body, { status: r.status, url: r.url, type: r.type })); }, 0, [], -1); });
+
+g.AbortController = class {
+  constructor() { const id = timerId++; this.signal = new EventTarget(); this.signal.aborted = false; this.signal.__key = () => 'a' + id; this.signal.reason = undefined; }
+  abort(reason) { if (this.signal.aborted) return; this.signal.aborted = true; this.signal.reason = reason === undefined ? abortError() : reason; const ev = new Event('abort'); ev.target = this.signal; const l = listeners.get(this.signal.__key()) || []; for (const x of l.filter(x => x.type === 'abort')) try { x.fn.call(this.signal, ev); } catch (e) { report(e); } if (this.signal.onabort) try { this.signal.onabort(ev); } catch (e) { report(e); } }
+};
+
+g.fetch = (input, init) => new Promise((resolve, reject) => {
+  init = init || {};
+  const url = typeof input === 'string' || input instanceof URL ? String(input) : input.url;
+  if (init.signal && init.signal.aborted) return reject(init.signal.reason || abortError());
+  let b64 = '';
+  if (init.body != null) b64 = bytesToB64(new TextEncoder().encode(typeof init.body === 'string' ? init.body : String(init.body)));
+  let id = -1;
+  try { id = __fstart(String(init.method || (input && input.method) || 'GET').toUpperCase(), url, headerLines(init.headers || (input && input.headers)), b64); } catch (e) { id = -1; }
+  if (id < 0) return reject(new TypeError('Failed to fetch'));
+  fetches.set(id, { done: r => resolve(new Response(b64ToBytes(r.body), { status: r.status, url: r.url, type: r.type })), fail: () => reject(new TypeError('Failed to fetch')) });
+  if (!pollerId) pollerId = setInterval(pollFetches, 10);
+  if (init.signal) init.signal.addEventListener('abort', () => { if (fetches.delete(id)) { try { __fabort(id); } catch (e) {} reject(init.signal.reason || abortError()); } }, { once: true });
+});
 g.XMLHttpRequest = class extends EventTarget {
-  constructor() { super(); this.readyState = 0; this.status = 0; this.responseText = ''; this.response = ''; this.responseURL = ''; this.statusText = ''; this.timeout = 0; this.withCredentials = false; this.upload = new EventTarget(); this._h = {}; }
+  constructor() { super(); this.readyState = 0; this.status = 0; this.responseText = ''; this.response = ''; this.responseURL = ''; this.statusText = ''; this.timeout = 0; this.withCredentials = false; this.responseType = ''; this.upload = new EventTarget(); this._h = {}; this._job = 0; }
   __key() { return 'x' + (this._id || (this._id = timerId++)); }
   open(m, u) { this._m = m; this._u = u; this.readyState = 1; this._fire('readystatechange'); }
-  setRequestHeader(k, v) { this._h[k] = v; } getResponseHeader(k) { return k.toLowerCase() === 'content-type' ? this._type || null : null; } getAllResponseHeaders() { return this._type ? 'content-type: ' + this._type + '\r\n' : ''; } overrideMimeType() {} abort() { this._aborted = true; }
+  setRequestHeader(k, v) { this._h[k] = v; } getResponseHeader(k) { return k.toLowerCase() === 'content-type' ? this._type || null : null; } getAllResponseHeaders() { return this._type ? 'content-type: ' + this._type + '\r\n' : ''; } overrideMimeType() {}
+  abort() { this._aborted = true; if (this._job && fetches.delete(this._job)) try { __fabort(this._job); } catch (e) {} this.readyState = 0; this._fire('abort'); this._fire('loadend'); }
   _fire(t) { const ev = new Event(t); ev.target = this; const h = this['on' + t]; if (h) try { h.call(this, ev); } catch (e) { report(e); } for (const x of (listeners.get(this.__key()) || []).filter(x => x.type === t)) try { x.fn.call(this, ev); } catch (e) { report(e); } }
-  send(body) { addTimer(() => { if (this._aborted) return; const r = JSON.parse(__fetch(String(this._m || 'GET').toUpperCase(), this._u, '', body == null ? '' : String(body))); this._type = r.type; this.status = r.status; this.statusText = r.status === 200 ? 'OK' : ''; this.responseURL = r.url; this.responseText = r.body; this.response = this.responseType === 'json' ? (() => { try { return JSON.parse(r.body); } catch (e) { return null; } })() : r.body; this.readyState = 4; this._fire('readystatechange'); if (r.status) { this._fire('load'); } else this._fire('error'); this._fire('loadend'); }, 0, [], -1); }
+  _complete(r) {
+    const bytes = b64ToBytes(r.body);
+    this._type = r.type; this.status = r.status; this.statusText = r.status === 200 ? 'OK' : ''; this.responseURL = r.url;
+    this.readyState = 2; this._fire('readystatechange');
+    this.readyState = 3; this._fire('readystatechange');
+    const text = new TextDecoder().decode(bytes);
+    this.responseText = this.responseType === '' || this.responseType === 'text' ? text : '';
+    if (this.responseType === 'json') { try { this.response = JSON.parse(text); } catch (e) { this.response = null; } }
+    else if (this.responseType === 'arraybuffer') { const out = new Uint8Array(bytes.length); out.set(bytes); this.response = out.buffer; }
+    else if (this.responseType === 'blob') { this.response = { size: bytes.length, type: r.type, text: () => Promise.resolve(text) }; }
+    else this.response = text;
+    this.readyState = 4; this._fire('readystatechange');
+    if (this.status) { this._fire('load'); } else this._fire('error');
+    this._fire('loadend');
+  }
+  send(body) {
+    if (this._aborted) return;
+    let b64 = '';
+    if (body != null) b64 = bytesToB64(new TextEncoder().encode(typeof body === 'string' ? body : String(body)));
+    let id = -1;
+    try { id = __fstart(String(this._m || 'GET').toUpperCase(), this._u, headerLines(this._h), b64); } catch (e) { id = -1; }
+    if (id < 0) { this._job = 0; addTimer(() => { if (!this._aborted) { this._fire('error'); this._fire('loadend'); } }, 0, [], -1); return; }
+    this._job = id;
+    track(id, { done: r => { this._job = 0; if (!this._aborted) this._complete(r); }, fail: () => { this._job = 0; if (!this._aborted) { this._fire('error'); this._fire('loadend'); } } });
+  }
 };
 g.FormData = class { constructor(form) { this.p = []; if (form && form.elements) for (const e of form.elements) if (e.name && !e.disabled) { const t = e.type; if ((t === 'checkbox' || t === 'radio') && !e.checked) continue; this.p.push([e.name, e.value]); } } append(k, v) { this.p.push([k, String(v)]); } get(k) { const e = this.p.find(x => x[0] === k); return e ? e[1] : null; } has(k) { return this.p.some(x => x[0] === k); } set(k, v) { this.p = this.p.filter(x => x[0] !== k); this.p.push([k, String(v)]); } entries() { return this.p[Symbol.iterator](); } toString() { return new URLSearchParams(this.p).toString(); } };
 
