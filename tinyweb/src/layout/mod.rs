@@ -125,6 +125,7 @@ impl Item {
     }
 }
 
+#[derive(Clone)]
 pub struct LinkRect {
     pub x: i32,
     pub y: i32,

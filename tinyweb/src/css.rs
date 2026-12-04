@@ -1095,12 +1095,52 @@ pub struct RuleIndex {
     pub dynamic: bool,
     /// Some selector depends on position among siblings (`:first-child`, `+`, `~`, `:nth-*`, `:empty`).
     pub structural: bool,
+    /// The simple requirements of every compound that reads hover, active or focus state. A node
+    /// whose tag, id and classes match none of them can never change style when the pointer moves,
+    /// so restyling can stop at its nearest matching ancestor.
+    dynamic_subjects: Vec<DynamicSubject>,
+}
+
+/// What a dynamic compound (`.card:hover`, `a:hover`, `#nav:hover`) requires of an element.
+pub struct DynamicSubject {
+    tag: Option<String>,
+    id: Option<String>,
+    classes: Vec<String>,
+}
+
+impl DynamicSubject {
+    fn matches(&self, dom: &Dom, node: NodeId) -> bool {
+        if let Some(tag) = &self.tag {
+            if dom.tag(node) != Some(tag.as_str()) {
+                return false;
+            }
+        }
+        if let Some(id) = &self.id {
+            if dom.attr(node, "id") != Some(id.as_str()) {
+                return false;
+            }
+        }
+        if !self.classes.is_empty() {
+            let classes = dom.attr(node, "class").unwrap_or("");
+            if !self.classes.iter().all(|c| classes.split_ascii_whitespace().any(|have| have == c)) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 fn compound_flags(compound: &Compound, index: &mut RuleIndex) {
     for pseudo in &compound.pseudos {
         match pseudo {
-            Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusWithin => index.dynamic = true,
+            Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusWithin => {
+                if !index.dynamic {
+                    index.dynamic = true;
+                }
+                if !index.dynamic_subjects.iter().any(|s| s.tag == compound.tag && s.id == compound.id && s.classes == compound.classes) {
+                    index.dynamic_subjects.push(DynamicSubject { tag: compound.tag.clone(), id: compound.id.clone(), classes: compound.classes.clone() });
+                }
+            }
             Pseudo::FirstChild | Pseudo::LastChild | Pseudo::OnlyChild | Pseudo::FirstOfType | Pseudo::LastOfType | Pseudo::OnlyOfType | Pseudo::Nth { .. } | Pseudo::Empty => index.structural = true,
             Pseudo::Not(list) | Pseudo::Is(list) => {
                 for selector in list {
@@ -1151,6 +1191,11 @@ impl RuleIndex {
 
     /// Every rule that matches `node`, best selector per rule, in no particular order. Rules for
     /// pseudo-elements carry their `pseudo`.
+    /// Whether a hover, active or focus change could restyle this element itself.
+    pub fn dynamic_candidate(&self, dom: &Dom, node: NodeId) -> bool {
+        dom.tag(node).is_some() && self.dynamic_subjects.iter().any(|s| s.matches(dom, node))
+    }
+
     pub fn collect(&self, sheets: &[Stylesheet], dom: &Dom, node: NodeId, cx: &MatchCx, out: &mut Vec<Matched>) {
         out.clear();
         let mut visit = |list: &Vec<Entry>, out: &mut Vec<Matched>| {

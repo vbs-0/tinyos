@@ -135,3 +135,43 @@ fn inline_blocks_sit_on_the_baseline_and_wrap() {
     assert_eq!(a.1, rect(&p, "b").1, "the first two share a line");
     assert!(c.1 > a.1, "the third wraps to the next line");
 }
+
+#[test]
+fn hover_restyles_the_matching_ancestor_and_what_inherits_from_it() {
+    let mut p = page(
+        "<style>.card{color:#000} .card:hover{color:#f00} a:hover{background:#0f0}</style>\
+         <body><div class=card id=c><a id=l href=x>link</a><span id=s>sibling</span></div>\
+         <div id=other>outside</div></body>",
+        400,
+    );
+    let link = p.dom().get_element_by_id("l").unwrap();
+    let sibling = p.dom().get_element_by_id("s").unwrap();
+    let outside = p.dom().get_element_by_id("other").unwrap();
+    p.set_hover(Some(link));
+    p.refresh(&mut NoResources);
+    assert_eq!(p.style(sibling).color, 0xffff_0000, "a sibling inherits the hovered card's colour");
+    assert_eq!(p.style(outside).color, 0xff00_0000, "elements outside the card keep their colour");
+    p.set_hover(None);
+    p.refresh(&mut NoResources);
+    assert_eq!(p.style(sibling).color, 0xff00_0000, "leaving the card restores it");
+}
+
+#[test]
+fn a_page_without_hover_rules_does_not_restyle_on_pointer_moves() {
+    let mut p = page("<style>a{color:#00f}</style><body><a id=l href=x>link</a>", 400);
+    let link = p.dom().get_element_by_id("l").unwrap();
+    p.set_hover(Some(link));
+    assert!(!p.is_stale(), "no dynamic selector, so nothing to restyle");
+}
+
+#[test]
+fn hover_only_restyles_up_to_the_matching_ancestor() {
+    let mut p = page("<style>.row:hover{background:#eee}</style><body><div class=row id=r><a id=l href=x>link</a></div><div id=far><a id=l2 href=y>other</a></div>", 400);
+    let link = p.dom().get_element_by_id("l").unwrap();
+    let far = p.dom().get_element_by_id("l2").unwrap();
+    let before = p.style(far).background;
+    p.set_hover(Some(link));
+    p.refresh(&mut NoResources);
+    assert_eq!(p.style(p.dom().get_element_by_id("r").unwrap()).background, 0xffee_eeee);
+    assert_eq!(p.style(far).background, before, "an unrelated subtree is untouched");
+}

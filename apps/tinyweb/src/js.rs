@@ -20,6 +20,7 @@ thread_local! {
     static VIEWPORT: Cell<(i32, i32)> = const { Cell::new((960, 610)) };
     static FETCH: RefCell<Option<fn(&str, &str, Option<Vec<u8>>) -> Option<(u16, Vec<u8>, String)>>> = const { RefCell::new(None) };
     static COOKIES: RefCell<Option<fn(&str, Option<&str>) -> String>> = const { RefCell::new(None) };
+    static LOGGED: RefCell<u32> = const { RefCell::new(0) };
 }
 
 /// A navigation a script asked for.
@@ -446,7 +447,17 @@ fn install(ctx: &mut Context) {
     native!(ctx, "__now", 0, |_a, _c| Ok(JsValue::from(START.with(|s| s.elapsed().as_secs_f64() * 1000.0))));
     native!(ctx, "__log", 2, |a, c| {
         let (level, message) = (arg_str(a, 0, c)?, arg_str(a, 1, c)?);
-        println!("js {level}: {message}");
+        // A page whose script throws on every animation frame would otherwise print thousands of
+        // lines into the terminal behind the window. The first few are useful; the rest are noise.
+        LOGGED.with(|count| {
+            let mut count = count.borrow_mut();
+            *count += 1;
+            if *count <= 6 {
+                println!("js {level}: {message}");
+            } else if *count == 7 {
+                println!("js: further messages from this page are suppressed");
+            }
+        });
         Ok(JsValue::undefined())
     });
     native!(ctx, "__cookie", 1, |a, c| {

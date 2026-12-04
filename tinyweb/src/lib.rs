@@ -370,7 +370,8 @@ impl Page {
     fn relayout(&mut self, res: &mut dyn Resources) {
         let input = layout::Input { dom: &self.dom, styles: &self.engine, fonts: &self.fonts, width: self.width, viewport_height: self.viewport_height, interaction: &self.interaction, base: &self.base };
         self.layout = layout::layout(&input, res);
-        self.tiles.borrow_mut().clear();
+        // Tiles are content hashed: `paint` re-rasterises only the ones whose display items
+        // changed, so a hover restyle repaints a few tiles instead of the whole viewport.
         self.stale = false;
     }
 
@@ -613,25 +614,68 @@ impl Page {
         self.stale = true;
     }
 
+    /// Restyles only what a hover change can affect. A node is `:hover` when the pointer is over
+    /// it or a descendant, so exactly the ancestors of the old and new nodes change state: their
+    /// own styles are recomputed shallowly (parents first) and the deepest common ancestor's
+    /// subtree is recomputed in full, because inherited values and descendant selectors below it
+    /// may follow. The rest of the page keeps its styles, so a pointer crossing a list of links
+    /// costs one small subtree instead of a restyle of every node.
     pub fn set_hover(&mut self, node: Option<NodeId>) {
-        if self.interaction.hover != node {
-            self.interaction.hover = node;
-            if self.engine.index.dynamic {
-                let cx = self.match_cx();
-                self.engine.compute_all(&self.dom, &cx);
-                self.stale = true;
-            }
+        if self.interaction.hover == node {
+            return;
         }
+        let old = core::mem::replace(&mut self.interaction.hover, node);
+        self.restyle_dynamic(old, node);
+    }
+
+    /// The highest ancestor (or the node) that a dynamic selector could style. Restyling stops
+    /// there: everything below it may inherit or be matched by a descendant selector, nothing
+    /// above it can change.
+    fn dynamic_root(&self, node: NodeId) -> Option<NodeId> {
+        let mut found = None;
+        let mut up = Some(node);
+        while let Some(n) = up {
+            if n == dom::ROOT {
+                break;
+            }
+            if self.engine.index.dynamic_candidate(&self.dom, n) {
+                found = Some(n);
+            }
+            up = self.dom.nodes[n].parent;
+        }
+        found
+    }
+
+    fn restyle_dynamic(&mut self, old: Option<NodeId>, new: Option<NodeId>) {
+        if !self.engine.index.dynamic {
+            return;
+        }
+        let old_root = old.and_then(|n| self.dynamic_root(n));
+        let new_root = new.and_then(|n| self.dynamic_root(n));
+        let root = match (old_root, new_root) {
+            (Some(a), Some(b)) => self.dom.common_ancestor(a, b).unwrap_or(a),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return,
+        };
+        let mut ancestors: Vec<NodeId> = Vec::new();
+        let mut up = self.dom.nodes[root].parent;
+        while let Some(p) = up {
+            if p != dom::ROOT {
+                ancestors.push(p);
+            }
+            up = self.dom.nodes[p].parent;
+        }
+        let cx = self.match_cx();
+        self.engine.recompute_shallow(&self.dom, &ancestors, &cx);
+        self.engine.recompute(&self.dom, &[root], &cx);
+        self.stale = true;
     }
 
     pub fn set_active(&mut self, node: Option<NodeId>) {
         if self.interaction.active != node {
-            self.interaction.active = node;
-            if self.engine.index.dynamic {
-                let cx = self.match_cx();
-                self.engine.compute_all(&self.dom, &cx);
-                self.stale = true;
-            }
+            let old = core::mem::replace(&mut self.interaction.active, node);
+            self.restyle_dynamic(old, node);
         }
     }
 

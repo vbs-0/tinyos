@@ -225,6 +225,24 @@ impl Dom {
     }
 
     /// True if `ancestor` is `node` or contains it.
+    /// The deepest node that contains both `a` and `b`.
+    pub fn common_ancestor(&self, a: NodeId, b: NodeId) -> Option<NodeId> {
+        let mut chain: Vec<NodeId> = Vec::new();
+        let mut up = Some(a);
+        while let Some(n) = up {
+            chain.push(n);
+            up = self.nodes[n].parent;
+        }
+        let mut up = Some(b);
+        while let Some(n) = up {
+            if chain.contains(&n) {
+                return Some(n);
+            }
+            up = self.nodes[n].parent;
+        }
+        None
+    }
+
     pub fn contains(&self, ancestor: NodeId, node: NodeId) -> bool {
         let mut up = Some(node);
         while let Some(id) = up {

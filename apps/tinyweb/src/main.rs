@@ -420,6 +420,10 @@ struct Browser {
     history: Vec<String>,
     forward: Vec<String>,
     loading: bool,
+    /// When page timers next need running. Evaluated JS costs real time, so the loop does not
+    /// touch the engine until this falls due (a pointer moving over the page used to run every
+    /// timer check, and with it a script evaluation, on each motion event).
+    js_due: Option<Instant>,
 }
 
 /// The DejaVu typefaces baked into the program: regular, bold and monospace, 192 KB together.
@@ -642,6 +646,7 @@ impl Browser {
     }
 
     fn dispatch(&mut self, node: usize, kind: &str, init: &str) -> bool {
+        self.js_due = Some(Instant::now());
         self.tell_js();
         let Some(js) = &mut self.js else { return true };
         js.with_page(&mut self.page, |js| js.dispatch(node, kind, init))
@@ -666,11 +671,22 @@ impl Browser {
     }
 
     fn next_timeout(&mut self) -> usize {
-        self.tell_js();
-        match &mut self.js {
-            Some(js) => js.with_page(&mut self.page, |js| js.tick()).map_or(500, |ms| (ms as usize).clamp(8, 500)),
-            None => 500,
+        if let Some(due) = self.js_due {
+            let now = Instant::now();
+            if now < due {
+                return due.duration_since(now).as_millis().clamp(1, 500) as usize;
+            }
         }
+        self.tell_js();
+        let next = match &mut self.js {
+            Some(js) => js.with_page(&mut self.page, |js| js.tick()),
+            None => None,
+        };
+        // With no timers pending, look again in a quarter second rather than on every event;
+        // scripts that install a timer from an event set `js_due` themselves (see `dispatch`).
+        let delay = next.map_or(250, |ms| ms.clamp(4, 500));
+        self.js_due = Some(Instant::now() + Duration::from_millis(delay));
+        delay as usize
     }
 
     fn after_edit(&mut self, node: usize) {
@@ -864,7 +880,7 @@ fn main() {
     install_fonts(&mut page);
     page.set_viewport_height(H as i32 - TOP);
     page.layout(W as i32 - SCROLLBAR, &mut net);
-    let mut browser = Browser { address: "about:start".to_string(), input: String::new(), editing: false, page, net, js: None, scroll: 0, history: Vec::new(), forward: Vec::new(), loading: false };
+    let mut browser = Browser { address: "about:start".to_string(), input: String::new(), editing: false, page, net, js: None, scroll: 0, history: Vec::new(), forward: Vec::new(), loading: false, js_due: None };
     if let Some(target) = std::env::args().nth(1) {
         browser.open(&target, false, &mut canvas, true);
     }

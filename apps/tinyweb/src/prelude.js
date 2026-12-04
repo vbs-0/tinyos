@@ -268,7 +268,15 @@ Object.assign(HTMLElement.prototype, {
   submit() { __submit(this.__id); }, requestSubmit() { if (dispatch(this, new Event('submit', { bubbles: true, cancelable: true }))) __submit(this.__id); },
   reset() { this.querySelectorAll('input,textarea').forEach(e => { __setvalue(e.__id, e.getAttribute('value') ?? ''); __setchecked(e.__id, e.hasAttribute('checked')); }); },
   load() {}, play() { return Promise.resolve(); }, pause() {}, decode() { return Promise.resolve(); },
-  getContext() { const stub = new Proxy(function () {}, { get: (t, k) => (k === 'canvas' ? this : k === 'measureText' ? () => ({ width: 0 }) : typeof k === 'symbol' ? undefined : () => stub), set: () => true, apply: () => stub }); return stub; },
+  getContext(kind) {
+    // TinyOS has no GPU and tinyweb draws no canvas: WebGL contexts do not exist, exactly as in a
+    // browser without WebGL support, so a page can detect it and show its own message instead of
+    // drawing into a stub that silently swallows everything. 2D gets a no-op stub.
+    const k = String(kind || '').toLowerCase();
+    if (k.indexOf('webgl') >= 0 || k === 'experimental-webgl') return null;
+    const stub = new Proxy(function () {}, { get: (t, key) => (key === 'canvas' ? this : key === 'measureText' ? () => ({ width: 0 }) : typeof key === 'symbol' ? undefined : () => stub), set: () => true, apply: () => stub });
+    return stub;
+  },
   toDataURL() { return 'data:,'; },
 });
 class Document extends Node {

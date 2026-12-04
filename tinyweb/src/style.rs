@@ -1967,6 +1967,48 @@ impl StyleEngine {
         }
     }
 
+    /// Recomputes the styles of `nodes` themselves without descending into their children. Used
+    /// for the ancestors of a hovered element, whose own `:hover` styles may change while their
+    /// other children stay as they are.
+    pub fn recompute_shallow(&mut self, dom: &Dom, nodes: &[NodeId], cx: &MatchCx) {
+        if self.styles.len() < dom.nodes.len() {
+            self.styles.resize(dom.nodes.len(), self.initial.clone());
+        }
+        let mut order: Vec<NodeId> = nodes.to_vec();
+        order.sort_by_key(|&n| {
+            let mut depth = 0usize;
+            let mut up = dom.nodes[n].parent;
+            while let Some(p) = up {
+                depth += 1;
+                up = dom.nodes[p].parent;
+            }
+            depth
+        });
+        order.dedup();
+        let mut matched: Vec<Matched> = Vec::new();
+        for node in order {
+            let parent = match dom.nodes[node].parent {
+                Some(p) => self.styles[p].clone(),
+                None => self.initial.clone(),
+            };
+            let base = Rc::new(parent.inherit());
+            matched.clear();
+            let style = match &dom.nodes[node].kind {
+                NodeKind::Element { .. } => {
+                    let (style, pseudo) = self.compute_element(dom, node, &parent, &base, cx, &mut matched);
+                    if let Some(pseudo) = pseudo {
+                        self.pseudo.insert(node, pseudo);
+                    } else {
+                        self.pseudo.remove(&node);
+                    }
+                    style
+                }
+                _ => base,
+            };
+            self.styles[node] = style;
+        }
+    }
+
     fn compute_subtree(&mut self, dom: &Dom, start: NodeId, cx: &MatchCx) {
         let parent: Rc<Style> = match dom.nodes[start].parent {
             Some(p) => self.styles[p].clone(),
