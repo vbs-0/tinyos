@@ -607,9 +607,36 @@ impl Page {
 
     /// The topmost element under a point: `(x, y)` in viewport coordinates, with the page scrolled
     /// down by `scroll`. Fixed content is tested first.
+    /// The deepest node whose box contains the point. Rect insertion order is not paint order
+    /// for nested inline boxes - a `<span>` wrapping an `<a>` can land in the list after its
+    /// child, so the first match in reverse order is often an ancestor, which made links that
+    /// wrap any inline markup unclickable. Depth wins because a nested element is always above
+    /// its ancestors; ties fall back to insertion order so overlapping siblings still resolve
+    /// the way they painted.
     pub fn hit_test(&self, x: i32, y: i32, scroll: i32) -> Option<NodeId> {
         let inside = |r: &layout::NodeRect, py: i32| x >= r.x && x < r.x + r.w && py >= r.y && py < r.y + r.h;
-        self.layout.fixed_rects.iter().rev().find(|r| inside(r, y)).or_else(|| self.layout.rects.iter().rev().find(|r| inside(r, y + scroll))).map(|r| r.node)
+        let depth = |mut n: NodeId| {
+            let mut d = 0u32;
+            while let Some(p) = self.dom.nodes[n].parent {
+                d += 1;
+                n = p;
+            }
+            d
+        };
+        let pick = |rects: &[layout::NodeRect], py: i32| {
+            let mut best: Option<(u32, usize, NodeId)> = None;
+            for (i, r) in rects.iter().enumerate() {
+                if !inside(r, py) {
+                    continue;
+                }
+                let d = depth(r.node);
+                if best.is_none_or(|(bd, bi, _)| d > bd || (d == bd && i > bi)) {
+                    best = Some((d, i, r.node));
+                }
+            }
+            best.map(|(_, _, n)| n)
+        };
+        pick(&self.layout.fixed_rects, y).or_else(|| pick(&self.layout.rects, y + scroll))
     }
 
     /// The border box of an element in page coordinates.
