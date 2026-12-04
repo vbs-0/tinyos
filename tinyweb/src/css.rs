@@ -1099,10 +1099,27 @@ pub struct RuleIndex {
     /// whose tag, id and classes match none of them can never change style when the pointer moves,
     /// so restyling can stop at its nearest matching ancestor.
     dynamic_subjects: Vec<DynamicSubject>,
+    /// A hover-reading compound sits left of a `+`/`~` combinator, so the element a hover change
+    /// restyles can be a sibling of the hovered one, outside its subtree.
+    pub hover_sibling: bool,
+    pub active_sibling: bool,
+    pub focus_sibling: bool,
+}
+
+/// Which interaction state a dynamic compound reads: a hover change cannot alter the match of
+/// a `:focus` selector, so restyling after one only considers compounds of the same state. This
+/// is what keeps a stylesheet with a bare `:focus` rule (Wikipedia ships one) from making every
+/// element a restyle candidate on hover.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DynamicState {
+    Hover,
+    Active,
+    Focus,
 }
 
 /// What a dynamic compound (`.card:hover`, `a:hover`, `#nav:hover`) requires of an element.
 pub struct DynamicSubject {
+    state: DynamicState,
     tag: Option<String>,
     id: Option<String>,
     classes: Vec<String>,
@@ -1137,8 +1154,13 @@ fn compound_flags(compound: &Compound, index: &mut RuleIndex) {
                 if !index.dynamic {
                     index.dynamic = true;
                 }
-                if !index.dynamic_subjects.iter().any(|s| s.tag == compound.tag && s.id == compound.id && s.classes == compound.classes) {
-                    index.dynamic_subjects.push(DynamicSubject { tag: compound.tag.clone(), id: compound.id.clone(), classes: compound.classes.clone() });
+                let state = match pseudo {
+                    Pseudo::Hover => DynamicState::Hover,
+                    Pseudo::Active => DynamicState::Active,
+                    _ => DynamicState::Focus,
+                };
+                if !index.dynamic_subjects.iter().any(|s| s.state == state && s.tag == compound.tag && s.id == compound.id && s.classes == compound.classes) {
+                    index.dynamic_subjects.push(DynamicSubject { state, tag: compound.tag.clone(), id: compound.id.clone(), classes: compound.classes.clone() });
                 }
             }
             Pseudo::FirstChild | Pseudo::LastChild | Pseudo::OnlyChild | Pseudo::FirstOfType | Pseudo::LastOfType | Pseudo::OnlyOfType | Pseudo::Nth { .. } | Pseudo::Empty => index.structural = true,
@@ -1171,6 +1193,18 @@ impl RuleIndex {
                         compound_flags(compound, &mut index);
                         if n > 0 && matches!(combinator, Combinator::Adjacent | Combinator::Sibling) {
                             index.structural = true;
+                            // The compound left of a sibling combinator restyles elements outside
+                            // its own subtree when its state flips.
+                            let left = &selector.parts[n - 1].1;
+                            if left.pseudos.iter().any(|p| matches!(p, Pseudo::Hover)) {
+                                index.hover_sibling = true;
+                            }
+                            if left.pseudos.iter().any(|p| matches!(p, Pseudo::Active)) {
+                                index.active_sibling = true;
+                            }
+                            if left.pseudos.iter().any(|p| matches!(p, Pseudo::Focus | Pseudo::FocusWithin)) {
+                                index.focus_sibling = true;
+                            }
                         }
                     }
                     let key = &selector.parts[selector.parts.len() - 1].1;
@@ -1191,9 +1225,18 @@ impl RuleIndex {
 
     /// Every rule that matches `node`, best selector per rule, in no particular order. Rules for
     /// pseudo-elements carry their `pseudo`.
-    /// Whether a hover, active or focus change could restyle this element itself.
-    pub fn dynamic_candidate(&self, dom: &Dom, node: NodeId) -> bool {
-        dom.tag(node).is_some() && self.dynamic_subjects.iter().any(|s| s.matches(dom, node))
+    /// Whether a change of `state` (hover, active or focus) could restyle this element itself.
+    pub fn dynamic_candidate(&self, dom: &Dom, node: NodeId, state: DynamicState) -> bool {
+        dom.tag(node).is_some() && self.dynamic_subjects.iter().any(|s| s.state == state && s.matches(dom, node))
+    }
+
+    /// Whether a change of `state` can restyle siblings of the element whose state flipped.
+    pub fn dynamic_sibling(&self, state: DynamicState) -> bool {
+        match state {
+            DynamicState::Hover => self.hover_sibling,
+            DynamicState::Active => self.active_sibling,
+            DynamicState::Focus => self.focus_sibling,
+        }
     }
 
     pub fn collect(&self, sheets: &[Stylesheet], dom: &Dom, node: NodeId, cx: &MatchCx, out: &mut Vec<Matched>) {

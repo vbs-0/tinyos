@@ -175,3 +175,54 @@ fn hover_only_restyles_up_to_the_matching_ancestor() {
     assert_eq!(p.style(p.dom().get_element_by_id("r").unwrap()).background, 0xffee_eeee);
     assert_eq!(p.style(far).background, before, "an unrelated subtree is untouched");
 }
+
+#[test]
+fn a_percent_height_on_html_and_body_does_not_clip_the_document() {
+    // Real sites (Wikipedia included) set this. The root and body boxes stay a viewport tall, but
+    // the document still scrolls over the article below them.
+    let p = page(
+        "<style>html, body { height: 100%; margin: 0 } .article { height: 1400px }</style>\
+         <body><div class=article>long</div></body>",
+        800,
+    );
+    assert!(p.height() >= 1400, "page height is {} but the content is 1400 tall", p.height());
+}
+
+#[test]
+fn overflow_hidden_clips_the_page_extent() {
+    let p = page(
+        "<style>body { margin: 0 } .box { height: 100px; overflow: hidden } .content { height: 900px }</style>\
+         <body><div class=box><div class=content>hidden</div></div></body>",
+        800,
+    );
+    assert_eq!(p.height(), 100, "overflow hidden clips its content out of the page extent");
+}
+
+#[test]
+fn hover_restyles_a_sibling_joined_by_a_combinator() {
+    // `.x:hover + .y` restyles an element outside the hovered one's subtree, so the restyle has
+    // to climb to the parent. Wikipedia ships exactly this shape for its radio controls.
+    let mut p = page(
+        "<style>.x:hover+.y{color:#f00}</style>         <body><div><input class=x id=i><span class=y id=t>label</span></div></body>",
+        400,
+    );
+    let input = p.dom().get_element_by_id("i").unwrap();
+    let text = p.dom().get_element_by_id("t").unwrap();
+    assert_eq!(p.style(text).color, 0xff00_0000, "plain before hover");
+    p.set_hover(Some(input));
+    p.refresh(&mut NoResources);
+    assert_eq!(p.style(text).color, 0xffff_0000, "the sibling follows the hover");
+    p.set_hover(None);
+    p.refresh(&mut NoResources);
+    assert_eq!(p.style(text).color, 0xff00_0000, "and back when the pointer leaves");
+}
+
+#[test]
+fn a_focus_rule_does_not_make_every_element_a_hover_restyle_candidate() {
+    // A bare :focus rule matches every element type, but hover changes cannot alter focus
+    // matches, so hovering plain content must not restyle anything.
+    let mut p = page("<style>:focus{outline:2px solid blue} a:hover{color:#f00}</style>                      <body><p id=t>plain text</p><a id=l href=x>link</a></body>", 400);
+    let text = p.dom().get_element_by_id("t").unwrap();
+    p.set_hover(Some(text));
+    assert!(!p.is_stale(), "plain content is no hover candidate even with a bare :focus rule");
+}

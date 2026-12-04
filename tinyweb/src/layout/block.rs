@@ -125,6 +125,10 @@ pub(super) struct Cx<'a, 'b> {
     pub order: u32,
     pub canvas_owner: Option<NodeId>,
     pub content_dy: i32,
+    /// Bottom of the lowest in-flow content seen this layout. The root/body may have an explicit
+    /// height (Wikipedia sets `html, body { height: 100% }`), but the page still scrolls over
+    /// everything its normal flow produced.
+    pub extent_bottom: i32,
 }
 
 const MAX_DEPTH: u32 = 400;
@@ -163,6 +167,7 @@ impl<'a, 'b> Cx<'a, 'b> {
             order: 0,
             canvas_owner: None,
             content_dy: 0,
+            extent_bottom: 0,
         }
     }
 
@@ -251,6 +256,7 @@ impl<'a, 'b> Cx<'a, 'b> {
         };
         let canvas_color = background.background;
         self.canvas_owner = Some(background_owner);
+        self.extent_bottom = 0;
         self.bfcs.push(Bfc::default());
         self.stacks.push(Stack::default());
         let root = self.tree.root;
@@ -260,7 +266,7 @@ impl<'a, 'b> Cx<'a, 'b> {
         self.block_child(root, 0, &mut y, width, &mut flow, false, Some(self.vh));
         y += flow.pending.total();
         let flow_bottom = self.bfcs[0].lowest().unwrap_or(0);
-        let mut height = y.max(flow_bottom);
+        let mut height = y.max(flow_bottom).max(self.extent_bottom);
         self.resolve_pending(0, Rect { x: 0, y: 0, w: self.vw, h: self.vh });
         let fixed_boxes: Vec<Pending> = mem::take(&mut self.pending_fixed);
         let mut fixed_boxes = fixed_boxes;
@@ -642,6 +648,9 @@ impl<'a, 'b> Cx<'a, 'b> {
             }
             inner_pending = inner.pending;
             content_h = cy - content_top;
+        }
+        if self.dry == 0 && !s.is_clipped() {
+            self.extent_bottom = self.extent_bottom.max(content_top + content_h);
         }
         let my_first = self.first_baseline;
         self.first_baseline = saved_first.or(my_first);
