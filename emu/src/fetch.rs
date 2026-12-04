@@ -24,6 +24,7 @@ extern "system" {
     fn WinHttpReceiveResponse(request: *mut c_void, reserved: *mut c_void) -> i32;
     fn WinHttpQueryHeaders(request: *mut c_void, level: u32, name: *const u16, buffer: *mut c_void, length: *mut u32, index: *mut u32) -> i32;
     fn WinHttpReadData(request: *mut c_void, buffer: *mut c_void, wanted: u32, read: *mut u32) -> i32;
+    fn WinHttpQueryDataAvailable(request: *mut c_void, available: *mut u32) -> i32;
     fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
 }
 
@@ -191,14 +192,22 @@ fn run(job: &Job, method: &str, url: &str, headers: &str, body: &[u8]) -> Option
             reply.status = status;
             reply.headers = lines.into_bytes();
         }
+        // Query-then-read: WinHttpReadData blocks until it can fill the whole requested amount,
+        // which would hide a streaming transfer until its end. QueryDataAvailable blocks until
+        // some data is present and says how much, so every chunk lands the moment it arrives
+        // without costing fast downloads anything.
         let mut received_len = 0usize;
-        let mut chunk = vec![0u8; 64 * 1024];
         loop {
             if job.cancel.load(Ordering::SeqCst) {
                 return None;
             }
+            let mut available = 0u32;
+            if WinHttpQueryDataAvailable(request.0, &mut available) == 0 || available == 0 {
+                break;
+            }
+            let mut chunk = vec![0u8; available as usize];
             let mut read = 0u32;
-            if WinHttpReadData(request.0, chunk.as_mut_ptr() as *mut c_void, chunk.len() as u32, &mut read) == 0 || read == 0 {
+            if WinHttpReadData(request.0, chunk.as_mut_ptr() as *mut c_void, available, &mut read) == 0 || read == 0 {
                 break;
             }
             job.result.lock().ok()?.body.extend_from_slice(&chunk[..read as usize]);
