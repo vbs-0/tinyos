@@ -7,12 +7,14 @@
 //! bar and listening for Escape, the Stop button and the close button (`pump`).
 
 mod js;
+mod pagecache;
 
 use std::arch::asm;
 use std::cell::{Cell, RefCell};
 use std::ffi::CString;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use pagecache::PageCache;
 use tinyweb::html::ParseOptions;
 use tinyweb::net::{Client, Exchange, NetError, Request, Stream, Transport, WireRequest, WireResponse};
 use tinyweb::{url, Action, Canvas, Images, Key, Page, Resources};
@@ -177,63 +179,133 @@ fn read_job(job: usize, kind: usize, length: usize) -> Vec<u8> {
 
 /// HTTP and HTTPS exchanges done by the host (the emulator) on a worker thread, polled from here so
 /// the window stays alive. See emu/src/fetch.rs.
+/// Starts one request on the host. Splitting start from finish lets the image loader start every
+/// request first and wait for the batch, instead of one network round trip per image.
+fn host_start(r: &WireRequest) -> Result<usize, NetError> {
+    if HOST_OFF.with(|h| h.get()) {
+        return Err(NetError::Connect);
+    }
+    let mut blob = Vec::with_capacity(r.url.len() + r.body.len() + 512);
+    blob.extend_from_slice(r.method.as_bytes());
+    blob.push(0);
+    blob.extend_from_slice(r.url.as_bytes());
+    blob.push(0);
+    for (i, (name, value)) in r.headers.iter().enumerate() {
+        if i > 0 {
+            blob.push(b'\n');
+        }
+        blob.extend_from_slice(name.as_bytes());
+        blob.extend_from_slice(b": ");
+        blob.extend_from_slice(value.replace(['\r', '\n'], " ").as_bytes());
+    }
+    blob.push(0);
+    blob.extend_from_slice(&(r.body.len() as u32).to_le_bytes());
+    blob.extend_from_slice(r.body);
+    let job = unsafe { syscall(530, blob.as_ptr() as usize, blob.len(), 0) };
+    if job == -38 {
+        HOST_OFF.with(|h| h.set(true));
+        return Err(NetError::Connect);
+    }
+    if job < 0 {
+        return Err(NetError::Connect);
+    }
+    Ok(job as usize)
+}
+
+fn host_poll(job: usize) -> i64 {
+    unsafe { syscall(531, job, 0, 0) as i64 }
+}
+
+fn host_result(job: usize, packed: i64) -> WireResponse {
+    let header_length = unsafe { syscall(534, job, 2, 0) }.max(0) as usize;
+    let header_text = read_job(job, 0, header_length);
+    let body = read_job(job, 1, (packed & 0xffff_ffff) as usize);
+    unsafe { syscall(533, job, 0, 0) };
+    let headers = String::from_utf8_lossy(&header_text)
+        .lines()
+        .filter_map(|line| line.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
+        .collect();
+    WireResponse { status: (packed >> 32) as u16, headers, body }
+}
+
 struct Host;
 
 impl Exchange for Host {
     fn exchange(&mut self, r: &WireRequest) -> Result<WireResponse, NetError> {
-        if HOST_OFF.with(|h| h.get()) {
-            return Err(NetError::Connect);
-        }
-        let mut blob = Vec::with_capacity(r.url.len() + r.body.len() + 512);
-        blob.extend_from_slice(r.method.as_bytes());
-        blob.push(0);
-        blob.extend_from_slice(r.url.as_bytes());
-        blob.push(0);
-        for (i, (name, value)) in r.headers.iter().enumerate() {
-            if i > 0 {
-                blob.push(b'\n');
-            }
-            blob.extend_from_slice(name.as_bytes());
-            blob.extend_from_slice(b": ");
-            blob.extend_from_slice(value.replace(['\r', '\n'], " ").as_bytes());
-        }
-        blob.push(0);
-        blob.extend_from_slice(&(r.body.len() as u32).to_le_bytes());
-        blob.extend_from_slice(r.body);
-        let job = unsafe { syscall(530, blob.as_ptr() as usize, blob.len(), 0) };
-        if job == -38 {
-            HOST_OFF.with(|h| h.set(true));
-            return Err(NetError::Connect);
-        }
-        if job < 0 {
-            return Err(NetError::Connect);
-        }
-        let job = job as usize;
+        let job = host_start(r)?;
         set_status(&format!("Loading {}", host_of(r.url)));
         let started = Instant::now();
-        let packed = loop {
-            let got = unsafe { syscall(531, job, 0, 0) };
+        loop {
+            let got = host_poll(job);
             if got != -11 {
-                break got;
+                if got < 0 {
+                    unsafe { syscall(533, job, 0, 0) };
+                    return Err(NetError::Io);
+                }
+                return Ok(host_result(job, got));
             }
             if started.elapsed() > Duration::from_secs(120) || !pump(Some(job)) {
                 unsafe { syscall(533, job, 0, 0) };
                 return Err(NetError::Io);
             }
-        };
-        if packed < 0 {
-            unsafe { syscall(533, job, 0, 0) };
-            return Err(NetError::Io);
         }
-        let status = (packed >> 32) as u16;
-        let length = (packed & 0xffff_ffff) as usize;
-        let header_length = unsafe { syscall(534, job, 2, 0) }.max(0) as usize;
-        let header_text = read_job(job, 0, header_length);
-        let body = read_job(job, 1, length);
-        unsafe { syscall(533, job, 0, 0) };
-        let headers = String::from_utf8_lossy(&header_text).lines().filter_map(|line| line.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))).collect();
-        Ok(WireResponse { status, headers, body })
     }
+}
+
+/// Starts every URL at once, then waits for the batch. The old code waited for each image before
+/// starting the next, so 23 images cost 23 serial network round trips (3.1 s on the test page).
+fn fetch_all(urls: &[String]) -> Vec<Option<(u16, Vec<u8>)>> {
+    if urls.is_empty() {
+        return Vec::new();
+    }
+    if HOST_OFF.with(|h| h.get()) {
+        return urls.iter().map(|url| Net::image_bytes(url).map(|body| (200, body))).collect();
+    }
+    let mut jobs: Vec<Option<usize>> = Vec::new();
+    for url in urls {
+        let req = Request {
+            method: "GET".to_string(),
+            url: url.clone(),
+            headers: vec![("X-TinyWeb-Follow".to_string(), "1".to_string())],
+            body: Vec::new(),
+        };
+        let (method, target, headers, body) = CLIENT.with(|c| {
+            let mut client = c.borrow_mut();
+            let headers = client.prepare_headers(&req, now());
+            (req.method.clone(), req.url.clone(), headers, req.body.clone())
+        });
+        jobs.push(host_start(&WireRequest { method: &method, url: &target, headers: &headers, body: &body }).ok());
+    }
+    let started = Instant::now();
+    let mut done: Vec<Option<(u16, Vec<u8>)>> = vec![None; urls.len()];
+    loop {
+        let mut pending = 0usize;
+        for (i, job) in jobs.iter_mut().enumerate() {
+            let Some(handle) = *job else { continue };
+            let got = host_poll(handle);
+            if got == -11 {
+                pending += 1;
+                continue;
+            }
+            *job = None;
+            if got > 0 {
+                done[i] = Some(((got >> 32) as u16, read_job(handle, 1, (got & 0xffff_ffff) as usize)));
+            }
+            unsafe { syscall(533, handle, 0, 0) };
+        }
+        if pending == 0 {
+            break;
+        }
+        set_status(&format!("Images {}/{}", urls.len() - pending, urls.len()));
+        let active = jobs.iter().flatten().copied().next();
+        if started.elapsed() > Duration::from_secs(120) || !pump(active) {
+            for job in jobs.iter_mut().flatten() {
+                unsafe { syscall(533, *job, 0, 0) };
+            }
+            break;
+        }
+    }
+    done
 }
 
 struct TcpConn(std::net::TcpStream);
@@ -367,20 +439,34 @@ impl Net {
         (status == 200 && body.len() <= MAX_IMAGE_BYTES).then_some(body)
     }
 
-    /// Loads the images the page's boxes ask for; returns how many were new.
+    /// Fetches the page's images. Requests all start first, then results are collected, so a
+    /// page with N images does not pay N serial network round trips.
     fn load_images(&mut self, page: &Page) -> usize {
+        let mut wanted = page.image_sources();
+        wanted.retain(|src| !self.images.has(src));
+        if wanted.is_empty() {
+            return 0;
+        }
         let before = self.images.len();
-        let mut pixels: i64 = 0;
-        let sources: Vec<String> = page.image_sources().into_iter().take(MAX_IMAGES).collect();
-        for (n, src) in sources.iter().enumerate() {
-            if pixels >= MAX_IMAGE_PIXELS || ABORT.with(|a| a.get()) {
-                break;
-            }
-            set_status(&format!("Images {}/{}", n + 1, sources.len()));
-            let address = url::resolve(&self.base, src);
-            self.images.load(src, || Net::image_bytes(&address));
-            if let Some((w, h)) = self.images.image_size(src) {
-                pixels += w as i64 * h as i64;
+        let mut budget: i64 = MAX_IMAGE_PIXELS - self.images.decoded_pixels() as i64;
+        let sources: Vec<(String, String)> = wanted
+            .into_iter()
+            .take(MAX_IMAGES)
+            .map(|src| (src.clone(), url::resolve(&self.base, &src)))
+            .collect();
+        let responses = fetch_all(&sources.iter().map(|(_, url)| url.clone()).collect::<Vec<_>>());
+        for ((src, _), response) in sources.into_iter().zip(responses) {
+            match response {
+                Some((200, body)) if body.len() <= MAX_IMAGE_BYTES => {
+                    self.images.add(&src, &body);
+                    if let Some((w, h)) = self.images.image_size(&src) {
+                        budget -= w as i64 * h as i64;
+                        if budget < 0 {
+                            break;
+                        }
+                    }
+                }
+                _ => self.images.load(&src, || None),
             }
         }
         self.images.len() - before
@@ -420,6 +506,9 @@ struct Browser {
     history: Vec<String>,
     forward: Vec<String>,
     loading: bool,
+    /// Pages kept for Back/Forward: restoring one is a few copies instead of a network round
+    /// trip, and a site's loader script does not run again.
+    pages: PageCache,
     /// When page timers next need running. Evaluated JS costs real time, so the loop does not
     /// touch the engine until this falls due (a pointer moving over the page used to run every
     /// timer check, and with it a script evaluation, on each motion event).
@@ -546,6 +635,36 @@ impl Browser {
         self.apply_js();
     }
 
+    fn cache_current(&mut self, html: &str) {
+        if self.address.starts_with("about:") || self.address.starts_with("file:") {
+            return;
+        }
+        self.pages.insert(pagecache::Snapshot { address: self.address.clone(), html: html.to_string(), images: self.net.images.snapshot(), scroll: self.scroll });
+    }
+
+    fn restore(&mut self, snapshot: pagecache::Snapshot, canvas: &mut Canvas, window: bool) {
+        let mut fonts = self.page.take_fonts();
+        self.net = Net { base: snapshot.address.clone(), images: Images::new() };
+        self.net.images.restore(&snapshot.images);
+        self.page = Page::parse_with(&snapshot.address, &snapshot.html, ParseOptions { scripting: true }, &mut self.net);
+        if fonts.has_fonts() {
+            self.page.install_fonts(std::mem::take(&mut fonts));
+        } else {
+            install_fonts(&mut self.page);
+        }
+        self.page.set_viewport_height(self.viewport());
+        self.page.layout(W as i32 - SCROLLBAR, &mut self.net);
+        self.address = snapshot.address.clone();
+        self.input = self.address.clone();
+        self.editing = false;
+        self.scroll = snapshot.scroll.min(self.max_scroll());
+        self.js = None;
+        self.js_due = None;
+        set_status("");
+        self.present(canvas, window);
+        println!("tinyweb: restored {} from the page cache", snapshot.address);
+    }
+
     fn open(&mut self, target: &str, record: bool, canvas: &mut Canvas, window: bool) {
         self.navigate(target, "GET", None, record, canvas, window);
     }
@@ -587,11 +706,14 @@ impl Browser {
             self.present(canvas, window);
             return;
         };
-        if record && !self.address.is_empty() {
-            self.history.push(self.address.clone());
+        if record {
+            if !self.address.is_empty() && self.address != address && self.history.last() != Some(&self.address) {
+                self.history.push(self.address.clone());
+            }
             self.forward.clear();
         }
         self.load_page(&address, &html, canvas, window);
+        self.cache_current(&html);
         self.loading = false;
         set_status("");
         self.present(canvas, window);
@@ -600,9 +722,15 @@ impl Browser {
     fn back(&mut self, canvas: &mut Canvas, window: bool) {
         if let Some(previous) = self.history.pop() {
             let current = self.address.clone();
-            self.open(&previous, false, canvas, window);
+            if let Some(snapshot) = self.pages.take(&previous) {
+                self.restore(snapshot, canvas, window);
+            } else {
+                self.open(&previous, false, canvas, window);
+            }
             if !ABORT.with(|a| a.get()) && self.address == previous {
-                self.forward.push(current);
+                if self.forward.last() != Some(&current) {
+                    self.forward.push(current);
+                }
             } else {
                 self.history.push(previous);
             }
@@ -612,7 +740,11 @@ impl Browser {
     fn forward(&mut self, canvas: &mut Canvas, window: bool) {
         if let Some(next) = self.forward.pop() {
             let current = self.address.clone();
-            self.open(&next, false, canvas, window);
+            if let Some(snapshot) = self.pages.take(&next) {
+                self.restore(snapshot, canvas, window);
+            } else {
+                self.open(&next, false, canvas, window);
+            }
             if !ABORT.with(|a| a.get()) {
                 self.history.push(current);
             } else {
@@ -622,6 +754,7 @@ impl Browser {
     }
 
     fn reload(&mut self, canvas: &mut Canvas, window: bool) {
+        self.pages.clear();
         let address = self.address.clone();
         self.open(&address, false, canvas, window);
     }
@@ -880,7 +1013,7 @@ fn main() {
     install_fonts(&mut page);
     page.set_viewport_height(H as i32 - TOP);
     page.layout(W as i32 - SCROLLBAR, &mut net);
-    let mut browser = Browser { address: "about:start".to_string(), input: String::new(), editing: false, page, net, js: None, scroll: 0, history: Vec::new(), forward: Vec::new(), loading: false, js_due: None };
+    let mut browser = Browser { address: "about:start".to_string(), input: String::new(), editing: false, page, net, js: None, scroll: 0, history: Vec::new(), forward: Vec::new(), loading: false, pages: PageCache::new(), js_due: None };
     if let Some(target) = std::env::args().nth(1) {
         browser.open(&target, false, &mut canvas, true);
     }

@@ -396,7 +396,7 @@ impl Client {
         Err(NetError::TooManyRedirects)
     }
 
-    fn decode_body(&self, encoding: Option<&str>, body: Vec<u8>) -> Result<Vec<u8>, NetError> {
+    pub fn decode_body(&self, encoding: Option<&str>, body: Vec<u8>) -> Result<Vec<u8>, NetError> {
         match encoding.map(str::to_ascii_lowercase).as_deref() {
             Some("gzip") | Some("x-gzip") => gunzip(&body, self.max_body),
             Some("deflate") => inflate(&body, self.max_body),
@@ -409,6 +409,20 @@ impl Client {
         if scheme != "http" && scheme != "https" {
             return Err(NetError::Protocol("unsupported scheme"));
         }
+        let headers = self.prepare_headers(req, now);
+        let raw = exchange.exchange(&WireRequest { method: &req.method, url: &req.url, headers: &headers, body: &req.body })?;
+        self.absorb_cookies(&req.url, &raw.headers, now);
+        if raw.body.len() > self.max_body {
+            return Err(NetError::TooLarge);
+        }
+        let encoding = raw.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-encoding")).map(|(_, v)| v.clone());
+        let body = self.decode_body(encoding.as_deref(), raw.body)?;
+        Ok(Response { status: raw.status, headers: raw.headers, body, url: req.url.clone() })
+    }
+
+    /// The headers a request would send, including cookies. Public so an embedder can start
+    /// several requests at once (images) without duplicating the policy here.
+    pub fn prepare_headers(&mut self, req: &Request, now: i64) -> Vec<(String, String)> {
         let mut headers: Vec<(String, String)> = alloc::vec![
             ("User-Agent".to_string(), self.user_agent.clone()),
             ("Accept".to_string(), "*/*".to_string()),
@@ -427,18 +441,16 @@ impl Client {
                 None => headers.push((k.clone(), v.clone())),
             }
         }
-        let raw = exchange.exchange(&WireRequest { method: &req.method, url: &req.url, headers: &headers, body: &req.body })?;
-        for (k, v) in &raw.headers {
+        headers
+    }
+
+    /// Stores every `Set-Cookie` in a response.
+    pub fn absorb_cookies(&mut self, url: &str, headers: &[(String, String)], now: i64) {
+        for (k, v) in headers {
             if k.eq_ignore_ascii_case("set-cookie") {
-                self.jar.store(&req.url, v, now);
+                self.jar.store(url, v, now);
             }
         }
-        if raw.body.len() > self.max_body {
-            return Err(NetError::TooLarge);
-        }
-        let encoding = raw.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-encoding")).map(|(_, v)| v.clone());
-        let body = self.decode_body(encoding.as_deref(), raw.body)?;
-        Ok(Response { status: raw.status, headers: raw.headers, body, url: req.url.clone() })
     }
 
     fn once(&mut self, transport: &mut dyn Transport, req: &Request, now: i64) -> Result<Response, NetError> {

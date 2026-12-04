@@ -30,6 +30,7 @@ extern "system" {
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) tinyweb/0.2 TinyOS";
 const FLAG_SECURE: u32 = 0x0080_0000;
 const OPTION_DISABLE_FEATURE: u32 = 63;
+const DISABLE_COOKIES: u32 = 0x1;
 const DISABLE_COOKIES_AND_REDIRECTS: u32 = 0x1 | 0x2;
 const ADD_OR_REPLACE: u32 = 0x2000_0000 | 0x8000_0000;
 const QUERY_STATUS_CODE_NUMBER: u32 = 19 | 0x2000_0000;
@@ -139,11 +140,21 @@ fn run(job: &Job, method: &str, url: &str, headers: &str, body: &[u8]) -> Option
         if request.0.is_null() {
             return None;
         }
-        let features = DISABLE_COOKIES_AND_REDIRECTS;
+        // The page loader leaves redirects to the guest, because its address bar and history
+        // must follow every hop. Image requests send an internal header to let the host follow
+        // them: a signed CDN redirect is not a navigation.
+        let follow = headers.lines().any(|line| line.trim().eq_ignore_ascii_case("x-tinyweb-follow: 1"));
+        let features = if follow { DISABLE_COOKIES } else { DISABLE_COOKIES_AND_REDIRECTS };
         WinHttpSetOption(request.0, OPTION_DISABLE_FEATURE, &features as *const u32 as *const c_void, 4);
-        let mut lines = headers.replace("\r\n", "\n").replace('\n', "\r\n");
+        let mut lines = headers
+            .lines()
+            .filter(|line| !line.trim().to_ascii_lowercase().starts_with("x-tinyweb-follow:"))
+            .collect::<Vec<_>>()
+            .join("
+");
         if !lines.is_empty() {
-            lines.push_str("\r\n");
+            lines.push_str("
+");
             WinHttpAddRequestHeaders(request.0, wide(&lines).as_ptr(), u32::MAX, ADD_OR_REPLACE);
         }
         let optional = if body.is_empty() { std::ptr::null() } else { body.as_ptr() as *const c_void };

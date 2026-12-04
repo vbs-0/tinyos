@@ -32,13 +32,21 @@ repository index, extracts it, and the shell then runs its binaries as ordinary 
 ## tinyweb: our own browser engine
 
 Run `tinyweb https://news.ycombinator.com/` in Terminal. It opens a window drawn by **tinyweb**, an
-HTML and CSS engine written from scratch in safe Rust (`tinyweb/`), not a port. Plain http goes
-through its own HTTP/1.1 client (keep-alive, chunked, gzip and deflate, redirects, cookies, form POST);
-HTTPS goes through the kernel and the emulator's TLS offload (GET only). It applies external
-stylesheets, lays out blocks, inline text with baselines, floats, `position`, flexbox, grid, tables
-(`rowspan`, `colspan`), lists and form controls, paints gradients, rounded corners, shadows and
-background images, and handles the address bar (Ctrl+L), the wheel, Space and `b` to page, links,
-text fields, checkboxes, selects, form submission and Backspace for Back.
+HTML and CSS engine written from scratch in safe Rust (`tinyweb/`), not a port. HTTP and HTTPS both
+go through its own client: keep-alive, chunked bodies, gzip and deflate, redirects, cookies, form
+POST. The emulator runs the actual transfers on a worker thread (TLS included), so loading never
+freezes the window and the guest follows every redirect and keeps the cookie jar. It applies
+external stylesheets, lays out blocks, inline text with baselines, floats, `position`, flexbox, grid,
+tables (`rowspan`, `colspan`), lists and form controls, paints gradients, rounded corners, shadows
+and background images, and handles the address bar (Ctrl+L), the wheel, Space and `b` to page,
+links, text fields, checkboxes, selects, form submission and Backspace for Back.
+
+Images and pages are cached the way real engines do it. All image requests start first and are
+collected as a batch, instead of one network round trip per image: on the Wikipedia Rust article
+the image phase dropped from 3.1 s to 360 ms (23 images, measured in the guest). Back/Forward keeps
+the last eight pages with their HTML and image bytes, so going back does not re-download the page or
+re-run its loader scripts. Pointer movement restyles only the part of the document that can match
+the hovered element; it used to restyle every node.
 
 ![Hacker News in tinyweb](docs/evidence/tinyweb-hn.png)
 

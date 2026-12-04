@@ -35,7 +35,8 @@ pixels); every method is optional.
 - **Images**: PNG (all colour types and bit depths, interlaced or not, `tRNS` transparency), GIF
   (interlaced, transparent) and JPEG (baseline, progressive, grayscale, CMYK) decode to pixels in
   the crate. `tinyweb::Images` is a ready-made cache an embedder feeds bytes into; `data:` URLs
-  decode inline.
+  decode inline. It also keeps the encoded bytes (`snapshot`/`restore`) so an embedder's page cache
+  can put a document back without the network.
 - **URLs**: resolving relative references the way a browser does.
 
 Real pages render: Hacker News (tables, external CSS) looks like Hacker News.

@@ -56,7 +56,10 @@ layout-owned text arena. The next DOM scaling cliff is style resolution, not tex
 
 ## 3. CSS parser and style resolution
 
-**Now (done):** a rule index (id, class and tag buckets) keeps matching near O(nodes); computed
+**Now (done):** a rule index (id, class and tag buckets) keeps matching near O(nodes), and hover
+restyle is scoped: the index records which compounds read hover/active/focus, so pointer movement
+only recomputes the ancestors that can match plus the highest matching subtree instead of every
+node (15 ms -> 0.09 ms on a 1200-row test page). Computed
 styles are `Rc`-shared (a node with no matching rule reuses its parent's inherited style); custom
 properties with `var()`, `calc()`/`min()`/`max()`/`clamp()`, `:not`, `:is`/`:where`, `:nth-*`,
 `:checked`/`:disabled`, `:hover`/`:focus` (restyled only when the sheets use them), `::before` and

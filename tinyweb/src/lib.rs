@@ -70,13 +70,16 @@ impl Resources for NoResources {}
 /// stylesheets wrap this and delegate the image methods to it.
 pub struct Images {
     map: alloc::collections::BTreeMap<String, Option<decode::Raster>>,
+    /// The encoded bytes each `src` was decoded from, so a page cache can keep a document and
+    /// its resources without asking the network again.
+    raw: alloc::collections::BTreeMap<String, Vec<u8>>,
     hits: core::cell::Cell<u32>,
     lookups: core::cell::Cell<u32>,
 }
 
 impl Images {
     pub fn new() -> Images {
-        Images { map: alloc::collections::BTreeMap::new(), hits: core::cell::Cell::new(0), lookups: core::cell::Cell::new(0) }
+        Images { map: alloc::collections::BTreeMap::new(), raw: alloc::collections::BTreeMap::new(), hits: core::cell::Cell::new(0), lookups: core::cell::Cell::new(0) }
     }
 
     /// Decodes `bytes` and stores the image under `src`; a `data:` URL is decoded from itself.
@@ -85,6 +88,7 @@ impl Images {
         if self.map.contains_key(src) {
             return;
         }
+        self.raw.insert(src.to_string(), bytes.to_vec());
         self.map.insert(src.to_string(), decode::decode(bytes));
     }
 
@@ -105,6 +109,32 @@ impl Images {
 
     pub fn len(&self) -> usize {
         self.map.values().filter(|r| r.is_some()).count()
+    }
+
+    /// Whether `src` was already requested (including a failed lookup).
+    pub fn has(&self, src: &str) -> bool {
+        self.map.contains_key(src)
+    }
+
+    /// The source strings already looked up, including failed ones.
+    pub fn sources(&self) -> Vec<String> {
+        self.map.keys().cloned().collect()
+    }
+
+    /// Encoded bytes for every image, so a page cache can restore without the network.
+    pub fn snapshot(&self) -> Vec<(String, Vec<u8>)> {
+        self.raw.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    pub fn restore(&mut self, entries: &[(String, Vec<u8>)]) {
+        for (src, bytes) in entries {
+            self.add(src, bytes);
+        }
+    }
+
+    /// Total decoded pixels (for embedder budget decisions).
+    pub fn decoded_pixels(&self) -> usize {
+        self.map.values().flatten().map(|r| r.width as usize * r.height as usize).sum()
     }
 }
 
@@ -156,6 +186,7 @@ impl governor::Cache for Images {
                 break;
             }
             self.map.remove(&src);
+            self.raw.remove(&src);
             total -= size;
         }
     }

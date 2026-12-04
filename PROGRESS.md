@@ -41,6 +41,11 @@ including every failure and its fix, lives in `docs/case-study.md`.
   emulator (syscalls 530-534) while keeping its window alive. A progress bar, spinner and byte
   counter animate in the toolbar, Escape/Stop cancels, and the guest HTTP client handles redirects,
   cookies, gzip/deflate and every method. Long URLs (2048 bytes) no longer truncate.
+- **Parallel resources and a page cache**: image requests start as one batch and are collected
+  together rather than one round trip each. On Wikipedia's Rust article in the guest this cut the
+  image phase from 3.1 s to 360 ms (23 images) and the whole load from about 3.8 s to 1.45 s.
+  Back/Forward stores the last eight pages with their HTML and encoded image bytes, so Back does
+  not re-download or re-run loader scripts. The cache is bounded at 48 MiB and reload clears it.
 - **Honest process stats**: `kernel/src/proc.rs` samples the 100 Hz timer's interrupted ring, so
   `ps`, Monitor and Tasks show measured per-process CPU and resident pages instead of the old
   hardcoded rows. Total RAM comes from the UEFI map (767 MiB on the default VM), and idle time is
