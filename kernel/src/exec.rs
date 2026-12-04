@@ -24,6 +24,10 @@ const MMAP_BASE: u64 = 0x42_0000_0000;
 const STACK_TOP: u64 = 0x43_0000_0000;
 const INTERP_BASE: u64 = 0x45_0000_0000;
 const STACK_PAGES: u64 = 2048;
+// mmap grows upward and the user stack occupies the top of the same gigabyte. Without a
+// ceiling the bump pointer eventually overlaps the live stack; a later munmap of that
+// allocation then unmaps stack pages and the next push faults. Keep a guard gap as well.
+const MMAP_LIMIT: u64 = STACK_TOP - STACK_PAGES * 4096 - 64 * 4096;
 
 static mut ACTIVE: bool = false;
 static mut LOAD_PAGES: u64 = 0;
@@ -348,10 +352,15 @@ pub unsafe fn sys_mmap(address: u64, length: u64, prot: u64, flags: u64, fd: u64
         return -22;
     }
     let size = (length + 0xFFF) & !0xFFF;
-    let base = if flags & 0x10 != 0 && address >= MMAP_BASE && address < STACK_TOP {
+    let base = if flags & 0x10 != 0 && address >= MMAP_BASE && address < MMAP_LIMIT && address + size <= MMAP_LIMIT {
         address & !0xFFF
+    } else if flags & 0x10 != 0 {
+        return -12;
     } else {
         let base = MMAP_NEXT;
+        if base + size > MMAP_LIMIT {
+            return -12;
+        }
         MMAP_NEXT += size;
         base
     };
@@ -414,7 +423,7 @@ pub unsafe fn sys_mremap(old_address: u64, old_size: u64, new_size: u64, flags: 
         }
         page += 1;
     }
-    if free_after && old_address >= MMAP_BASE && old_address + new_pages * 4096 <= STACK_TOP {
+    if free_after && old_address >= MMAP_BASE && old_address + new_pages * 4096 <= MMAP_LIMIT {
         if !map_range(old_address + old_pages * 4096, (new_pages - old_pages) * 4096, true, false) {
             return -12;
         }
@@ -425,11 +434,14 @@ pub unsafe fn sys_mremap(old_address: u64, old_size: u64, new_size: u64, flags: 
         MMAP_NEXT = MMAP_NEXT.max(old_address + new_pages * 4096);
         return old_address as i64;
     }
-    if flags & 1 == 0 || old_address < MMAP_BASE || old_address >= STACK_TOP {
+    if flags & 1 == 0 || old_address < MMAP_BASE || old_address >= MMAP_LIMIT {
         return -12;
     }
     let size = new_pages * 4096;
     let base = MMAP_NEXT;
+    if base + size > MMAP_LIMIT {
+        return -12;
+    }
     MMAP_NEXT += size;
     if !map_range(base, size, true, false) {
         return -12;
@@ -441,7 +453,7 @@ pub unsafe fn sys_mremap(old_address: u64, old_size: u64, new_size: u64, flags: 
 }
 
 pub unsafe fn sys_munmap(address: u64, length: u64) -> i64 {
-    if address >= MMAP_BASE && address < STACK_TOP && address & 0xFFF == 0 {
+    if address >= MMAP_BASE && address + length <= MMAP_LIMIT && address & 0xFFF == 0 {
         let pages = (length + 0xFFF) / 4096;
         let mut present = 0u64;
         let mut page = 0;
