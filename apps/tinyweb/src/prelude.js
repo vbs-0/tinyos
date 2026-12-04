@@ -373,7 +373,7 @@ let timerId = 1; const timers = [];
 const addTimer = (fn, ms, args, every) => { const id = timerId++; timers.push({ id, due: __now() + Math.max(0, +ms || 0), fn, args, every }); return id; };
 g.setTimeout = (fn, ms, ...a) => addTimer(fn, ms, a, -1); g.setInterval = (fn, ms, ...a) => addTimer(fn, Math.max(4, +ms || 0), a, Math.max(4, +ms || 0));
 g.clearTimeout = g.clearInterval = id => { const i = timers.findIndex(t => t.id === id); if (i >= 0) timers.splice(i, 1); };
-g.requestAnimationFrame = fn => addTimer(() => fn(__now()), 16, [], -1); g.cancelAnimationFrame = g.clearTimeout; g.queueMicrotask = fn => Promise.resolve().then(fn);
+g.requestAnimationFrame = fn => addTimer(() => fn(__now()), 16, [], -1); g.cancelAnimationFrame = g.clearTimeout; const NativePromise = Promise; g.queueMicrotask = fn => NativePromise.resolve().then(fn);
 g.__tick = function () {
   let ran = 0;
   for (;;) {
