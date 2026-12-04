@@ -497,12 +497,20 @@ fn escape(text: &str) -> String {
 
 struct Browser {
     address: String,
+    /// The source the current page was built from, kept so the page can be snapshotted into the
+    /// back-forward cache at the moment it is left, with its final scroll position.
+    html: String,
     input: String,
     editing: bool,
     page: Page,
     net: Net,
     js: Option<js::Js>,
     scroll: i32,
+    /// Whether the user has clicked or typed on this page. Chrome's history-manipulation
+    /// intervention is the model here: a page the user never interacted with does not earn a
+    /// history entry when its own scripts navigate away, because going Back to it would only
+    /// throw the user forward again.
+    interacted: bool,
     history: Vec<String>,
     forward: Vec<String>,
     loading: bool,
@@ -617,8 +625,10 @@ impl Browser {
         self.page.set_viewport_height(H as i32 - TOP);
         self.page.layout(W as i32 - SCROLLBAR, &mut self.net);
         self.address = address.to_string();
+        self.html = html.to_string();
         self.input = self.address.clone();
         self.editing = false;
+        self.interacted = false;
         self.scroll = 0;
         set_status("Scripts");
         self.present(canvas, window);
@@ -635,11 +645,14 @@ impl Browser {
         self.apply_js();
     }
 
-    fn cache_current(&mut self, html: &str) {
-        if self.address.starts_with("about:") || self.address.starts_with("file:") {
+    /// Snapshots the page being left into the back-forward cache. Done at departure rather than
+    /// on arrival so the snapshot carries the scroll position the user actually left it at, and
+    /// so a page restored earlier is cached again when it is left again.
+    fn cache_departing(&mut self) {
+        if self.address.starts_with("about:") || self.address.starts_with("file:") || self.html.is_empty() {
             return;
         }
-        self.pages.insert(pagecache::Snapshot { address: self.address.clone(), html: html.to_string(), images: self.net.images.snapshot(), scroll: self.scroll });
+        self.pages.insert(pagecache::Snapshot { address: self.address.clone(), html: self.html.clone(), images: self.net.images.snapshot(), scroll: self.scroll });
     }
 
     fn restore(&mut self, snapshot: pagecache::Snapshot, canvas: &mut Canvas, window: bool) {
@@ -655,8 +668,10 @@ impl Browser {
         self.page.set_viewport_height(self.viewport());
         self.page.layout(W as i32 - SCROLLBAR, &mut self.net);
         self.address = snapshot.address.clone();
+        self.html = snapshot.html.clone();
         self.input = self.address.clone();
         self.editing = false;
+        self.interacted = false;
         self.scroll = snapshot.scroll.min(self.max_scroll());
         self.js = None;
         self.js_due = None;
@@ -665,11 +680,11 @@ impl Browser {
         println!("tinyweb: restored {} from the page cache", snapshot.address);
     }
 
-    fn open(&mut self, target: &str, record: bool, canvas: &mut Canvas, window: bool) {
-        self.navigate(target, "GET", None, record, canvas, window);
+    fn open(&mut self, target: &str, record: bool, gesture: bool, canvas: &mut Canvas, window: bool) {
+        self.navigate(target, "GET", None, record, gesture, canvas, window);
     }
 
-    fn navigate(&mut self, target: &str, method: &str, body: Option<Vec<u8>>, record: bool, canvas: &mut Canvas, window: bool) {
+    fn navigate(&mut self, target: &str, method: &str, body: Option<Vec<u8>>, record: bool, gesture: bool, canvas: &mut Canvas, window: bool) {
         ABORT.with(|a| a.set(false));
         self.loading = true;
         let mut address = if target.contains("://") || target.starts_with("about:") { target.to_string() } else if target.starts_with('/') { format!("file://{target}") } else { format!("http://{target}") };
@@ -707,13 +722,18 @@ impl Browser {
             return;
         };
         if record {
-            if !self.address.is_empty() && self.address != address && self.history.last() != Some(&self.address) {
+            // A navigation the user did not ask for — a timer or loader script — only earns the
+            // page being left a history entry if the user interacted with that page. Otherwise
+            // Back would land on a redirector that throws the user forward again, which is the
+            // loop Chrome's history-manipulation intervention exists to break.
+            let voluntary = gesture || self.interacted;
+            if voluntary && !self.address.is_empty() && self.address != address && self.history.last() != Some(&self.address) {
                 self.history.push(self.address.clone());
             }
             self.forward.clear();
         }
+        self.cache_departing();
         self.load_page(&address, &html, canvas, window);
-        self.cache_current(&html);
         self.loading = false;
         set_status("");
         self.present(canvas, window);
@@ -722,17 +742,21 @@ impl Browser {
     fn back(&mut self, canvas: &mut Canvas, window: bool) {
         if let Some(previous) = self.history.pop() {
             let current = self.address.clone();
+            self.cache_departing();
             if let Some(snapshot) = self.pages.take(&previous) {
                 self.restore(snapshot, canvas, window);
             } else {
-                self.open(&previous, false, canvas, window);
+                self.open(&previous, false, false, canvas, window);
             }
-            if !ABORT.with(|a| a.get()) && self.address == previous {
+            if ABORT.with(|a| a.get()) {
+                self.history.push(previous);
+            } else {
+                // A reloaded page that now redirects somewhere else is a stale entry: dropping it
+                // is what lets pressing Back again escape the loop instead of reloading the same
+                // redirect forever.
                 if self.forward.last() != Some(&current) {
                     self.forward.push(current);
                 }
-            } else {
-                self.history.push(previous);
             }
         }
     }
@@ -740,13 +764,16 @@ impl Browser {
     fn forward(&mut self, canvas: &mut Canvas, window: bool) {
         if let Some(next) = self.forward.pop() {
             let current = self.address.clone();
+            self.cache_departing();
             if let Some(snapshot) = self.pages.take(&next) {
                 self.restore(snapshot, canvas, window);
             } else {
-                self.open(&next, false, canvas, window);
+                self.open(&next, false, false, canvas, window);
             }
             if !ABORT.with(|a| a.get()) {
-                self.history.push(current);
+                if self.history.last() != Some(&current) {
+                    self.history.push(current);
+                }
             } else {
                 self.forward.push(next);
             }
@@ -756,7 +783,7 @@ impl Browser {
     fn reload(&mut self, canvas: &mut Canvas, window: bool) {
         self.pages.clear();
         let address = self.address.clone();
-        self.open(&address, false, canvas, window);
+        self.open(&address, false, false, canvas, window);
     }
 
     /// Carries out what scripts asked for: navigation, scrolling, focus.
@@ -790,7 +817,7 @@ impl Browser {
     fn service(&mut self, canvas: &mut Canvas) -> bool {
         let mut changed = self.apply_js();
         if let Some(nav) = self.pending_navigation() {
-            self.navigate(&nav.url, &nav.method, nav.body, true, canvas, true);
+            self.navigate(&nav.url, &nav.method, nav.body, true, false, canvas, true);
             return true;
         }
         if self.page.is_stale() {
@@ -834,10 +861,11 @@ impl Browser {
             return;
         }
         let s = self.page.submission(form, submitter);
-        self.navigate(&s.url, &s.method, s.body, true, canvas, window);
+        self.navigate(&s.url, &s.method, s.body, true, true, canvas, window);
     }
 
     fn click(&mut self, x: i32, y: i32, canvas: &mut Canvas, window: bool) {
+        self.interacted = true;
         let Some(node) = self.page.hit_test(x, y, self.scroll) else {
             self.page.set_focus(None);
             return;
@@ -850,7 +878,7 @@ impl Browser {
             proceed = self.dispatch(node, "click", &init);
             self.apply_js();
             if let Some(nav) = self.pending_navigation() {
-                self.navigate(&nav.url, &nav.method, nav.body, true, canvas, window);
+                self.navigate(&nav.url, &nav.method, nav.body, true, true, canvas, window);
                 return;
             }
         }
@@ -868,7 +896,7 @@ impl Browser {
                 } else {
                     let resolved = url::resolve(&self.address, &href);
                     if resolved.starts_with("http") || resolved.starts_with("file") {
-                        self.open(&resolved, true, canvas, window);
+                        self.open(&resolved, true, true, canvas, window);
                     }
                 }
             }
@@ -887,6 +915,7 @@ impl Browser {
     }
 
     fn key(&mut self, key: u8, canvas: &mut Canvas, window: bool) {
+        self.interacted = true;
         let focus = self.page.interaction().focus;
         let (name, code) = key_name(key);
         let text = if (32..127).contains(&key) { (key as char).to_string() } else { name.to_string() };
@@ -900,7 +929,7 @@ impl Browser {
             _ => true,
         };
         if let Some(nav) = self.pending_navigation() {
-            self.navigate(&nav.url, &nav.method, nav.body, true, canvas, window);
+            self.navigate(&nav.url, &nav.method, nav.body, true, true, canvas, window);
             return;
         }
         if !allowed {
@@ -1013,9 +1042,9 @@ fn main() {
     install_fonts(&mut page);
     page.set_viewport_height(H as i32 - TOP);
     page.layout(W as i32 - SCROLLBAR, &mut net);
-    let mut browser = Browser { address: "about:start".to_string(), input: String::new(), editing: false, page, net, js: None, scroll: 0, history: Vec::new(), forward: Vec::new(), loading: false, pages: PageCache::new(), js_due: None };
+    let mut browser = Browser { address: "about:start".to_string(), html: String::new(), input: String::new(), editing: false, page, net, js: None, scroll: 0, interacted: false, history: Vec::new(), forward: Vec::new(), loading: false, pages: PageCache::new(), js_due: None };
     if let Some(target) = std::env::args().nth(1) {
-        browser.open(&target, false, &mut canvas, true);
+        browser.open(&target, false, false, &mut canvas, true);
     }
     browser.present(&mut canvas, true);
     let mut event = [0u32; 4];
@@ -1041,7 +1070,7 @@ fn main() {
                     match key {
                         b'\n' | b'\r' => {
                             let target = browser.input.trim().to_string();
-                            browser.open(&target, true, &mut canvas, true);
+                            browser.open(&target, true, true, &mut canvas, true);
                         }
                         8 | 127 => {
                             browser.input.pop();
@@ -1093,7 +1122,7 @@ fn main() {
             _ => continue,
         }
         if let Some(nav) = browser.pending_navigation() {
-            browser.navigate(&nav.url, &nav.method, nav.body, true, &mut canvas, true);
+            browser.navigate(&nav.url, &nav.method, nav.body, true, false, &mut canvas, true);
         }
         browser.settle();
         browser.present(&mut canvas, true);

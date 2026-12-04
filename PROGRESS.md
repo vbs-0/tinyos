@@ -44,8 +44,17 @@ including every failure and its fix, lives in `docs/case-study.md`.
 - **Parallel resources and a page cache**: image requests start as one batch and are collected
   together rather than one round trip each. On Wikipedia's Rust article in the guest this cut the
   image phase from 3.1 s to 360 ms (23 images) and the whole load from about 3.8 s to 1.45 s.
-  Back/Forward stores the last eight pages with their HTML and encoded image bytes, so Back does
-  not re-download or re-run loader scripts. The cache is bounded at 48 MiB and reload clears it.
+  Back/Forward stores the last eight pages with their HTML and encoded image bytes, snapshotted
+  when the page is left so the scroll position is the real one. Pages whose own scripts navigate
+  away (redirectors, game loaders) earn no history entry unless the user interacted with them -
+  the same intervention Chrome ships - so Back neither loops nor re-runs loader scripts, and a
+  reloaded entry that now redirects elsewhere is dropped instead of re-pushed.
+- **Interaction costs**: pointer hover restyles only consider rules that read the state which
+  actually changed, so a bare `:focus` rule (Wikipedia ships one) no longer restyles the whole
+  document on hover: a hover change over a link costs about 2 ms instead of 15 ms, and hovering
+  plain content costs nothing. Sibling-combinator dynamic rules (`.x:hover + .y`) restyle
+  correctly. Pages that set `html, body { height: 100% }` (Wikipedia among them) keep their
+  in-flow content in the scroll extent instead of clipping the page to the viewport.
 - **Honest process stats**: `kernel/src/proc.rs` samples the 100 Hz timer's interrupted ring, so
   `ps`, Monitor and Tasks show measured per-process CPU and resident pages instead of the old
   hardcoded rows. Total RAM comes from the UEFI map (767 MiB on the default VM), and idle time is
