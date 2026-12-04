@@ -212,5 +212,11 @@ pub unsafe fn input_ready() -> bool {
 
 /// Sleeps until the next interrupt, so waiting loops do not burn a CPU core.
 pub unsafe fn idle() {
+    crate::proc::idle_enter();
+    // The flags live in memory, and the `hlt` must stay between the two writes: a compiler
+    // barrier (the asm has no memory clobber) keeps the CPU accounting honest.
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    crate::proc::idle_leave();
 }

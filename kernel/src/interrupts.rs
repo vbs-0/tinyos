@@ -93,6 +93,7 @@ pub extern "sysv64" fn isr_dispatch(frame: *mut u64) {
 
     if vector == 32 {
         unsafe {
+            crate::proc::sample_tick(*frame.add(18));
             crate::apic::tick();
             crate::apic::eoi();
         }

@@ -11,12 +11,12 @@ you install from the store lives on the disk image.
 
 Requirements: Windows 10/11 with the "Windows Hypervisor Platform" feature enabled.
 
-Run `release\run.cmd` with `kernel.efi`, `emu.exe` and `disk.img` next to it. On a fresh
-checkout, build those files first (see Build). The checked-in `release/tinyos.zip` is an
-older demo and does not include the interactive browser fixes.
+Double-click `release\TinyOS.exe`. It starts `emu.exe` with `kernel.efi` and `disk.img` beside
+it, without opening a console window. On a fresh checkout, build those files first (see Build).
+`release\tinyos.zip` contains the same launcher and files for copying elsewhere.
 
-`run.cmd` starts the Windows Hypervisor Platform emulator. A window opens with the TinyOS
-desktop; click it and type.
+The launcher opens the TinyOS desktop in the Windows Hypervisor Platform emulator; click the
+window and type.
 
 ```
 tinyos> pkg update
@@ -32,38 +32,35 @@ repository index, extracts it, and the shell then runs its binaries as ordinary 
 ## tinyweb: our own browser engine
 
 Run `tinyweb https://news.ycombinator.com/` in Terminal. It opens a window drawn by **tinyweb**, an
-HTML and CSS engine written from scratch in safe Rust (`tinyweb/`), not a port. It fetches pages
-through the kernel (HTTPS through the emulator's TLS), applies external stylesheets, lays out blocks,
-text, lists and tables, and handles the address bar (Ctrl+L), the wheel, Space and `b` to page, links
-and Backspace for Back.
+HTML and CSS engine written from scratch in safe Rust (`tinyweb/`), not a port. Plain http goes
+through its own HTTP/1.1 client (keep-alive, chunked, gzip and deflate, redirects, cookies, form POST);
+HTTPS goes through the kernel and the emulator's TLS offload (GET only). It applies external
+stylesheets, lays out blocks, inline text with baselines, floats, `position`, flexbox, grid, tables
+(`rowspan`, `colspan`), lists and form controls, paints gradients, rounded corners, shadows and
+background images, and handles the address bar (Ctrl+L), the wheel, Space and `b` to page, links,
+text fields, checkboxes, selects, form submission and Backspace for Back.
 
 ![Hacker News in tinyweb](docs/evidence/tinyweb-hn.png)
 
-It has no JavaScript, floats, flexbox or images yet, so modern sites look wrong; static and
-table-based pages look right. The engine is a separate crate with its own workspace and README, so
-`tinyweb/` can be published as its own repository unchanged (`git subtree split -P tinyweb`).
+Pages run JavaScript: the Browser embeds [Boa](https://github.com/boa-dev/boa), a pure-Rust
+ECMAScript engine, with a DOM bridge (`apps/tinyweb/src/js.rs`, `prelude.js`): `document`, elements,
+`querySelector`, `innerHTML`, `classList`, `style`, events with capture and bubbling, timers,
+`fetch`, `XMLHttpRequest`, storage, `URL` and friends. There is no WebGL, canvas drawing, WebAssembly
+or ES module support, so games and heavy web apps (Smash Karts, for one) still cannot run. The engine
+is a separate crate with its own workspace and README, so `tinyweb/` can be published as its own
+repository unchanged (`git subtree split -P tinyweb`).
 
-## The Browser app: real websites in the emulator
+## The Browser app
 
-Open **Browser** and the page you see is the real thing: the emulator runs the Chrome or Edge on your
-PC in the background and shows its picture inside the TinyOS window. JavaScript, CSS, images,
-forms and sign-ins all work; the pointer, wheel and keyboard are forwarded, and the address bar
-follows links. Type an address, or words to search Google.
+Open **Browser** (desktop icon, start menu or the Software store) and the desktop launches the
+tinyweb browser as a program: the address bar, Back button, links, scrolling and images are all the
+engine above, drawn into a normal desktop window. There is no Chrome or Edge anywhere.
+`python scripts/vm-run.py "tinyweb http://127.0.0.1:8765/jstest.html"` boots the VM headless and
+prints what the guest says (serve `tinyweb/pages` with `python -m http.server 8765`).
 
-![Google search inside the TinyOS Browser](docs/evidence/browser-google-search.png)
+## NetSurf in a window
 
-This is a host-assisted view, like the host HTTPS offload: it exists only in the emulator, needs
-Chrome or Edge installed on the PC, and keeps its cookies in `%LOCALAPPDATA%\TinyOS\web-profile`.
-Without a host browser (or with `TINYOS_NO_WEBVIEW=1`) and on real hardware, the Browser falls back
-to its own text renderer. `python scripts/web-test.py release/disk.img` checks it end to end.
-
-Using it: click the page to type into it, click the address bar (or press Ctrl+L) to type an
-address, then press Enter. The first visit may show Google's "Choose Chrome" box; click
-"Do not use Chrome" once and the profile remembers it.
-
-## A real browser engine inside TinyOS: NetSurf
-
-The built-in Browser only shows text. For CSS, tables, images and real page layout, TinyOS runs
+For pages that need CSS support beyond tinyweb's, TinyOS also runs
 Alpine's **NetSurf framebuffer** build, with a small SDL shim that draws into a TinyOS window:
 
 ```sh
@@ -152,7 +149,7 @@ user/      ring-3 shell (loaded from the disk image)
 emu/       Windows emulator: WHPX boot, devices, window, screenshot
 scripts/   build, disk image, release and test harnesses
 docs/      design (EGM), drift reports, reviews, case study, evidence images
-release/   tinyos.zip (kernel, emu.exe, disk image, launchers)
+release/   tinyos.zip (kernel, emu.exe, TinyOS.exe launcher, disk image)
 ```
 
 ## Honest limits

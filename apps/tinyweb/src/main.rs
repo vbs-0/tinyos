@@ -1,24 +1,39 @@
 //! `tinyweb <url or file>`: the tinyweb engine in a TinyOS window.
 //!
 //! A normal Linux/musl program. It reaches TinyOS only through the custom syscalls the kernel offers
-//! every program: 504/505 fetch a URL (plain HTTP, or HTTPS through the emulator's host TLS), and
-//! 520-523 are the program window (see kernel/src/gfx.rs).
+//! every program: 530-534 run HTTP and HTTPS requests on the host without blocking (504/505 are the
+//! older blocking fetch), and 520-523 are the program window (see kernel/src/gfx.rs). Pages run
+//! JavaScript through Boa (js.rs). While a request is in flight the program keeps drawing a progress
+//! bar and listening for Escape, the Stop button and the close button (`pump`).
+
+mod js;
 
 use std::arch::asm;
+use std::cell::{Cell, RefCell};
 use std::ffi::CString;
-use tinyweb::{url, Canvas, Images, Page, Resources};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use tinyweb::html::ParseOptions;
+use tinyweb::net::{Client, Exchange, NetError, Request, Stream, Transport, WireRequest, WireResponse};
+use tinyweb::{url, Action, Canvas, Images, Key, Page, Resources};
 
 const W: usize = 960;
 const H: usize = 640;
 const TOP: i32 = 30;
 const SCROLLBAR: i32 = 10;
-const START_PAGE: &str = "<title>tinyweb</title><body style='font-family:sans-serif'><h1>tinyweb</h1>\
-<p>The browser engine of TinyOS, written from scratch in Rust.</p>\
-<p>Press <b>Ctrl+L</b> or click the address bar, type an address and press Enter.</p>\
-<ul><li><a href='http://example.com/'>example.com</a></li>\
-<li><a href='https://news.ycombinator.com/'>news.ycombinator.com</a></li>\
-<li><a href='https://en.wikipedia.org/wiki/Rust_(programming_language)'>Wikipedia: Rust</a></li></ul>\
-<p>Space and b page down and up, the wheel and arrows scroll, Backspace goes back.</p></body>";
+const BACK: (i32, i32) = (6, 48);
+const FORWARD: (i32, i32) = (58, 40);
+const RELOAD: (i32, i32) = (102, 64);
+const FIELD_X: i32 = 166;
+const STATUS_W: i32 = 250;
+const START_PAGE: &str = "<title>tinyweb</title><body style='font-family:sans-serif;max-width:560px;margin:56px auto;text-align:center;color:#1b2230'>\
+<h1 style='font-size:46px;margin:0 0 4px'>tinyweb</h1>\
+<p style='color:#555;margin:0 0 26px'>The browser engine of TinyOS, written from scratch in Rust.</p>\
+<form action='https://html.duckduckgo.com/html/' method='get'><input type='text' name='q' placeholder='Search the web' style='width:68%;font-size:16px;padding:8px'> \
+<button type='submit' style='font-size:16px;padding:8px 14px'>Search</button></form>\
+<p style='margin-top:30px'><a href='http://example.com/'>example.com</a> &middot; <a href='https://news.ycombinator.com/'>Hacker News</a> &middot; \
+<a href='https://en.wikipedia.org/wiki/Rust_(programming_language)'>Wikipedia</a></p>\
+<p style='color:#777;font-size:13px'>Ctrl+L or click the address bar to type an address. Escape stops a load, Backspace goes back, space and the wheel scroll.</p></body>";
 
 unsafe fn syscall(number: usize, a: usize, b: usize, c: usize) -> isize {
     let result: isize;
@@ -27,7 +42,105 @@ unsafe fn syscall(number: usize, a: usize, b: usize, c: usize) -> isize {
     result
 }
 
-/// Fetches a URL through the kernel; returns the HTTP status and the body.
+thread_local! {
+    static START: Instant = Instant::now();
+    static CLIENT: RefCell<Client> = RefCell::new(Client::new());
+    /// Set when the user stops a load (Escape, the Stop button) or closes the window.
+    static ABORT: Cell<bool> = const { Cell::new(false) };
+    static QUIT: Cell<bool> = const { Cell::new(false) };
+    /// The host cannot do requests for us (real hardware): use in-guest sockets instead.
+    static HOST_OFF: Cell<bool> = const { Cell::new(false) };
+    static STATUS: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// The window's pixels, so `pump` can draw progress from deep inside a network call.
+static PIXELS: AtomicUsize = AtomicUsize::new(0);
+
+fn set_status(text: &str) {
+    STATUS.with(|s| *s.borrow_mut() = text.to_string());
+}
+
+fn host_of(address: &str) -> &str {
+    address.split("://").nth(1).unwrap_or(address).split(['/', '?', '#']).next().unwrap_or(address)
+}
+
+fn kib(bytes: u64) -> String {
+    if bytes >= 1 << 20 { format!("{:.1} MB", bytes as f64 / 1_048_576.0) } else { format!("{} KB", bytes.div_ceil(1024)) }
+}
+
+/// Draws the loading indicator (progress strip, spinner, status text) straight into the window and
+/// presents it.
+fn draw_loading(received: u64, total: u64) {
+    let ptr = PIXELS.load(Ordering::Relaxed) as *mut u32;
+    if ptr.is_null() {
+        return;
+    }
+    let pixels = unsafe { std::slice::from_raw_parts_mut(ptr, W * H) };
+    let mut canvas = Canvas { pixels, width: W, height: H };
+    let ms = START.with(|s| s.elapsed().as_millis()) as i32;
+    canvas.fill_rect(0, TOP - 3, W as i32, 3, 0xff1b_2230);
+    if total > 0 {
+        let filled = (W as u64 * received.min(total) / total) as i32;
+        canvas.fill_rect(0, TOP - 3, filled, 3, 0xff4a_d68b);
+    } else {
+        let segment = 180;
+        let start = (ms / 4) % (W as i32 + segment) - segment;
+        let (from, to) = (start.max(0), (start + segment).min(W as i32));
+        canvas.fill_rect(from, TOP - 3, (to - from).max(0), 3, 0xff4a_d68b);
+    }
+    let right = W as i32 - 8;
+    canvas.fill_rect(right - STATUS_W - 34, 4, STATUS_W + 34, 22, 0xff0d_121b);
+    let (cx, cy) = (right - 17, 15);
+    const DOTS: [(i32, i32); 8] = [(0, -7), (5, -5), (7, 0), (5, 5), (0, 7), (-5, 5), (-7, 0), (-5, -5)];
+    let head = (ms / 90) as usize % 8;
+    for (i, (dx, dy)) in DOTS.iter().enumerate() {
+        let age = (head + 8 - i) % 8;
+        let shade = 0xff - (age as u32 * 0x1c).min(0xb0);
+        canvas.fill_rect(cx + dx - 1, cy + dy - 1, 3, 3, 0xff00_0000 | (shade / 3) << 16 | shade << 8 | (shade / 2));
+    }
+    let mut text = STATUS.with(|s| s.borrow().clone());
+    if received > 0 {
+        text = if total > 0 { format!("{text}  {} / {}", kib(received), kib(total)) } else { format!("{text}  {}", kib(received)) };
+    }
+    let room = (STATUS_W / 8) as usize;
+    let shown: String = text.chars().take(room).collect();
+    canvas.draw_text(right - 34 - shown.chars().count() as i32 * 8, 7, &shown, 16, 0xff4a_d68b);
+}
+
+/// Called while waiting on the network: presents progress, waits a moment for events and reports
+/// whether to keep going. Escape, the Stop button and the close button end the wait.
+fn pump(job: Option<usize>) -> bool {
+    if ABORT.with(|a| a.get()) {
+        return false;
+    }
+    let mut event = [0u32; 4];
+    let got = unsafe { syscall(522, event.as_mut_ptr() as usize, 16, 0) };
+    if got > 0 {
+        let (kind, x, y, value) = (event[0], event[1] as i32, event[2] as i32, event[3]);
+        let stop = match kind {
+            4 => {
+                QUIT.with(|q| q.set(true));
+                true
+            }
+            1 => x as u8 == 27,
+            3 => value == 0x101 && (0..TOP).contains(&y) && toolbar_hit(x) == Some(Tool::Stop),
+            _ => false,
+        };
+        if stop {
+            ABORT.with(|a| a.set(true));
+            return false;
+        }
+    }
+    let (received, total) = match job {
+        Some(job) => unsafe { (syscall(534, job, 0, 0).max(0) as u64, syscall(534, job, 1, 0).max(0) as u64) },
+        None => (0, 0),
+    };
+    draw_loading(received, total);
+    unsafe { syscall(521, 0, 0, 0) };
+    true
+}
+
+/// Fetches a URL through the kernel's blocking fetch; returns the HTTP status and the body.
 fn fetch(address: &str) -> Option<(u16, Vec<u8>)> {
     let c = CString::new(address).ok()?;
     let packed = unsafe { syscall(504, c.as_ptr() as usize, 0, 0) };
@@ -48,6 +161,193 @@ fn fetch(address: &str) -> Option<(u16, Vec<u8>)> {
     Some((status, body))
 }
 
+fn read_job(job: usize, kind: usize, length: usize) -> Vec<u8> {
+    let mut out = vec![0u8; length];
+    let mut done = 0;
+    while done < length {
+        let got = unsafe { syscall(532, job | (kind << 32), out.as_mut_ptr() as usize + done, length - done) };
+        if got <= 0 {
+            break;
+        }
+        done += got as usize;
+    }
+    out.truncate(done);
+    out
+}
+
+/// HTTP and HTTPS exchanges done by the host (the emulator) on a worker thread, polled from here so
+/// the window stays alive. See emu/src/fetch.rs.
+struct Host;
+
+impl Exchange for Host {
+    fn exchange(&mut self, r: &WireRequest) -> Result<WireResponse, NetError> {
+        if HOST_OFF.with(|h| h.get()) {
+            return Err(NetError::Connect);
+        }
+        let mut blob = Vec::with_capacity(r.url.len() + r.body.len() + 512);
+        blob.extend_from_slice(r.method.as_bytes());
+        blob.push(0);
+        blob.extend_from_slice(r.url.as_bytes());
+        blob.push(0);
+        for (i, (name, value)) in r.headers.iter().enumerate() {
+            if i > 0 {
+                blob.push(b'\n');
+            }
+            blob.extend_from_slice(name.as_bytes());
+            blob.extend_from_slice(b": ");
+            blob.extend_from_slice(value.replace(['\r', '\n'], " ").as_bytes());
+        }
+        blob.push(0);
+        blob.extend_from_slice(&(r.body.len() as u32).to_le_bytes());
+        blob.extend_from_slice(r.body);
+        let job = unsafe { syscall(530, blob.as_ptr() as usize, blob.len(), 0) };
+        if job == -38 {
+            HOST_OFF.with(|h| h.set(true));
+            return Err(NetError::Connect);
+        }
+        if job < 0 {
+            return Err(NetError::Connect);
+        }
+        let job = job as usize;
+        set_status(&format!("Loading {}", host_of(r.url)));
+        let started = Instant::now();
+        let packed = loop {
+            let got = unsafe { syscall(531, job, 0, 0) };
+            if got != -11 {
+                break got;
+            }
+            if started.elapsed() > Duration::from_secs(120) || !pump(Some(job)) {
+                unsafe { syscall(533, job, 0, 0) };
+                return Err(NetError::Io);
+            }
+        };
+        if packed < 0 {
+            unsafe { syscall(533, job, 0, 0) };
+            return Err(NetError::Io);
+        }
+        let status = (packed >> 32) as u16;
+        let length = (packed & 0xffff_ffff) as usize;
+        let header_length = unsafe { syscall(534, job, 2, 0) }.max(0) as usize;
+        let header_text = read_job(job, 0, header_length);
+        let body = read_job(job, 1, length);
+        unsafe { syscall(533, job, 0, 0) };
+        let headers = String::from_utf8_lossy(&header_text).lines().filter_map(|line| line.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))).collect();
+        Ok(WireResponse { status, headers, body })
+    }
+}
+
+struct TcpConn(std::net::TcpStream);
+
+impl Stream for TcpConn {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, NetError> {
+        use std::io::Read;
+        loop {
+            match self.0.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted => {
+                    if !pump(None) {
+                        return Err(NetError::Io);
+                    }
+                }
+                Err(_) => return Err(NetError::Io),
+            }
+        }
+    }
+    fn write_all(&mut self, data: &[u8]) -> Result<(), NetError> {
+        use std::io::Write;
+        let mut sent = 0;
+        while sent < data.len() {
+            match self.0.write(&data[sent..]) {
+                Ok(0) => return Err(NetError::Io),
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted => {
+                    if !pump(None) {
+                        return Err(NetError::Io);
+                    }
+                }
+                Err(_) => return Err(NetError::Io),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Plain TCP through the kernel's own sockets, for machines with no host to ask (https needs the host).
+struct Tcp;
+
+impl Transport for Tcp {
+    fn connect(&mut self, secure: bool, host: &str, port: u16) -> Result<Box<dyn Stream>, NetError> {
+        if secure {
+            return Err(NetError::Connect);
+        }
+        set_status(&format!("Connecting to {host}"));
+        let stream = std::net::TcpStream::connect((host, port)).map_err(|_| NetError::Connect)?;
+        let _ = stream.set_nonblocking(true);
+        Ok(Box::new(TcpConn(stream)))
+    }
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// `document.cookie` for scripts: reads the jar, or stores a `Set-Cookie`-style string first.
+fn cookies(address: &str, set: Option<&str>) -> String {
+    CLIENT.with(|c| {
+        let mut client = c.borrow_mut();
+        if let Some(set) = set {
+            client.jar.store(address, set, now());
+        }
+        client.jar.document_cookie(address, now())
+    })
+}
+
+/// A full HTTP request: `(status, body, content type, final address)`. The host does the transfer
+/// when there is one (no freezing, TLS, every method); otherwise in-guest sockets for plain http,
+/// and the kernel's blocking fetch as the last resort for https.
+fn request(method: &str, address: &str, body: Option<Vec<u8>>, content_type: Option<&str>) -> Option<(u16, Vec<u8>, String, String)> {
+    let make = || Request {
+        method: method.to_string(),
+        url: address.to_string(),
+        headers: content_type.map(|t| vec![("Content-Type".to_string(), t.to_string())]).unwrap_or_default(),
+        body: body.clone().unwrap_or_default(),
+    };
+    let finish = |r: tinyweb::net::Response| {
+        let kind = r.header("content-type").unwrap_or("").to_string();
+        (r.status, r.body, kind, r.url)
+    };
+    if !address.starts_with("http") {
+        return None;
+    }
+    if !HOST_OFF.with(|h| h.get()) {
+        match CLIENT.with(|c| c.borrow_mut().fetch_via(&mut Host, make(), now())) {
+            Ok(r) => return Some(finish(r)),
+            Err(NetError::Connect) => {}
+            Err(error) => {
+                println!("tinyweb: {address}: {error:?}");
+                return None;
+            }
+        }
+    }
+    if address.starts_with("http://") {
+        match CLIENT.with(|c| c.borrow_mut().fetch(&mut Tcp, make(), now())) {
+            Ok(r) => return Some(finish(r)),
+            Err(NetError::Io) if ABORT.with(|a| a.get()) => return None,
+            Err(error) => println!("tinyweb: tcp client failed ({error:?}), using the kernel fetch"),
+        }
+    }
+    fetch(address).map(|(status, body)| (status, body, String::new(), address.to_string()))
+}
+
+/// What scripts' `fetch` and `XMLHttpRequest` use.
+fn http(method: &str, address: &str, body: Option<Vec<u8>>) -> Option<(u16, Vec<u8>, String)> {
+    if let Some(path) = address.strip_prefix("file://") {
+        return std::fs::read(path).ok().map(|b| (200, b, String::new()));
+    }
+    let kind = if body.is_some() { Some("application/x-www-form-urlencoded") } else { None };
+    request(method, address, body, kind).map(|(status, body, kind, _)| (status, body, kind))
+}
+
 struct Net {
     base: String,
     images: Images,
@@ -59,30 +359,31 @@ const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: i64 = 8_000_000;
 
 impl Net {
-    /// Fetches the bytes of one image: `data:` inline, `file:` from the disk, HTTP through the kernel.
     fn image_bytes(address: &str) -> Option<Vec<u8>> {
         if let Some(path) = address.strip_prefix("file://") {
             return std::fs::read(path).ok().filter(|b| b.len() <= MAX_IMAGE_BYTES);
         }
-        if !address.starts_with("http") {
-            return None;
-        }
-        let (status, body) = fetch(address)?;
+        let (status, body, _, _) = request("GET", address, None, None)?;
         (status == 200 && body.len() <= MAX_IMAGE_BYTES).then_some(body)
     }
 
-    fn load_images(&mut self, page: &Page) {
+    /// Loads the images the page's boxes ask for; returns how many were new.
+    fn load_images(&mut self, page: &Page) -> usize {
+        let before = self.images.len();
         let mut pixels: i64 = 0;
-        for src in page.image_sources().into_iter().take(MAX_IMAGES) {
-            if pixels >= MAX_IMAGE_PIXELS {
+        let sources: Vec<String> = page.image_sources().into_iter().take(MAX_IMAGES).collect();
+        for (n, src) in sources.iter().enumerate() {
+            if pixels >= MAX_IMAGE_PIXELS || ABORT.with(|a| a.get()) {
                 break;
             }
-            let address = url::resolve(&self.base, &src);
-            self.images.load(&src, || Net::image_bytes(&address));
-            if let Some((w, h)) = self.images.image_size(&src) {
+            set_status(&format!("Images {}/{}", n + 1, sources.len()));
+            let address = url::resolve(&self.base, src);
+            self.images.load(src, || Net::image_bytes(&address));
+            if let Some((w, h)) = self.images.image_size(src) {
                 pixels += w as i64 * h as i64;
             }
         }
+        self.images.len() - before
     }
 }
 
@@ -92,8 +393,9 @@ impl Resources for Net {
         if !address.starts_with("http") {
             return std::fs::read_to_string(address.trim_start_matches("file://")).ok();
         }
-        let (status, body) = fetch(&address)?;
-        (status == 200 && body.len() < 600_000).then(|| String::from_utf8_lossy(&body).into_owned())
+        set_status("Styles");
+        let (status, body, _, _) = request("GET", &address, None, None)?;
+        (status == 200 && body.len() < 2_000_000).then(|| String::from_utf8_lossy(&body).into_owned())
     }
     fn image_size(&mut self, src: &str) -> Option<(i32, i32)> {
         self.images.image_size(src)
@@ -113,19 +415,59 @@ struct Browser {
     editing: bool,
     page: Page,
     net: Net,
+    js: Option<js::Js>,
     scroll: i32,
     history: Vec<String>,
-    status: String,
+    forward: Vec<String>,
+    loading: bool,
 }
 
-
 /// The DejaVu typefaces baked into the program: regular, bold and monospace, 192 KB together.
-/// The engine falls back to its bitmap font if they are absent, but they are always present here.
 fn install_fonts(page: &mut Page) {
     use tinyweb::text::Face;
     page.fonts_mut().install(include_bytes!("../fonts/DejaVuSans.ttf") as &'static [u8], Face::Regular);
     page.fonts_mut().install(include_bytes!("../fonts/DejaVuSans-Bold.ttf") as &'static [u8], Face::Bold);
     page.fonts_mut().install(include_bytes!("../fonts/DejaVuSansMono.ttf") as &'static [u8], Face::Mono);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Back,
+    Forward,
+    Stop,
+    Reload,
+    Field,
+}
+
+/// Click targets. They match the rectangles `draw()` paints: Back 6..54, Fwd 58..98,
+/// Reload/Stop 102..166, address field from 166. (The old range reached through the address bar,
+/// so clicking the address during a load cancelled it.)
+fn toolbar_hit(x: i32) -> Option<Tool> {
+    if (BACK.0..BACK.0 + BACK.1).contains(&x) {
+        Some(Tool::Back)
+    } else if (FORWARD.0..FORWARD.0 + FORWARD.1).contains(&x) {
+        Some(Tool::Forward)
+    } else if (RELOAD.0..RELOAD.0 + RELOAD.1).contains(&x) {
+        Some(Tool::Reload)
+    } else if x >= FIELD_X {
+        Some(Tool::Field)
+    } else {
+        None
+    }
+}
+
+fn key_name(key: u8) -> (&'static str, u32) {
+    match key {
+        b'\n' | b'\r' => ("Enter", 13),
+        8 | 127 => ("Backspace", 8),
+        9 => ("Tab", 9),
+        27 => ("Escape", 27),
+        0x81 => ("ArrowUp", 38),
+        0x82 => ("ArrowDown", 40),
+        0x83 => ("ArrowLeft", 37),
+        0x84 => ("ArrowRight", 39),
+        _ => ("", key as u32),
+    }
 }
 
 impl Browser {
@@ -141,75 +483,362 @@ impl Browser {
         self.scroll = (self.scroll + delta).clamp(0, self.max_scroll());
     }
 
-    fn open(&mut self, target: &str, record: bool, canvas: &mut Canvas, window: bool) {
-        self.status = "Loading...".to_string();
+    /// Lets scripts see where the page is scrolled and how big the window is.
+    fn tell_js(&mut self) {
+        let (viewport, scroll) = (self.viewport(), self.scroll);
+        if let Some(js) = &mut self.js {
+            js.set_viewport(W as i32 - SCROLLBAR, viewport, scroll);
+        }
+    }
+
+    fn present(&self, canvas: &mut Canvas, window: bool) {
         self.draw(canvas);
         if window {
             unsafe { syscall(521, 0, 0, 0) };
         }
-        let address = if target.contains("://") { target.to_string() } else if target.starts_with('/') { format!("file://{target}") } else { format!("http://{target}") };
-        let html = if let Some(path) = address.strip_prefix("file://") {
-            std::fs::read_to_string(path).unwrap_or_else(|_| format!("<h2>Cannot read {}</h2>", escape(path)))
-        } else {
-            match fetch(&address) {
-                Some((status, body)) if status < 400 => String::from_utf8_lossy(&body).into_owned(),
-                Some((status, _)) => format!("<h2>HTTP {status}</h2><p>{}</p>", escape(&address)),
-                None => format!("<h2>Could not load the page</h2><p>{}</p><p>Is the network up?</p>", escape(&address)),
+    }
+
+    /// Loads new images and lays the page out again until nothing new turns up.
+    fn settle(&mut self) {
+        self.page.refresh(&mut self.net);
+        for _ in 0..3 {
+            if ABORT.with(|a| a.get()) || self.net.load_images(&self.page) == 0 {
+                break;
             }
-        };
-        if record {
-            self.history.push(self.address.clone());
+            self.page.invalidate();
+            self.page.refresh(&mut self.net);
         }
-        self.net = Net { base: address.clone(), images: Images::new() };
-        self.page = Page::parse(&html, &mut self.net);
-        install_fonts(&mut self.page);
+        self.scroll = self.scroll.min(self.max_scroll());
+    }
+
+    fn load_page(&mut self, address: &str, html: &str, canvas: &mut Canvas, window: bool) {
+        let mut fonts = self.page.take_fonts();
+        self.net = Net { base: address.to_string(), images: Images::new() };
+        set_status("Styles");
+        self.page = Page::parse_with(address, html, ParseOptions { scripting: true }, &mut self.net);
+        if fonts.has_fonts() {
+            self.page.install_fonts(std::mem::take(&mut fonts));
+        } else {
+            install_fonts(&mut self.page);
+        }
         self.page.set_viewport_height(H as i32 - TOP);
         self.page.layout(W as i32 - SCROLLBAR, &mut self.net);
-        self.address = address;
+        self.address = address.to_string();
         self.input = self.address.clone();
         self.editing = false;
         self.scroll = 0;
-        if self.page.image_sources().is_empty() {
-            self.status.clear();
-            return;
+        set_status("Scripts");
+        self.present(canvas, window);
+        self.js = None;
+        if !address.starts_with("about:") && !ABORT.with(|a| a.get()) {
+            let mut engine = js::Js::new(http, cookies);
+            engine.set_viewport(W as i32 - SCROLLBAR, self.viewport(), 0);
+            engine.run_page(&mut self.page);
+            self.js = Some(engine);
         }
-        // Text first, images second: show the page now, then fetch the images and re-layout.
-        self.status = "images...".to_string();
-        self.draw(canvas);
-        if window {
-            unsafe { syscall(521, 0, 0, 0) };
-        }
-        self.net.load_images(&self.page);
-        self.page.layout(W as i32 - SCROLLBAR, &mut self.net);
-        self.status.clear();
+        self.present(canvas, window);
+        self.settle();
         println!("tinyweb: {} images decoded", self.net.images.len());
+        self.apply_js();
+    }
+
+    fn open(&mut self, target: &str, record: bool, canvas: &mut Canvas, window: bool) {
+        self.navigate(target, "GET", None, record, canvas, window);
+    }
+
+    fn navigate(&mut self, target: &str, method: &str, body: Option<Vec<u8>>, record: bool, canvas: &mut Canvas, window: bool) {
+        ABORT.with(|a| a.set(false));
+        self.loading = true;
+        let mut address = if target.contains("://") || target.starts_with("about:") { target.to_string() } else if target.starts_with('/') { format!("file://{target}") } else { format!("http://{target}") };
+        set_status(&format!("Loading {}", host_of(&address)));
+        self.present(canvas, window);
+        let mut post_body = None;
+        if let (true, Some(body)) = (method != "GET", body.as_ref()) {
+            post_body = Some(body.clone());
+        }
+        let html = if address == "about:start" {
+            Some(START_PAGE.to_string())
+        } else if let Some(path) = address.strip_prefix("file://") {
+            Some(std::fs::read_to_string(path).unwrap_or_else(|_| format!("<h2>Cannot read {}</h2>", escape(path))))
+        } else {
+            let content_type = post_body.as_ref().map(|_| "application/x-www-form-urlencoded");
+            match request(if post_body.is_some() { method } else { "GET" }, &address, post_body, content_type) {
+                Some((status, body, kind, final_url)) if status < 400 => {
+                    address = final_url;
+                    Some(tinyweb::charset::decode(&body, Some(kind.as_str()).filter(|k| !k.is_empty())))
+                }
+                Some((status, body, kind, _)) => {
+                    // Error pages with a body (404 pages, API errors) are still pages.
+                    let text = tinyweb::charset::decode(&body, Some(kind.as_str()).filter(|k| !k.is_empty()));
+                    Some(if text.trim().is_empty() { format!("<h2>HTTP {status}</h2><p>{}</p>", escape(&address)) } else { text })
+                }
+                None if ABORT.with(|a| a.get()) => None,
+                None => Some(format!("<h2>Could not load the page</h2><p>{}</p><p>Is the network up?</p>", escape(&address))),
+            }
+        };
+        let Some(html) = html else {
+            self.loading = false;
+            set_status("Stopped");
+            println!("tinyweb: load stopped");
+            self.present(canvas, window);
+            return;
+        };
+        if record && !self.address.is_empty() {
+            self.history.push(self.address.clone());
+            self.forward.clear();
+        }
+        self.load_page(&address, &html, canvas, window);
+        self.loading = false;
+        set_status("");
+        self.present(canvas, window);
     }
 
     fn back(&mut self, canvas: &mut Canvas, window: bool) {
         if let Some(previous) = self.history.pop() {
+            let current = self.address.clone();
             self.open(&previous, false, canvas, window);
+            if !ABORT.with(|a| a.get()) && self.address == previous {
+                self.forward.push(current);
+            } else {
+                self.history.push(previous);
+            }
         }
+    }
+
+    fn forward(&mut self, canvas: &mut Canvas, window: bool) {
+        if let Some(next) = self.forward.pop() {
+            let current = self.address.clone();
+            self.open(&next, false, canvas, window);
+            if !ABORT.with(|a| a.get()) {
+                self.history.push(current);
+            } else {
+                self.forward.push(next);
+            }
+        }
+    }
+
+    fn reload(&mut self, canvas: &mut Canvas, window: bool) {
+        let address = self.address.clone();
+        self.open(&address, false, canvas, window);
+    }
+
+    /// Carries out what scripts asked for: navigation, scrolling, focus.
+    fn apply_js(&mut self) -> bool {
+        let max = self.max_scroll();
+        let Some(js) = &mut self.js else { return false };
+        let mut changed = false;
+        if let Some(y) = js.take_scroll_request() {
+            self.scroll = y.clamp(0, max);
+            changed = true;
+        }
+        if let Some(_focus) = js.take_focus_request() {
+            changed = true;
+        }
+        changed
+    }
+
+    fn pending_navigation(&mut self) -> Option<js::Navigation> {
+        self.js.as_mut().and_then(|js| js.take_navigation())
+    }
+
+    fn dispatch(&mut self, node: usize, kind: &str, init: &str) -> bool {
+        self.tell_js();
+        let Some(js) = &mut self.js else { return true };
+        js.with_page(&mut self.page, |js| js.dispatch(node, kind, init))
+    }
+
+    /// Acts on what timers and scripts did since the last look: a navigation they asked for, DOM
+    /// changes that need a new layout, a scroll. Returns whether anything was redrawn.
+    fn service(&mut self, canvas: &mut Canvas) -> bool {
+        let mut changed = self.apply_js();
+        if let Some(nav) = self.pending_navigation() {
+            self.navigate(&nav.url, &nav.method, nav.body, true, canvas, true);
+            return true;
+        }
+        if self.page.is_stale() {
+            self.settle();
+            changed = true;
+        }
+        if changed {
+            self.present(canvas, true);
+        }
+        changed
+    }
+
+    fn next_timeout(&mut self) -> usize {
+        self.tell_js();
+        match &mut self.js {
+            Some(js) => js.with_page(&mut self.page, |js| js.tick()).map_or(500, |ms| (ms as usize).clamp(8, 500)),
+            None => 500,
+        }
+    }
+
+    fn after_edit(&mut self, node: usize) {
+        self.dispatch(node, "input", "{}");
+        self.dispatch(node, "change", "{}");
+        self.settle();
+    }
+
+    fn submit(&mut self, form: usize, submitter: Option<usize>, canvas: &mut Canvas, window: bool) {
+        if !self.dispatch(form, "submit", "{}") {
+            self.settle();
+            return;
+        }
+        let s = self.page.submission(form, submitter);
+        self.navigate(&s.url, &s.method, s.body, true, canvas, window);
+    }
+
+    fn click(&mut self, x: i32, y: i32, canvas: &mut Canvas, window: bool) {
+        let Some(node) = self.page.hit_test(x, y, self.scroll) else {
+            self.page.set_focus(None);
+            return;
+        };
+        let init = format!("{{clientX:{x},clientY:{y},button:0}}");
+        let mut proceed = true;
+        if self.js.is_some() {
+            self.dispatch(node, "mousedown", &init);
+            self.dispatch(node, "mouseup", &init);
+            proceed = self.dispatch(node, "click", &init);
+            self.apply_js();
+            if let Some(nav) = self.pending_navigation() {
+                self.navigate(&nav.url, &nav.method, nav.body, true, canvas, window);
+                return;
+            }
+        }
+        if !proceed {
+            self.settle();
+            return;
+        }
+        match self.page.default_action(node, x) {
+            Action::Navigate(href) => {
+                if let Some(anchor) = href.strip_prefix('#') {
+                    if let Some(target) = self.page.dom().get_element_by_id(anchor).and_then(|n| self.page.rect_of(n)) {
+                        self.scroll = target.1.clamp(0, self.max_scroll());
+                    }
+                } else if href.starts_with("javascript:") || href.starts_with("mailto:") {
+                } else {
+                    let resolved = url::resolve(&self.address, &href);
+                    if resolved.starts_with("http") || resolved.starts_with("file") {
+                        self.open(&resolved, true, canvas, window);
+                    }
+                }
+            }
+            Action::Submit { form, submitter } => self.submit(form, submitter, canvas, window),
+            Action::Changed => self.after_edit(node),
+            Action::OpenSelect(select) => {
+                let options = self.page.dom().options(select);
+                if let Some(cur) = self.page.dom().selected_option(select).and_then(|o| options.iter().position(|&x| x == o)) {
+                    let next = options[(cur + 1) % options.len()];
+                    self.page.dom_mut().select_option(select, next);
+                    self.after_edit(select);
+                }
+            }
+            Action::Focus(_) | Action::None => self.settle(),
+        }
+    }
+
+    fn key(&mut self, key: u8, canvas: &mut Canvas, window: bool) {
+        let focus = self.page.interaction().focus;
+        let (name, code) = key_name(key);
+        let text = if (32..127).contains(&key) { (key as char).to_string() } else { name.to_string() };
+        let allowed = match focus.or(self.page.dom().find("body")) {
+            Some(target) if self.js.is_some() => {
+                let init = format!("{{key:{:?},code:{:?},keyCode:{code}}}", text, text);
+                let ok = self.dispatch(target, "keydown", &init);
+                self.dispatch(target, "keyup", &init);
+                ok
+            }
+            _ => true,
+        };
+        if let Some(nav) = self.pending_navigation() {
+            self.navigate(&nav.url, &nav.method, nav.body, true, canvas, window);
+            return;
+        }
+        if !allowed {
+            self.settle();
+            return;
+        }
+        if focus.is_some() {
+            let mapped = match key {
+                b'\n' | b'\r' => Some(Key::Enter),
+                8 | 127 => Some(Key::Backspace),
+                9 => Some(Key::Tab),
+                27 => Some(Key::Escape),
+                1 => Some(Key::SelectAll),
+                0x83 => Some(Key::Left),
+                0x84 => Some(Key::Right),
+                0x81 => Some(Key::Up),
+                0x82 => Some(Key::Down),
+                32..=126 => Some(Key::Char(key as char)),
+                _ => None,
+            };
+            if let Some(k) = mapped {
+                match self.page.key(k) {
+                    Action::Changed => {
+                        if let Some(node) = self.page.interaction().focus {
+                            self.after_edit(node);
+                        }
+                    }
+                    Action::Submit { form, submitter } => self.submit(form, submitter, canvas, window),
+                    _ => self.settle(),
+                }
+                if !(matches!(k, Key::Up | Key::Down) && self.page.dom().tag(focus.unwrap_or(0)) != Some("textarea")) {
+                    return;
+                }
+            }
+        }
+        match key {
+            0x0c => {
+                self.editing = true;
+                self.input.clear();
+            }
+            0x12 => self.reload(canvas, window),
+            0x81 => self.scroll_by(-48),
+            0x82 => self.scroll_by(48),
+            b' ' | b'f' => self.scroll_by(self.viewport() - 32),
+            b'b' => self.scroll_by(-(self.viewport() - 32)),
+            b'g' => self.scroll = 0,
+            b'G' => self.scroll = self.max_scroll(),
+            8 | 127 => self.back(canvas, window),
+            _ => {}
+        }
+    }
+
+    fn button(canvas: &mut Canvas, (x, w): (i32, i32), label: &str, enabled: bool) {
+        canvas.fill_rect(x, 4, w, 22, if enabled { 0xff40_4d66 } else { 0xff25_2d3f });
+        let text_w = label.chars().count() as i32 * 8;
+        canvas.draw_text(x + (w - text_w) / 2, 7, label, 16, if enabled { 0xffff_ffff } else { 0xff5d_667a });
     }
 
     fn draw(&self, canvas: &mut Canvas) {
         canvas.fill(0xffffff);
         self.page.paint(canvas, 0, TOP, W as i32 - SCROLLBAR, self.viewport(), self.scroll, &self.net);
         canvas.fill_rect(0, 0, W as i32, TOP, 0xff1b_2230);
-        canvas.fill_rect(6, 4, 56, 22, 0xff40_4d66);
-        canvas.draw_text(14, 7, "Back", 16, 0xffff_ffff);
-        canvas.fill_rect(70, 4, W as i32 - 78, 22, 0xff0d_121b);
+        Browser::button(canvas, BACK, "Back", !self.history.is_empty());
+        Browser::button(canvas, FORWARD, "Fwd", !self.forward.is_empty());
+        Browser::button(canvas, RELOAD, if self.loading { "Stop" } else { "Reload" }, true);
+        let right = W as i32 - 8;
+        canvas.fill_rect(FIELD_X, 4, right - FIELD_X, 22, 0xff0d_121b);
+        let secure = self.address.starts_with("https://");
+        let text_x = if secure { FIELD_X + 20 } else { FIELD_X + 6 };
+        if secure {
+            canvas.fill_rect(FIELD_X + 7, 14, 8, 7, 0xff4a_d68b);
+            canvas.fill_rect(FIELD_X + 9, 10, 4, 4, 0xff4a_d68b);
+            canvas.fill_rect(FIELD_X + 10, 11, 2, 3, 0xff0d_121b);
+        }
         let shown = if self.editing { &self.input } else { &self.address };
-        let room = (W as i32 - 78 - 12) / 8;
+        let room = ((right - text_x - STATUS_W - 40) / 8).max(8) as usize;
         let chars: Vec<char> = shown.chars().collect();
-        let visible: String = if chars.len() as i32 > room { chars[chars.len() - room as usize..].iter().collect() } else { shown.clone() };
-        let width = canvas.draw_text(76, 7, &visible, 16, 0xffe6_edf7);
+        let visible: String = if chars.len() > room { chars[chars.len() - room..].iter().collect() } else { shown.clone() };
+        let width = canvas.draw_text(text_x, 7, &visible, 16, 0xffe6_edf7);
         if self.editing {
-            canvas.fill_rect(76 + width, 7, 2, 16, 0xffe6_edf7);
+            canvas.fill_rect(text_x + width, 7, 2, 16, 0xffe6_edf7);
         }
-        if !self.status.is_empty() {
-            canvas.fill_rect(W as i32 - 140, 4, 134, 22, 0xff0d_121b);
-            canvas.draw_text(W as i32 - 132, 7, &self.status, 16, 0xff4a_d68b);
-        }
+        let status = STATUS.with(|s| s.borrow().clone());
+        let note = if !status.is_empty() { status } else { self.page.title().to_string() };
+        let note: String = note.chars().take((STATUS_W / 8) as usize).collect();
+        let colour = if self.loading { 0xff4a_d68b } else { 0xff8a_93a5 };
+        canvas.draw_text(right - 34 - note.chars().count() as i32 * 8, 7, &note, 16, colour);
         let track = self.viewport();
         canvas.fill_rect(W as i32 - SCROLLBAR, TOP, SCROLLBAR, track, 0xffee_eeee);
         let total = self.page.height().max(1);
@@ -227,22 +856,30 @@ fn main() {
         eprintln!("tinyweb: cannot open a window ({pixels}); is the TinyOS desktop running?");
         std::process::exit(1);
     }
+    PIXELS.store(pixels as usize, Ordering::Relaxed);
     let pixels = unsafe { std::slice::from_raw_parts_mut(pixels as *mut u32, W * H) };
     let mut canvas = Canvas { pixels, width: W, height: H };
-    let mut net = Net { base: String::new(), images: Images::new() };
-    let mut page = Page::parse(START_PAGE, &mut net);
+    let mut net = Net { base: "about:start".to_string(), images: Images::new() };
+    let mut page = Page::parse_with("about:start", START_PAGE, ParseOptions { scripting: true }, &mut net);
     install_fonts(&mut page);
     page.set_viewport_height(H as i32 - TOP);
     page.layout(W as i32 - SCROLLBAR, &mut net);
-    let mut browser = Browser { address: String::new(), input: String::new(), editing: false, page, net, scroll: 0, history: Vec::new(), status: String::new() };
+    let mut browser = Browser { address: "about:start".to_string(), input: String::new(), editing: false, page, net, js: None, scroll: 0, history: Vec::new(), forward: Vec::new(), loading: false };
     if let Some(target) = std::env::args().nth(1) {
         browser.open(&target, false, &mut canvas, true);
     }
-    browser.draw(&mut canvas);
-    unsafe { syscall(521, 0, 0, 0) };
+    browser.present(&mut canvas, true);
     let mut event = [0u32; 4];
     loop {
-        let got = unsafe { syscall(522, event.as_mut_ptr() as usize, 500, 0) };
+        if QUIT.with(|q| q.get()) {
+            break;
+        }
+        let timeout = browser.next_timeout();
+        browser.service(&mut canvas);
+        if QUIT.with(|q| q.get()) {
+            break;
+        }
+        let got = unsafe { syscall(522, event.as_mut_ptr() as usize, timeout, 0) };
         if got <= 0 {
             continue;
         }
@@ -264,22 +901,10 @@ fn main() {
                         32..=126 => browser.input.push(key as char),
                         _ => {}
                     }
+                } else if key == b'q' && browser.page.interaction().focus.is_none() {
+                    break;
                 } else {
-                    match key {
-                        0x0c => {
-                            browser.editing = true;
-                            browser.input.clear();
-                        }
-                        0x81 => browser.scroll_by(-48),
-                        0x82 => browser.scroll_by(48),
-                        b' ' | b'f' => browser.scroll_by(browser.viewport() - 32),
-                        b'b' => browser.scroll_by(-(browser.viewport() - 32)),
-                        b'g' => browser.scroll = 0,
-                        b'G' => browser.scroll = browser.max_scroll(),
-                        8 | 127 => browser.back(&mut canvas, true),
-                        b'q' => break,
-                        _ => {}
-                    }
+                    browser.key(key, &mut canvas, true);
                 }
             }
             3 => match value {
@@ -287,29 +912,42 @@ fn main() {
                 0x105 => browser.scroll_by(72),
                 0x101 => {
                     if y < TOP {
-                        if x < 66 {
-                            browser.back(&mut canvas, true);
-                        } else {
-                            browser.editing = true;
-                            browser.input = browser.address.clone();
+                        match toolbar_hit(x) {
+                            Some(Tool::Back) => browser.back(&mut canvas, true),
+                            Some(Tool::Forward) => browser.forward(&mut canvas, true),
+                            Some(Tool::Stop) => ABORT.with(|a| a.set(true)),
+                            Some(Tool::Reload) => browser.reload(&mut canvas, true),
+                            Some(Tool::Field) | None => {
+                                browser.editing = true;
+                                browser.input = browser.address.clone();
+                            }
                         }
                     } else {
                         browser.editing = false;
-                        let target = browser.page.link_at(x, y - TOP + browser.scroll).map(str::to_string);
-                        if let Some(href) = target {
-                            let resolved = url::resolve(&browser.address, &href);
-                            if resolved.starts_with("http") || resolved.starts_with("file") {
-                                browser.open(&resolved, true, &mut canvas, true);
-                            }
-                        }
+                        browser.click(x, y - TOP, &mut canvas, true);
                     }
                 }
                 _ => {}
             },
+            2 => {
+                if y >= TOP {
+                    let hover = browser.page.hit_test(x, y - TOP, browser.scroll);
+                    browser.page.set_hover(hover);
+                    if !browser.page.is_stale() {
+                        continue;
+                    }
+                    browser.settle();
+                } else {
+                    continue;
+                }
+            }
             _ => continue,
         }
-        browser.draw(&mut canvas);
-        unsafe { syscall(521, 0, 0, 0) };
+        if let Some(nav) = browser.pending_navigation() {
+            browser.navigate(&nav.url, &nav.method, nav.body, true, &mut canvas, true);
+        }
+        browser.settle();
+        browser.present(&mut canvas, true);
     }
     unsafe { syscall(523, 0, 0, 0) };
 }

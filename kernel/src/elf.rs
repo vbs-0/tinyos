@@ -142,6 +142,7 @@ unsafe fn parse(base: *const u8, size: usize) -> Option<UserImage> {
         if !paging::map_page(USER_STACK_BASE + page * 4096, frame, true, false) {
             return None;
         }
+        memory::account_boot(1);
         page += 1;
     }
 
@@ -183,6 +184,7 @@ unsafe fn map_segment(
                 None => return false,
             };
             core::ptr::write_bytes(frame as *mut u8, 0, 4096);
+            memory::account_boot(1);
         }
 
         let in_page = if page == start { (vaddr - start) as usize } else { 0 };

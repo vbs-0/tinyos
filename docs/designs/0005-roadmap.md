@@ -5,14 +5,14 @@ what is missing, and the first step that can be verified. Nothing here is claime
 
 ## 1. Browser
 
-**Exists:** under the emulator the Browser shows the real page, rendered by the PC's Chrome or Edge
-over the DevTools protocol (JavaScript, CSS, images; input forwarded). Without it, and on real
-hardware, it renders static HTML as text with links, Back and Reload. NetSurf runs in a TinyOS
-window and w3m runs in the Terminal; neither executes JavaScript.
+**Exists:** the Browser launches tinyweb as a program window: static HTML/CSS, tables, images,
+links, Back and Reload, HTTPS through the host TLS offload. NetSurf runs in a TinyOS window and w3m
+runs in the Terminal. None of the three executes JavaScript; the old host Chrome/Edge webview was
+removed because embedding a mainstream engine contradicts the owned-engine thesis.
 
-**Gap:** the host view does not exist on real hardware. Closing it means a JavaScript engine
-(QuickJS, Duktape or mujs are small and already in Alpine) plus a DOM wired into NetSurf, or a
-larger engine port once processes, threads and isolation exist.
+**Gap:** modern sites need scripting. Closing it means a JavaScript engine (QuickJS, Duktape or
+mujs are small and already in Alpine) wired into tinyweb's DOM, or a larger engine port once
+processes, threads and isolation exist.
 
 **Next milestone:** keep the text paths small. Build per-process address spaces and scheduling
 before running a graphical browser engine on untrusted pages, then provide the graphics,
@@ -67,7 +67,7 @@ paravirtual doorbell.
    available before `ExitBootServices`); a Windows `bcdedit` entry can also point at the PE.
 3. **Installer**: a small Windows program (or a PowerShell script) that copies the files and creates
    the entry; never touches existing partitions.
-4. **Fallback**: the current `run.cmd` stays the no-risk path.
+4. **Fallback**: the current `TinyOS.exe` launcher stays the no-risk path.
 
 ## 5. Mobile (ARM64)
 

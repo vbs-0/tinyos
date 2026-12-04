@@ -28,7 +28,10 @@ pixels); every method is optional.
   `max-width`, lists with markers, `<br>`, `<hr>`, form controls as boxes, and tables with column
   widths from their content, `colspan`, `cellpadding`, `cellspacing` and `border`.
 - **Painting**: rectangles, borders, backgrounds with alpha, text (bold, italic, underline,
-  line-through) in a built-in 8x8 bitmap font, images, link hit-testing.
+  line-through) in a built-in 8x8 bitmap font or installed TrueType faces, images, link
+  hit-testing. Text display items point into the DOM by `(NodeId, byte range)` and are resolved at
+  paint time; visible pages rasterize into 256 px content-hashed tiles, so scrolling reuses pixels
+  instead of repainting.
 - **Images**: PNG (all colour types and bit depths, interlaced or not, `tRNS` transparency), GIF
   (interlaced, transparent) and JPEG (baseline, progressive, grayscale, CMYK) decode to pixels in
   the crate. `tinyweb::Images` is a ready-made cache an embedder feeds bytes into; `data:` URLs
@@ -39,10 +42,12 @@ Real pages render: Hacker News (tables, external CSS) looks like Hacker News.
 
 ## What does not, yet
 
-JavaScript; `position`, floats, flexbox and grid (they fall back to normal flow, so modern layouts
-are wrong); generated content (`::before`/`::after`); web fonts and anti-aliased proportional text
-(the font is a fixed-width bitmap); forms that submit. Those are the roadmap, in roughly that
-order after fonts.
+JavaScript lives in the embedding app (Boa), not in this crate: the crate only exposes the DOM
+mutation, query, event-path and hit-testing API a script bridge needs. Also missing: SVG drawing
+(inline `<svg>` is a sized placeholder), web fonts (`@font-face` is parsed, not loaded), brotli,
+HTTP/2, `position: sticky`, multi-column layout, CSS counters, container queries, `::first-line`.
+Layout is a full pass per refresh (style invalidation is incremental per subtree and painting reuses
+content-hashed tiles), and TLS is the embedder's job (`net::Transport`).
 
 ## Developing
 

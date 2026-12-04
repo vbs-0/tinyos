@@ -17,6 +17,7 @@ mod paging;
 mod persist;
 mod pipe;
 mod pci;
+mod proc;
 mod serial;
 mod syscall;
 mod uefi;

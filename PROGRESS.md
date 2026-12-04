@@ -19,7 +19,9 @@ including every failure and its fix, lives in `docs/case-study.md`.
 
 - **Boot**: UEFI PE under OVMF, and direct boot under WHPX (`emu --boot`).
 - **Kernel**: memory map, frame allocator, NX paging with huge-page splitting, IDT, APIC timer at
-  100 Hz, GDT/TSS, ring 3, ~50 Linux syscalls.
+  100 Hz, GDT/TSS, ring 3, ~50 Linux syscalls. `mremap` growth keeps the mmap bump pointer above
+  the grown mapping, so musl's realloc of large buffers cannot be overwritten by the next mmap
+  (found through the smashkarts.io crash: PNG decode vectors aliased each other).
 - **Drivers**: virtio-blk (legacy), virtio-net (modern, smoltcp), virtio-input keyboard, polled PS/2,
   paravirtual doorbell for the emulator.
 - **Network**: DHCP, DNS, TCP, HTTP/1.0 to the Alpine CDN.
@@ -33,16 +35,38 @@ including every failure and its fix, lives in `docs/case-study.md`.
 - **Files**: `/proc`, `sysinfo`, persistent `/notes.txt` and `/docs`, base files read-only.
 - **Desktop**: 8 apps — Terminal, Files, Editor, Browser, Software, Monitor, Tasks, Network — with
   pointer, dragging, maximize/restore, taskbar and start menu. Files opens files in the Editor.
+- **Windows launcher**: `release/TinyOS.exe` is a GUI-subsystem icon launcher that starts
+  `emu.exe` with `kernel.efi` and `disk.img` beside it, with no console window and no `.cmd` file.
+- **Loading that does not freeze**: the browser runs HTTP and HTTPS on a worker thread in the
+  emulator (syscalls 530-534) while keeping its window alive. A progress bar, spinner and byte
+  counter animate in the toolbar, Escape/Stop cancels, and the guest HTTP client handles redirects,
+  cookies, gzip/deflate and every method. Long URLs (2048 bytes) no longer truncate.
+- **Honest process stats**: `kernel/src/proc.rs` samples the 100 Hz timer's interrupted ring, so
+  `ps`, Monitor and Tasks show measured per-process CPU and resident pages instead of the old
+  hardcoded rows. Total RAM comes from the UEFI map (767 MiB on the default VM), and idle time is
+  counted separately.
 - **NetSurf**: Alpine's netsurf-framebuffer runs in a TinyOS window through a 17 KB SDL 1.2 shim;
   CSS, tables and HTTPS pages render (`docs/evidence/netsurf-https.png`). No JavaScript.
-- **tinyweb**: our own browser engine (`tinyweb/`, safe `no_std` Rust, 9 tests) and its TinyOS
-  window (`apps/tinyweb`, run `tinyweb <url>`): HTML, CSS cascade, block/inline/table layout, links,
-  scrolling, address bar. Hacker News renders (`docs/evidence/tinyweb-hn.png`). No JavaScript,
-  floats, flex/grid or images yet.
-- **Browser**: under the emulator it shows the real page, drawn by the PC's Chrome or Edge through
-  the DevTools protocol (JavaScript, CSS, images, sign-ins; pointer, wheel and keys forwarded;
-  `docs/evidence/browser-google-search.png`, `scripts/web-test.py`). Without a host browser, and on
-  real hardware, it falls back to a text renderer: HTTP/HTTPS, links, Back and Reload, no scripts.
+- **tinyweb**: our own browser engine (`tinyweb/`, safe `no_std` Rust, 51 tests) and its TinyOS
+  window (`apps/tinyweb`, launched by the Browser app): HTML parser (full entity table, table
+  foster parenting, `<template>`, fragments, charset sniffing), DOM with mutation, queries and form
+  state, CSS cascade (rule index, shared styles, `var()`, `calc()`, `:not`/`:is`/`:nth-*`,
+  `::before`/`::after`, `@media`/`@supports`/`@import`), layout (floats, `position`, `z-index`
+  layers, inline boxes on baselines, inline-block, flexbox, grid, tables with spans, overflow
+  clipping), painting (gradients, rounded corners, shadows, background images, opacity, fixed
+  layer), forms (focus, caret, typing, checkboxes, radios, select, submit), and a no-`unsafe`
+  HTTP/1.1 client (keep-alive, chunked, gzip/deflate, redirects, cookies). Text display items
+  reference DOM byte ranges, and visible pages rasterize into content-hashed tiles.
+  Hacker News and modern flex/grid pages render (`docs/evidence/tinyweb-hn.png`).
+- **JavaScript**: Boa (pure Rust) runs page scripts in the Browser app through a small native DOM
+  bridge plus a JS prelude (events, timers, `fetch`, `XMLHttpRequest`, storage, `URL`). Verified in
+  the guest with `tinyweb/pages/jstest.html` (11 checks, a click handler, `fetch` over TCP). No
+  WebGL, canvas drawing, WebAssembly or ES modules.
+- **Browser**: the desktop Browser is the tinyweb engine as a program window (no Chrome, Edge or
+  any embedded engine): address bar, Back, links, wheel/keys, images, forms, JavaScript, plain
+  http through its own client and HTTPS through the kernel's host-TLS offload (GET only until the
+  emulator offers a raw TLS stream). The kernel's in-kernel text browser and the old host webview
+  are removed.
 - **Sockets and w3m**: Linux TCP and DNS on the emulator let w3m verify HTTPS certificates in
   userspace. The full-screen browser stays open, follows links and returns to the shell on `q`.
 - **Terminal**: `/dev/tty`, canonical and raw input, arrow keys, Up/Down shell history, ANSI

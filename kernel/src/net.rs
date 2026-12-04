@@ -169,13 +169,57 @@ pub fn is_up() -> bool {
     unsafe { (*(&raw const STACK)).as_ref().map_or(false, |s| s.configured) }
 }
 
+static mut FETCH_BLOB: [u8; 128 * 1024] = [0; 128 * 1024];
+static mut FETCH_BOUNCE: [u8; 256 * 1024] = [0; 256 * 1024];
+
+/// Starts an asynchronous HTTP(S) request on the host (emulator only). The request is a blob in the
+/// caller's memory: `method NUL url NUL headers NUL`, a little-endian `u32` body length, the body.
+/// Returns a job number, or a negative error (`-38` when there is no host to do it).
+pub unsafe fn fetch_start(user: *const u8, length: usize) -> i64 {
+    if !crate::pv::present() {
+        return -38;
+    }
+    if user.is_null() || length > (*(&raw const FETCH_BLOB)).len() {
+        return -7;
+    }
+    let blob = (&raw mut FETCH_BLOB) as *mut u8;
+    core::ptr::copy_nonoverlapping(user, blob, length);
+    crate::pv::call(crate::pv::OP_FETCH_START, blob as u64, length as u64, 0, 0)
+}
+
+/// `-11` while the request runs, `-5` if the network failed, else `status << 32 | body length`.
+pub unsafe fn fetch_poll(job: u64) -> i64 {
+    crate::pv::call(crate::pv::OP_FETCH_POLL, job, 0, 0, 0)
+}
+
+/// `which`: 0 bytes received so far, 1 content length (0 if unknown), 2 header block length.
+pub unsafe fn fetch_info(job: u64, which: u64) -> i64 {
+    crate::pv::call(crate::pv::OP_FETCH_INFO, job, which, 0, 0)
+}
+
+/// Copies the next bytes of a finished request into `out`: `job_kind` is the job number, plus
+/// `1 << 32` for the body (the headers otherwise). Returns the count; 0 means everything was read.
+pub unsafe fn fetch_read(job_kind: u64, out: *mut u8, capacity: usize) -> i64 {
+    let bounce = (&raw mut FETCH_BOUNCE) as *mut u8;
+    let wanted = capacity.min((*(&raw const FETCH_BOUNCE)).len());
+    let got = crate::pv::call(crate::pv::OP_FETCH_READ, job_kind, bounce as u64, wanted as u64, 0);
+    if got > 0 {
+        core::ptr::copy_nonoverlapping(bounce, out, got as usize);
+    }
+    got
+}
+
+pub unsafe fn fetch_close(job: u64) -> i64 {
+    crate::pv::call(crate::pv::OP_FETCH_CLOSE, job, 0, 0, 0)
+}
+
 /// HTTPS GET through the emulator's host TLS offload (WinHTTP). On real hardware there is
 /// no TLS yet, so it fails honestly.
 pub unsafe fn get_https(host: &str, path: &str, out: &mut [u8]) -> Result<(u16, usize), &'static str> {
     if !crate::pv::present() {
         return Err("HTTPS needs TLS, which TinyOS does not have on real hardware yet");
     }
-    let mut request = [0u8; 320];
+    let mut request = [0u8; 2112];
     let mut length = 0usize;
     for part in [host.as_bytes(), &[0u8][..], path.as_bytes(), &[0u8][..]] {
         if length + part.len() > request.len() {
@@ -194,6 +238,9 @@ pub unsafe fn get_https(host: &str, path: &str, out: &mut [u8]) -> Result<(u16, 
 /// Plain-HTTP GET. Writes the response body to `out` and returns (status, body length).
 /// Follows up to four redirects; a redirect to https fails honestly because there is no TLS.
 pub unsafe fn get(host: &str, path: &str, out: &mut [u8]) -> Result<(u16, usize), &'static str> {
+    if host.len() > 95 || path.len() > 191 {
+        return Err("url too long");
+    }
     let mut host_buf = [0u8; 96];
     let mut path_buf = [0u8; 192];
     let hl = host.len().min(95);

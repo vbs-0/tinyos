@@ -5,10 +5,61 @@
 //! regular, bold and monospace — handed to it as bytes by the embedder. Italic is synthesised
 //! by shearing, small-caps and font families beyond monospace are out of scope for now.
 
+use crate::style::Transform;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+
+/// Walks the characters paint will actually draw for a source string. Normal text maps a
+/// non-breaking space to a space; preformatted text drops carriage returns and expands tabs to
+/// four spaces. Case transforms are applied here too, so a display item can keep pointing at the
+/// source range while paint reproduces the styled output without allocating a new string.
+pub fn for_each_display_char(text: &str, transform: Transform, preformatted: bool, mut f: impl FnMut(char)) {
+    let mut first = true;
+    for c in text.chars() {
+        let c = if preformatted {
+            if c == '\r' {
+                continue;
+            }
+            if c == '\t' {
+                for _ in 0..4 {
+                    f(' ');
+                }
+                first = false;
+                continue;
+            }
+            c
+        } else if c == '\u{a0}' {
+            ' '
+        } else {
+            c
+        };
+        match transform {
+            Transform::None => f(c),
+            Transform::Upper => {
+                for c in c.to_uppercase() {
+                    f(c);
+                }
+            }
+            Transform::Lower => {
+                for c in c.to_lowercase() {
+                    f(c);
+                }
+            }
+            Transform::Capitalize => {
+                if first {
+                    for c in c.to_uppercase() {
+                        f(c);
+                    }
+                } else {
+                    f(c);
+                }
+            }
+        }
+        first = false;
+    }
+}
 
 /// Which typeface a run of text uses.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -98,6 +149,16 @@ impl FontBook {
         for c in text.chars() {
             width += font.metrics(c, px).advance_width;
         }
+        Some((width + 0.5) as i32)
+    }
+
+    /// Measures the same character stream paint will draw, including whitespace expansion and
+    /// CSS case transforms, without building a transformed string.
+    pub fn measure_display(&self, text: &str, size: i32, face: Face, transform: Transform, preformatted: bool) -> Option<i32> {
+        let font = self.font(face)?;
+        let px = size as f32;
+        let mut width = 0.0f32;
+        for_each_display_char(text, transform, preformatted, |c| width += font.metrics(c, px).advance_width);
         Some((width + 0.5) as i32)
     }
 

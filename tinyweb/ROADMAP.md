@@ -20,8 +20,13 @@ chasms (CSS layout completeness, JavaScript).
 
 ## 1. Networking
 
-**Now:** the embedder fetches (TinyOS kernel sockets; HTTPS via the emulator's host TLS).
-Redirects are not followed, no cookies, no compression, no connection reuse, one fetch at a time.
+**Now (done):** `net.rs` is a no_std HTTP/1.1 client behind `Transport`/`Stream` traits the embedder
+implements: keep-alive pooling with one retry on a stale connection, chunked bodies, gzip and deflate
+(size capped), redirects with the correct method rules (301/302/303 become GET, 307/308 keep the
+body), and a cookie jar with domain, path, `Max-Age`/`Expires`, `Secure` and `HttpOnly` rules. The
+TinyOS app drives it over the kernel's TCP sockets for `http://`; `https://` still goes through the
+kernel's host-TLS fetch (GET only) because the emulator has no raw TLS stream yet. Not done: brotli,
+HTTP/2, a nonblocking event loop (fetches block the window while they run).
 
 **Design:** a small `no_std` HTTP/1.1 client inside the crate behind a stream trait the embedder
 implements (so TLS stays outside). Keep-alive with a tiny connection pool, gzip/deflate/br
@@ -45,12 +50,19 @@ mapping table, not the full WHATWG encoding crate). DOM mutation methods with st
 are the precondition for JavaScript: insertion/removal invalidates style and layout
 incrementally rather than re-parsing.
 
-**Bottleneck:** the layout atoms currently *clone every word* of text. Atoms must become
-(node, range) pairs into the DOM text — zero-copy — before profiling anything else.
+**Bottleneck (fixed):** layout atoms and text display items are now `(NodeId, byte range)` pairs
+into the DOM text, resolved only when paint needs the characters; generated labels use a
+layout-owned text arena. The next DOM scaling cliff is style resolution, not text copying.
 
 ## 3. CSS parser and style resolution
 
-**Now:** selectors with specificity/inheritance, `@media`, a sane property subset.
+**Now (done):** a rule index (id, class and tag buckets) keeps matching near O(nodes); computed
+styles are `Rc`-shared (a node with no matching rule reuses its parent's inherited style); custom
+properties with `var()`, `calc()`/`min()`/`max()`/`clamp()`, `:not`, `:is`/`:where`, `:nth-*`,
+`:checked`/`:disabled`, `:hover`/`:focus` (restyled only when the sheets use them), `::before` and
+`::after` with `content`, `@media` (range syntax, `and`/`or`/`not`), `@supports`, `@import`, `@layer`
+flattening, shorthand and logical properties. Style invalidation after a DOM mutation restyles only
+the touched subtrees. Not done: `@keyframes` end states, `@container`, counters, `::first-line`.
 
 **Design:** rule indexing (id/class buckets) so style resolution is not O(rules × nodes) —
 this is the first scaling cliff on real pages. Computed-style sharing: most nodes share most
@@ -60,8 +72,15 @@ completeness: `!important` layering, inheritance of the remaining properties, `v
 
 ## 4. Layout
 
-**Now:** block, inline, tables. Missing: floats, `position`, flexbox, grid — which is why modern
-pages fall apart linearly.
+**Now (done):** a transient box tree (anonymous blocks, table fix-ups, generated content, list
+markers, blockified items) feeds block flow with margin collapsing, floats and `clear`, BFC roots
+beside floats, `position` relative/absolute/fixed with `z-index` layers, inline layout on real
+baselines with inline-box backgrounds across line breaks, inline-block, flexbox (wrap, grow/shrink,
+`order`, gaps, alignment, auto margins), grid (`fr`, `minmax`, `repeat`, auto-fill, areas, spans,
+auto-placement), tables with `rowspan`/`colspan`, vertical alignment and collapsed borders, overflow
+clipping, `box-sizing`, min/max sizes. Measuring uses memoised dry runs so nested flex does not go
+exponential. Not done: `position: sticky` (acts as relative), multi-column, CSS transforms beyond
+`translate`, subtree layout caching (a refresh re-lays the whole page out).
 
 **Design, in order:**
 1. **Baseline-correct inline layout with real font metrics** (in progress) — everything else
@@ -78,12 +97,16 @@ and cache-friendly — keep it that way; do not introduce a persistent render tr
 
 ## 5. Rasterization and compositing
 
-**Now:** software raster into the framebuffer; correct, simple, single-threaded.
+**Now:** software raster into the framebuffer; correct, simple, single-threaded. Visible pages
+rasterize into 256 px content-hashed tiles held in a bounded LRU cache, so scrolling is a blit.
+Hashes are computed once when layout builds the display list; the GPU seam is `TileRef::Cpu|Gpu`
+with no GPU backend behind it.
 
 **Design:** the performance hierarchy, cheapest first:
-- **Don't repaint what didn't change.** Dirty rectangles for input feedback; tile cache for
+- **Don't repaint what didn't change.** Dirty rectangles for input feedback; the tile cache covers
   scrolling (scroll becomes a blit, not a repaint — the single biggest perceived-speed win).
-- **Don't raster what isn't visible.** The display list is already culled; extend to tiles.
+- **Don't raster what isn't visible.** The display list is already culled; only visible tiles are
+  rasterized.
 - **Make the hot loops vectorizable.** Alpha-blended blits and scaled image copies in
   SIMD-friendly form (x86_64 SSE2 is baseline; AVX2 behind runtime detection). Glyph coverage
   cache so text rasterizes once per glyph per size, not per frame.
@@ -96,13 +119,16 @@ code as C when loops are shaped right. Profile-driven, always.
 
 ## 6. JavaScript — the chasm
 
-**Design:** QuickJS (MIT, ~1 MB, ES2023-complete) behind a narrow embedding interface, not a
-Rust reimplementation — writing a competitive JS engine is a decade. The hard part is not the
-language, it is the DOM bindings: the arena DOM gains mutation methods, events dispatch through
-a small listener table, and re-style/re-layout happens incrementally per mutation. Execution
-model: the same single-threaded event loop as networking (§1), microtasks drained per the
-spec's simple cases. `fetch`/XHR, timers, then the DOM API surface sites actually use
-(querySelector, classList, innerHTML, addEventListener, style mutation).
+**Done, with a different engine than first planned.** The embedding app runs Boa (a pure-Rust
+ECMAScript engine) rather than QuickJS: the machine has no C toolchain for the musl target and the
+project's goal is Rust. The narrow interface survives: this crate stays `forbid(unsafe_code)` and
+knows nothing about JavaScript; it exposes mutation, queries, form state, event paths and hit
+testing, and the app (`apps/tinyweb/src/js.rs`) lends the page to about fifty id-based natives while
+a script runs. `prelude.js` builds `document`, elements, `classList`, `style`, `dataset`, events
+(capture, target, bubble, `on*` attributes), timers, `fetch`, `XMLHttpRequest`, storage, `URL`,
+`location` and stubs for the observer APIs. Verified in the guest (`pages/jstest.html`). Not done: ES
+modules, WebAssembly, canvas and WebGL, workers, `Intl` beyond a shim, per-script time budgets beyond
+Boa's loop and recursion limits.
 
 Honest expectation: this is the largest single item on this page, measured in months. It is
 also what separates a renderer from a browser. Everything above is ordered so that when JS
@@ -127,13 +153,13 @@ machine — already true for images, extend to everything.
 
 ## The order of attack
 
-1. TrueType text with correct metrics and a glyph cache (in progress)
-2. Zero-copy atoms + rule indexing (the cheap scaling fixes)
-3. Floats, then `position`
-4. HTTP/1.1 client: keep-alive, compression, cookies, redirects
-5. Tile cache + dirty-region scrolling
-6. Flexbox
-7. JavaScript + DOM mutation + events (the long pole; start after 3 lands)
-8. Incremental relayout (needed by 7, useful before)
+1. TrueType text with correct metrics and a glyph cache (done)
+2. Zero-copy atoms + rule indexing (done)
+3. Floats, then `position` (done)
+4. HTTP/1.1 client: keep-alive, compression, cookies, redirects (done for http; https waits for a TLS stream)
+5. Tile cache + dirty-region scrolling (tile cache done; a damage-rect API on top of the tile hashes is not)
+6. Flexbox and grid (done)
+7. JavaScript + DOM mutation + events (done on Boa)
+8. Incremental relayout (style invalidation is incremental; layout is a full pass)
 
 Each step ships working and tested. There is no big-bang rewrite anywhere in this plan.

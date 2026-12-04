@@ -77,6 +77,7 @@ extern "system" {
     fn EndPaint(hwnd: Hwnd, paint: *const [u64; 16]) -> i32;
     fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
     fn LoadCursorW(instance: *mut c_void, name: usize) -> *mut c_void;
+    fn LoadIconW(instance: *mut c_void, name: *const u16) -> *mut c_void;
     fn SetForegroundWindow(hwnd: Hwnd) -> i32;
     fn SetCursor(cursor: *mut c_void) -> *mut c_void;
     fn SetCapture(hwnd: Hwnd) -> Hwnd;
@@ -88,12 +89,43 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     fn Sleep(ms: u32);
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
 }
 
 #[link(name = "winmm")]
 extern "system" {
     fn timeBeginPeriod(period: u32) -> u32;
     fn timeEndPeriod(period: u32) -> u32;
+}
+
+type DwmSetWindowAttribute = unsafe extern "system" fn(Hwnd, u32, *const c_void, u32) -> i32;
+
+/// Ask DWM for the immersive dark title bar. Windows 10 20H1+ uses attribute 20; earlier
+/// Windows 10 builds use 19. Both fail harmlessly on a system without DWM.
+unsafe fn dark_title_bar(hwnd: Hwnd) {
+    let module = LoadLibraryW(wide("dwmapi.dll").as_ptr());
+    if module.is_null() {
+        return;
+    }
+    let function = GetProcAddress(module, b"DwmSetWindowAttribute\0".as_ptr());
+    if function.is_null() {
+        return;
+    }
+    let set_attribute: DwmSetWindowAttribute = core::mem::transmute(function);
+    let enabled: u32 = 1;
+    let value = &enabled as *const u32 as *const c_void;
+    let result = set_attribute(hwnd, 20, value, 4);
+    eprintln!("emu: dark title bar attribute 20 returned {result}");
+    if result != 0 {
+        eprintln!("emu: dark title bar attribute 19 returned {}", set_attribute(hwnd, 19, value, 4));
+    }
+    // Windows 11 also lets the caption match the guest's navy directly.
+    let caption: u32 = 0x001b_120d; // COLORREF is 0x00BBGGRR for #0d121b.
+    let text: u32 = 0x00ff_ffff;
+    eprintln!("emu: caption color returned {}", set_attribute(hwnd, 35, &caption as *const u32 as *const c_void, 4));
+    eprintln!("emu: caption text returned {}", set_attribute(hwnd, 36, &text as *const u32 as *const c_void, 4));
 }
 
 static HWND_SHARED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -264,13 +296,15 @@ pub fn run() {
     unsafe {
         let class_name = wide("TinyOSEmulator");
         let title = wide("TinyOS");
+        let instance = GetModuleHandleW(std::ptr::null());
+        let icon = LoadIconW(null_mut(), 1usize as *const u16);
         let class = WndClass {
             style: 0,
             proc_: window_proc,
             class_extra: 0,
             window_extra: 0,
-            instance: null_mut(),
-            icon: null_mut(),
+            instance,
+            icon,
             cursor: LoadCursorW(null_mut(), 32512),
             background: null_mut(),
             menu: std::ptr::null(),
@@ -281,14 +315,14 @@ pub fn run() {
             0,
             class_name.as_ptr(),
             title.as_ptr(),
-            0x00CF_0000 | 0x1000_0000, // WS_OVERLAPPEDWINDOW | WS_VISIBLE
+            0x00CF_0000, // WS_OVERLAPPEDWINDOW; shown after the dark title bar is set
             100,
             60,
             FB_WIDTH as i32 + 16,
             FB_HEIGHT as i32 + 39,
             null_mut(),
             null_mut(),
-            null_mut(),
+            instance,
             null_mut(),
         );
         if hwnd.is_null() {
@@ -296,8 +330,17 @@ pub fn run() {
             return;
         }
         HWND_SHARED.store(hwnd as usize, Ordering::SeqCst);
+        dark_title_bar(hwnd);
         ShowWindow(hwnd, 5);
+        dark_title_bar(hwnd);
         SetForegroundWindow(hwnd);
+        std::thread::spawn(|| {
+            Sleep(500);
+            let hwnd = HWND_SHARED.load(Ordering::SeqCst) as Hwnd;
+            if !hwnd.is_null() {
+                dark_title_bar(hwnd);
+            }
+        });
         std::thread::spawn(present_loop);
         let mut message = Msg { hwnd: null_mut(), message: 0, wparam: 0, lparam: 0, time: 0, x: 0, y: 0 };
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {

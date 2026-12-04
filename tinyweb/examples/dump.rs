@@ -11,8 +11,12 @@ fn main() {
     for item in &page.display_list().items {
         match item {
             Item::Rect { x, y, w, h, color } => println!("rect  {x},{y} {w}x{h} {color:08x}"),
-            Item::Text { x, y, text, size, color, .. } => println!("text  {x},{y} size {size} {color:08x} {text:?}"),
+            Item::Text { x, y, size, color, .. } => println!("text  {x},{y} size {size} {color:08x} {:?}", page.display_text(item).unwrap_or_default()),
             Item::Image { x, y, w, h, src, .. } => println!("image {x},{y} {w}x{h} {src}"),
+            other => {
+                let (x0, y0, x1, y1) = other.bounds();
+                println!("other {x0},{y0} {}x{}", x1 - x0, y1 - y0);
+            }
         }
     }
     println!("height {}", page.height());

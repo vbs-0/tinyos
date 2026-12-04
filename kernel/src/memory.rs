@@ -16,9 +16,53 @@ const LOW_MEMORY_RESERVED: u64 = 0x100_0000; // first 16 MiB - user mappings low
 static mut BITMAP: [u64; BITMAP_WORDS] = [0; BITMAP_WORDS];
 static mut FREE_FRAMES: u64 = 0;
 static mut IMAGE_BYTES: u64 = 0;
+static mut TOTAL_PAGES: u64 = 0;
+static mut USER_PAGES: u64 = 0;
+static mut BOOT_PAGES: u64 = 0;
 
 pub fn image_bytes() -> u64 {
     unsafe { IMAGE_BYTES }
+}
+
+/// Conventional RAM that exists, measured from the firmware memory map at boot (not inferred from
+/// the first free-frame reading, which under-reports it).
+pub fn total_pages() -> u64 {
+    unsafe { TOTAL_PAGES }
+}
+
+/// Frames handed out for user programs, both the boot shell and anything they map.
+pub fn user_pages() -> u64 {
+    unsafe { USER_PAGES }
+}
+
+/// Frames the kernel image and its own allocations own: total minus free minus user pages.
+pub fn kernel_pages() -> u64 {
+    unsafe { TOTAL_PAGES.saturating_sub(FREE_FRAMES).saturating_sub(USER_PAGES) }
+}
+
+/// The boot shell's resident frames: its ELF segments and 16 pages of stack.
+pub fn boot_pages() -> u64 {
+    unsafe { BOOT_PAGES }
+}
+
+/// Accounts `pages` frames to the boot shell.
+pub unsafe fn account_boot(delta_pages: i64) {
+    if delta_pages >= 0 {
+        BOOT_PAGES += delta_pages as u64;
+        USER_PAGES += delta_pages as u64;
+    } else {
+        BOOT_PAGES = BOOT_PAGES.saturating_sub((-delta_pages) as u64);
+        USER_PAGES = USER_PAGES.saturating_sub((-delta_pages) as u64);
+    }
+}
+
+/// Accounts `pages` frames to user programs. Called whenever the loader maps or unmaps them.
+pub unsafe fn account_user(delta_pages: i64) {
+    if delta_pages >= 0 {
+        USER_PAGES += delta_pages as u64;
+    } else {
+        USER_PAGES = USER_PAGES.saturating_sub((-delta_pages) as u64);
+    }
 }
 
 #[inline]
@@ -53,6 +97,7 @@ pub unsafe fn init(map: &MemoryMap, image_start: u64, image_end: u64) {
         *word = !0u64;
     }
     FREE_FRAMES = 0;
+    TOTAL_PAGES = 0;
 
     let mut index = 0usize;
     while index < map.count {
@@ -62,6 +107,9 @@ pub unsafe fn init(map: &MemoryMap, image_start: u64, image_end: u64) {
         if descriptor.memory_type == EFI_CONVENTIONAL_MEMORY {
             let start = descriptor.physical_start;
             let end = start + descriptor.number_of_pages * PAGE_SIZE;
+            if end <= (1u64 << 32) {
+                TOTAL_PAGES += descriptor.number_of_pages;
+            }
             let mut address = start;
             while address < end {
                 let overlaps_image = address < image_end && address + PAGE_SIZE > image_start;
@@ -74,6 +122,12 @@ pub unsafe fn init(map: &MemoryMap, image_start: u64, image_end: u64) {
         index += 1;
     }
 
+    serial::write_str("frames total: ");
+    serial::write_dec(TOTAL_PAGES);
+    serial::write_str(" (");
+    serial::write_dec(TOTAL_PAGES * PAGE_SIZE / (1024 * 1024));
+    serial::write_str(" MiB)
+");
     serial::write_str("frames free: ");
     serial::write_dec(FREE_FRAMES);
     serial::write_str(" (");

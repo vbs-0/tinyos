@@ -10,9 +10,9 @@ and runs the programs inside them. Installed software is stored separately in `d
 
 Requirements: Windows 10/11 with the "Windows Hypervisor Platform" feature enabled.
 
-Run `run.cmd` with the current `kernel.efi`, `emu.exe` and `disk.img` next to it. The checked-in
-`tinyos.zip` is an older demo. `run.cmd` opens the TinyOS desktop in the Windows Hypervisor
-Platform emulator.
+Double-click `TinyOS.exe` with the current `kernel.efi`, `emu.exe` and `disk.img` next to it. The
+launcher starts the Windows Hypervisor Platform emulator without a console window. `tinyos.zip`
+contains the same launcher and files for copying elsewhere.
 
 ```
 tinyos> pkg update
@@ -91,7 +91,7 @@ user/      ring-3 shell (loaded from the disk image)
 emu/       Windows emulator: WHPX boot, devices, window, screenshot
 scripts/   build, disk image, release and test harnesses
 docs/      design (EGM), drift reports, reviews, case study, evidence images
-release/   tinyos.zip (kernel, emu.exe, disk image, launchers)
+release/   tinyos.zip (kernel, emu.exe, TinyOS.exe launcher, disk image)
 ```
 
 ## Honest limits

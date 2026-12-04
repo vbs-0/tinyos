@@ -4,5 +4,12 @@ name = "emu"
 version = "0.1.0"
 edition = "2021"
 
+[[bin]]
+name = "emu"
+path = "src/main.rs"
+
+[[bin]]
+name = "TinyOS"
+path = "src/bin/tinyos.rs"
+
 [dependencies]
-miniz_oxide = "0.9.1"

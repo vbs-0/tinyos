@@ -384,6 +384,9 @@ struct Devices {
     ram: *mut u8,
     disk: Option<std::fs::File>,
     sockets: Vec<Option<TcpStream>>,
+    jobs: Vec<Option<std::sync::Arc<crate::fetch::Job>>>,
+    /// How much of each job's headers (0) and body (1) the guest has read so far.
+    cursors: Vec<[usize; 2]>,
     poweroff: bool,
     out: std::io::Stdout,
 }
@@ -448,44 +451,13 @@ impl Devices {
                 }
                 0
             }
-            50 => {
-                // Web view: navigate to the URL in guest memory (a = address, b = length).
-                let Some(url) = self.slice(a, b as usize) else { return -14 };
-                crate::webview::navigate(&String::from_utf8_lossy(url));
-                0
-            }
-            51 => {
-                // Web view: copy the newest picture to guest memory (a = buffer, b = capacity in
-                // words, c = last frame number seen).
-                let Some(out) = self.slice(a, b as usize * 4) else { return -14 };
-                crate::webview::copy_frame(out, b as usize, c)
-            }
-            53 => {
-                // Web view: the current page address (a = buffer, b = capacity).
-                let Some(out) = self.slice(a, b as usize) else { return -14 };
-                crate::webview::copy_url(out)
-            }
-            52 => {
-                // Web view input: a = kind (0 move, 1 down, 2 up, 3 wheel, 4 key, 5 back,
-                // 6 reload, 7 resize), b = x or key or width, c = y or height | wheel << 32.
-                let (x, y, delta) = (b as u32 as i32, c as u32 as i32, (c >> 32) as u32 as i32);
-                match a {
-                    0..=3 => crate::webview::mouse(a as u32, x, y, delta),
-                    4 => crate::webview::key(b as u32),
-                    5 => crate::webview::back(),
-                    6 => crate::webview::reload(),
-                    7 => crate::webview::resize(b as usize, c as u32 as usize),
-                    _ => {}
-                }
-                0
-            }
             41 => std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|elapsed| elapsed.as_secs() as i64)
                 .unwrap_or(0),
             40 => {
-                // HTTPS fetch through host TLS: a = guest "host /path", b = out buffer, c = capacity.
-                let Some(request) = self.slice(a, 512) else { return -14 };
+                // HTTPS fetch through host TLS: a = guest "host NUL /path", b = out buffer, c = capacity.
+                let Some(request) = self.slice(a, 2112) else { return -14 };
                 let end = request.iter().position(|b| *b == 0).unwrap_or(request.len());
                 let host = String::from_utf8_lossy(&request[..end]).to_string();
                 let rest = &request[end.saturating_add(1)..];
@@ -568,6 +540,64 @@ impl Devices {
             11 => {
                 self.poweroff = true;
                 0
+            }
+            50 => {
+                // Start an asynchronous HTTP(S) request: a = guest request blob, b = its length.
+                let Some(blob) = self.slice(a, b as usize) else { return -14 };
+                let Some(job) = crate::fetch::start(blob) else { return -22 };
+                let slot = match self.jobs.iter().position(|j| j.is_none()) {
+                    Some(slot) => slot,
+                    None => {
+                        self.jobs.push(None);
+                        self.cursors.push([0; 2]);
+                        self.jobs.len() - 1
+                    }
+                };
+                self.jobs[slot] = Some(job);
+                self.cursors[slot] = [0; 2];
+                slot as i64
+            }
+            51 => {
+                // Poll a request: -11 while it runs, -5 if the network failed, else status << 32 | body length.
+                let Some(job) = self.jobs.get(a as usize).and_then(|j| j.clone()) else { return -9 };
+                if !job.done.load(Ordering::SeqCst) {
+                    return -11;
+                }
+                if job.failed.load(Ordering::SeqCst) {
+                    return -5;
+                }
+                let reply = job.result.lock().unwrap();
+                ((reply.status as i64) << 32) | reply.body.len() as i64
+            }
+            52 => {
+                // Read the next bytes of a finished request: a = job | kind << 32 (0 headers, 1 body).
+                let (index, kind) = ((a & 0xFFFF_FFFF) as usize, ((a >> 32) & 1) as usize);
+                let Some(job) = self.jobs.get(index).and_then(|j| j.clone()) else { return -9 };
+                let Some(out) = self.slice(b, c as usize) else { return -14 };
+                let reply = job.result.lock().unwrap();
+                let data = if kind == 0 { &reply.headers } else { &reply.body };
+                let cursor = &mut self.cursors[index][kind];
+                let count = out.len().min(data.len().saturating_sub(*cursor));
+                out[..count].copy_from_slice(&data[*cursor..*cursor + count]);
+                *cursor += count;
+                count as i64
+            }
+            53 => {
+                // Forget a request, cancelling it if it is still running.
+                if let Some(job) = self.jobs.get_mut(a as usize).and_then(|slot| slot.take()) {
+                    job.cancel.store(true, Ordering::SeqCst);
+                }
+                0
+            }
+            54 => {
+                // Facts about a request: b = 0 bytes received, 1 content length (0 unknown), 2 header block length.
+                let Some(job) = self.jobs.get(a as usize).and_then(|j| j.clone()) else { return -9 };
+                match b {
+                    0 => job.received.load(Ordering::SeqCst) as i64,
+                    1 => job.total.load(Ordering::SeqCst) as i64,
+                    2 => job.result.lock().unwrap().headers.len() as i64,
+                    _ => -22,
+                }
             }
             14 => {
                 let Some(buffer) = self.slice(a, b as usize) else { return -14 };
@@ -768,7 +798,7 @@ fn run_vm(pe: Vec<u8>, disk: Option<std::fs::File>) -> Result<(), String> {
         // Return address for efi_main: zero.
         guest[(STACK_TOP - 8) as usize..STACK_TOP as usize].fill(0);
 
-        let mut devices = Devices { ram, disk, sockets: Vec::new(), poweroff: false, out: std::io::stdout() };
+        let mut devices = Devices { ram, disk, sockets: Vec::new(), jobs: Vec::new(), cursors: Vec::new(), poweroff: false, out: std::io::stdout() };
         let mut exit = [0u8; 512];
         let mut result = Ok(());
         let mut halts = 0u32;

@@ -23,7 +23,7 @@ const BRK_LIMIT: u64 = 64 * 1024 * 1024;
 const MMAP_BASE: u64 = 0x42_0000_0000;
 const STACK_TOP: u64 = 0x43_0000_0000;
 const INTERP_BASE: u64 = 0x45_0000_0000;
-const STACK_PAGES: u64 = 128;
+const STACK_PAGES: u64 = 2048;
 
 static mut ACTIVE: bool = false;
 static mut LOAD_PAGES: u64 = 0;
@@ -31,6 +31,8 @@ static mut INTERP_PAGES: u64 = 0;
 static mut BRK_CUR: u64 = BRK_BASE;
 static mut BRK_MAPPED: u64 = BRK_BASE;
 static mut MMAP_NEXT: u64 = MMAP_BASE;
+static mut BRK_PAGES: u64 = 0;
+static mut MMAP_PAGES: u64 = 0;
 static mut NAME: [u8; 24] = [0; 24];
 static mut NAME_LEN: usize = 0;
 static mut RANDOM: u64 = 0x2545_F491_4F6C_DD1D;
@@ -41,6 +43,12 @@ pub fn name() -> &'static [u8] {
 
 pub fn active() -> bool {
     unsafe { ACTIVE }
+}
+
+/// Frames the running child has mapped: ELF segments, the program break and `mmap` ranges. The
+/// stack is counted separately because it exists for the lifetime of the child.
+pub fn mapped_pages() -> u64 {
+    unsafe { LOAD_PAGES + INTERP_PAGES + BRK_PAGES + MMAP_PAGES }
 }
 
 unsafe fn rd16(base: &[u8], at: usize) -> u16 {
@@ -274,6 +282,8 @@ pub unsafe fn run(elf: &[u8], args: &[&[u8]]) -> i64 {
     BRK_MAPPED = BRK_BASE;
     MMAP_NEXT = MMAP_BASE;
     LOAD_PAGES = 0;
+    BRK_PAGES = 0;
+    MMAP_PAGES = 0;
     crate::tty::reset();
     let result = match load(elf) {
         Ok(loaded) => {
@@ -282,6 +292,7 @@ pub unsafe fn run(elf: &[u8], args: &[&[u8]]) -> i64 {
             match build_stack(&loaded, args) {
                 Ok(sp) => {
                     ACTIVE = true;
+                    memory::account_user((mapped_pages() + STACK_PAGES) as i64);
                     syscall_stack_ptr = stack_b_top();
                     let status = run_child(loaded.entry, sp);
                     syscall_stack_ptr = stack_a_top();
@@ -297,11 +308,13 @@ pub unsafe fn run(elf: &[u8], args: &[&[u8]]) -> i64 {
     crate::tty::reset();
     crate::desktop::term_reset_modes();
     crate::gfx::close();
+    let pages = mapped_pages() + STACK_PAGES;
     paging::unmap_free(LOAD_BASE, LOAD_PAGES);
     paging::unmap_free(INTERP_BASE, INTERP_PAGES);
     paging::unmap_free(BRK_BASE, (BRK_MAPPED - BRK_BASE) / 4096);
     paging::unmap_free(MMAP_BASE, (MMAP_NEXT - MMAP_BASE) / 4096);
     paging::unmap_free(STACK_TOP - STACK_PAGES * 4096, STACK_PAGES);
+    memory::account_user(-(pages as i64));
     wrmsr(0xC000_0100, 0);
     result
 }
@@ -323,6 +336,7 @@ pub unsafe fn sys_brk(request: u64) -> u64 {
         if !map_range(BRK_MAPPED, target - BRK_MAPPED, true, false) {
             return BRK_CUR;
         }
+        BRK_PAGES += (target - BRK_MAPPED) / 4096;
         BRK_MAPPED = target;
     }
     BRK_CUR = request;
@@ -341,10 +355,19 @@ pub unsafe fn sys_mmap(address: u64, length: u64, prot: u64, flags: u64, fd: u64
         MMAP_NEXT += size;
         base
     };
+    let mut fresh = 0u64;
+    let mut probe = base;
+    while probe < base + size {
+        if !page_present(probe) {
+            fresh += 1;
+        }
+        probe += 4096;
+    }
     let mapped = map_range(base, size, true, prot & 4 != 0);
     if !mapped {
         return -12;
     }
+    MMAP_PAGES += fresh;
     if flags & 0x10 != 0 {
         // MAP_FIXED replaces whatever was there, so the range starts zeroed (musl maps a
         // library's .bss this way over memory it reserved earlier).
@@ -392,7 +415,15 @@ pub unsafe fn sys_mremap(old_address: u64, old_size: u64, new_size: u64, flags: 
         page += 1;
     }
     if free_after && old_address >= MMAP_BASE && old_address + new_pages * 4096 <= STACK_TOP {
-        return if map_range(old_address + old_pages * 4096, (new_pages - old_pages) * 4096, true, false) { old_address as i64 } else { -12 };
+        if !map_range(old_address + old_pages * 4096, (new_pages - old_pages) * 4096, true, false) {
+            return -12;
+        }
+        // The mapping now ends above where the bump pointer last stood. Without this the
+        // next mmap would be placed inside this one and silently remap its pages, which
+        // corrupts whatever the grown buffer holds (musl's realloc hits this on big Vecs).
+        MMAP_PAGES += new_pages - old_pages;
+        MMAP_NEXT = MMAP_NEXT.max(old_address + new_pages * 4096);
+        return old_address as i64;
     }
     if flags & 1 == 0 || old_address < MMAP_BASE || old_address >= STACK_TOP {
         return -12;
@@ -405,12 +436,23 @@ pub unsafe fn sys_mremap(old_address: u64, old_size: u64, new_size: u64, flags: 
     }
     core::ptr::copy_nonoverlapping(old_address as *const u8, base as *mut u8, (old_pages * 4096) as usize);
     paging::unmap_free(old_address, old_pages);
+    MMAP_PAGES = MMAP_PAGES.saturating_sub(old_pages).saturating_add(new_pages);
     base as i64
 }
 
 pub unsafe fn sys_munmap(address: u64, length: u64) -> i64 {
     if address >= MMAP_BASE && address < STACK_TOP && address & 0xFFF == 0 {
-        paging::unmap_free(address, (length + 0xFFF) / 4096);
+        let pages = (length + 0xFFF) / 4096;
+        let mut present = 0u64;
+        let mut page = 0;
+        while page < pages {
+            if page_present(address + page * 4096) {
+                present += 1;
+            }
+            page += 1;
+        }
+        paging::unmap_free(address, pages);
+        MMAP_PAGES = MMAP_PAGES.saturating_sub(present);
     }
     0
 }

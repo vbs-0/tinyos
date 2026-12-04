@@ -560,10 +560,28 @@ pub unsafe fn getdents(fd: usize, buffer: *mut u8, length: usize) -> i64 {
 }
 
 pub unsafe fn processes(buffer: *mut u8, length: usize) -> i64 {
-    let text = b"  PID  STATE  NAME\n    1  run    sh\n";
-    let count = text.len().min(length);
-    core::ptr::copy_nonoverlapping(text.as_ptr(), buffer, count);
-    count as i64
+    use core::fmt::Write;
+    struct Out<'a> {
+        bytes: &'a mut [u8],
+        at: usize,
+    }
+    impl Write for Out<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            for byte in s.bytes() {
+                if self.at < self.bytes.len() {
+                    self.bytes[self.at] = byte;
+                    self.at += 1;
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut out = Out { bytes: core::slice::from_raw_parts_mut(buffer, length), at: 0 };
+    let _ = writeln!(out, "  PID  STATE  CPU%  RSS_KB  NAME").ok();
+    for proc in crate::proc::snapshot().into_iter().flatten() {
+        let _ = writeln!(out, "{:5}  {:5}  {:3}  {:7}  {}", proc.pid, proc.state, proc.cpu, proc.pages * 4, proc.name).ok();
+    }
+    out.at as i64
 }
 
 pub unsafe fn package_list(buffer: *mut u8, length: usize) -> i64 {

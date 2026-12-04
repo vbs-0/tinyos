@@ -29,7 +29,7 @@ pub trait Cache {
 /// The smallest budget a high-hit-rate cache keeps under pressure, in bytes.
 const HIT_FLOOR: usize = 64 * 1024;
 /// Budgets only move when the change exceeds this fraction of the current budget.
-const HYSTERESIS_PERMil: u32 = 150;
+const HYSTERESIS_PERMIL: u32 = 150;
 
 pub struct Governor {
     /// Total bytes the caches may hold at zero pressure. The embedder picks this from real RAM.
@@ -68,7 +68,7 @@ impl Governor {
             // Hysteresis: ignore small moves, they cost eviction work for no benefit.
             let current = cache.size();
             let delta = budget.abs_diff(current);
-            if delta < current / 1000 * HYSTERESIS_PERMil as usize + 1024 {
+            if delta < current / 1000 * HYSTERESIS_PERMIL as usize + 1024 {
                 budget = current;
             }
             budgets.push(budget);

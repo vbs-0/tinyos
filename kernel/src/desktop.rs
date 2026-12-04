@@ -70,7 +70,7 @@ fn app_size(app: App) -> (i32, i32) {
         App::Terminal => (COLS as i32 * 8 + 2 * TERM_PAD + 2, ROWS as i32 * 16 + TITLE + 2 * TERM_PAD + 1),
         App::Files => (560, 460),
         App::Software => (640, 470),
-        App::Monitor => (460, 340),
+        App::Monitor => (480, 400),
         App::Tasks => (460, 280),
         App::Network => (440, 300),
         App::Editor => (720, 520),
@@ -126,7 +126,6 @@ static mut HOVER_MX: i32 = -1;
 static mut HOVER_MY: i32 = -1;
 static mut BLINK_PHASE: bool = false;
 static mut BOOT_TSC: u64 = 0;
-static mut BOOT_FRAMES: u64 = 0;
 pub static mut SYSCALLS: u64 = 0;
 static mut HISTORY: [u8; 60] = [0; 60];
 
@@ -282,7 +281,6 @@ pub unsafe fn init(info: GopInfo) {
     BOOT_TSC = _rdtsc();
     FILE_DIR[0] = b'/';
     FILE_DIR_LEN = 1;
-    BOOT_FRAMES = memory::free_frames();
     let (w, h) = app_size(App::Terminal);
     WINS[0] = Win { open: true, min: false, max: false, restore: (0, 0, 0, 0), app: App::Terminal, x: 112, y: 24, w, h };
     let (w, h) = app_size(App::Monitor);
@@ -1304,697 +1302,6 @@ unsafe fn editor_insert(byte: u8) {
     EDIT_CURSOR += 1;
     EDIT_DIRTY = true;
 }
-// ---------------------------------------------------------------- browser
-
-fn ci_starts(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
-}
-
-fn find_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if haystack.len() < needle.len() {
-        return None;
-    }
-    (0..=haystack.len() - needle.len()).find(|&i| haystack[i..i + needle.len()].eq_ignore_ascii_case(needle))
-}
-
-/// Extracts the href out of an `<a ...>` tag body into LINKS[slot]. Returns the length on
-/// success. javascript: and bare fragment links are skipped - they do not navigate.
-unsafe fn extract_href(tag: &[u8], slot: usize) -> Option<usize> {
-    let mut at = 0usize;
-    while at + 4 < tag.len() {
-        if tag[at..at + 4].eq_ignore_ascii_case(b"href") {
-            at += 4;
-            while at < tag.len() && matches!(tag[at], b' ' | b'=' | b'\t' | b'\n' | b'\r') {
-                at += 1;
-            }
-            if at >= tag.len() {
-                return None;
-            }
-            let quote = tag[at];
-            let (start, end) = if quote == b'"' || quote == b'\'' {
-                let start = at + 1;
-                let end = tag[start..].iter().position(|b| *b == quote).map(|p| start + p).unwrap_or(tag.len());
-                (start, end)
-            } else {
-                let start = at;
-                let end = tag[start..].iter().position(|b| *b == b' ' || *b == b'\t').map(|p| start + p).unwrap_or(tag.len());
-                (start, end)
-            };
-            let value = &tag[start..end.min(tag.len())];
-            if value.is_empty() || ci_starts(value, b"javascript:") || value[0] == b'#' {
-                return None;
-            }
-            let n = value.len().min(95);
-            (&raw mut LINKS as *mut u8).add(slot * 96).copy_from_nonoverlapping(value.as_ptr(), n);
-            LINK_LENGTHS[slot] = n;
-            return Some(n);
-        }
-        at += 1;
-    }
-    None
-}
-
-const PAGE_SIZE: usize = 65536;
-static mut PAGE: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
-static mut PAGE_LEN: usize = 0;
-static mut URL: [u8; 96] = [0; 96];
-static mut URL_LEN: usize = 0;
-static mut BROWSE_STATUS: [u8; 72] = [0; 72];
-static mut BROWSE_STATUS_LEN: usize = 0;
-static mut BROWSE_SCROLL: usize = 0;
-static mut BROWSE_LINES: usize = 0;
-static mut LINKS: [[u8; 96]; 16] = [[0; 96]; 16];
-static mut LINK_LENGTHS: [usize; 16] = [0; 16];
-static mut LINK_COUNT: usize = 0;
-static mut LINK_SELECTED: usize = 0;
-static mut URL_FRESH: bool = true;
-static mut PAGE_HISTORY: [[u8; 96]; 8] = [[0; 96]; 8];
-static mut PAGE_HISTORY_LENGTHS: [usize; 8] = [0; 8];
-static mut PAGE_HISTORY_COUNT: usize = 0;
-static mut CURRENT_LINK: usize = 16;
-
-/// Screen-cell to link-index map, rebuilt every frame as the page renders. A cell holds
-/// link index + 1, or zero for non-link text. Clicks look up their cell here.
-const GRID_COLS: usize = 160;
-const GRID_ROWS: usize = 48;
-static mut LINK_GRID: [u8; GRID_COLS * GRID_ROWS] = [0; GRID_COLS * GRID_ROWS];
-
-unsafe fn browse_status(args: core::fmt::Arguments) {
-    let text = line(args);
-    let n = text.length.min(72);
-    (&raw mut BROWSE_STATUS as *mut u8).copy_from_nonoverlapping(text.data.as_ptr(), n);
-    BROWSE_STATUS_LEN = n;
-}
-
-static mut LOAD_PENDING: bool = false;
-
-/// Queues a page load. Fetching blocks the whole system while the page downloads, so it runs
-/// after the next frame is drawn: the window and a "Loading" status appear immediately.
-unsafe fn browser_load() {
-    if web_active() {
-        web_navigate_input();
-        return;
-    }
-    LOAD_PENDING = true;
-    browse_status(format_args!("Loading..."));
-    DIRTY = true;
-}
-
-unsafe fn browser_fetch() {
-    if URL_LEN > 0 && PAGE_HISTORY_COUNT < 8 {
-        let slot = PAGE_HISTORY_COUNT;
-        core::ptr::copy_nonoverlapping((&raw const URL) as *const u8, (&raw mut PAGE_HISTORY as *mut u8).add(slot * 96), URL_LEN);
-        PAGE_HISTORY_LENGTHS[slot] = URL_LEN;
-        PAGE_HISTORY_COUNT += 1;
-    }
-    let url_bytes = core::slice::from_raw_parts((&raw const URL) as *const u8, URL_LEN);
-    let url = match core::str::from_utf8(url_bytes) {
-        Ok(url) => url,
-        Err(_) => {
-            browse_status(format_args!("Invalid URL"));
-            return;
-        }
-    };
-    let secure = ci_starts(url_bytes, b"https://");
-    let url = if secure { &url[8..] } else if ci_starts(url_bytes, b"http://") { &url[7..] } else { url };
-    let url = url.split('#').next().unwrap_or("");
-    let mut query_path = [0u8; 96];
-    let (host, path) = match url.find(['/', '?']) {
-        Some(at) if url.as_bytes()[at] == b'?' => {
-            let query = &url.as_bytes()[at..];
-            query_path[0] = b'/';
-            query_path[1..1 + query.len()].copy_from_slice(query);
-            (&url[..at], core::str::from_utf8_unchecked(&query_path[..1 + query.len()]))
-        }
-        Some(at) => (&url[..at], &url[at..]),
-        None => (url, "/"),
-    };
-    if host.is_empty() {
-        PAGE_LEN = 0;
-        LINK_COUNT = 0;
-        browse_status(format_args!("Invalid URL"));
-        URL_FRESH = true;
-        DIRTY = true;
-        return;
-    }
-    let page = core::slice::from_raw_parts_mut((&raw mut PAGE) as *mut u8, PAGE_SIZE);
-    LINK_COUNT = 0;
-    LINK_SELECTED = 0;
-    CURRENT_LINK = 16;
-    let fetched = if secure { net::get_https(host, path, page) } else { net::get(host, path, page) };
-    match fetched {
-        Ok((status, length)) => {
-            PAGE_LEN = length;
-            BROWSE_SCROLL = 0;
-            browse_status(format_args!("{} {} - {} bytes", if secure { "HTTPS" } else { "HTTP" }, status, length));
-        }
-        Err(reason) => {
-            PAGE_LEN = 0;
-            browse_status(format_args!("Failed: {}", reason));
-        }
-    }
-    URL_FRESH = true;
-    DIRTY = true;
-}
-
-pub unsafe fn browser_open(url: &str) {
-    let n = url.len().min(95);
-    (&raw mut URL as *mut u8).copy_from_nonoverlapping(url.as_ptr(), n);
-    URL_LEN = n;
-    browser_load();
-    open_app(App::Browser);
-}
-
-// ---------------------------------------------------------------- host web view
-// Under the emulator the Browser shows a real picture of the page, rendered by the PC's Chrome or
-// Edge (see emu/src/webview.rs): JavaScript, CSS and images all work. Without a host browser, and
-// on real hardware, the Browser keeps its own text renderer.
-
-const WEB_MAX_PIXELS: usize = 1280 * 800;
-const WEB_TOP: i32 = 40;
-static mut WEB_STATE: u8 = 0; // 0 not started, 1 active, 2 unavailable
-static mut WEB_PIXELS: u64 = 0;
-static mut WEB_SEQ: u64 = 0;
-static mut WEB_W: i32 = 0;
-static mut WEB_H: i32 = 0;
-static mut WEB_LOADING: bool = false;
-static mut WEB_FOCUS_PAGE: bool = false;
-static mut WEB_LAST_POLL: u64 = 0;
-static mut WEB_VIEW: (i32, i32) = (0, 0);
-static mut WEB_DOWN: bool = false;
-static mut WEB_PREVIOUS: u8 = 0;
-static mut WEB_LAST_MOVE: (i32, i32) = (-1, -1);
-static mut WEB_URL_FROM_HOST: bool = false;
-
-unsafe fn web_active() -> bool {
-    WEB_STATE == 1
-}
-
-/// Sets up the picture buffer the first time the Browser opens under the emulator.
-unsafe fn web_start() -> bool {
-    if WEB_STATE == 0 {
-        WEB_STATE = 2;
-        if pv::present() {
-            if let Some(address) = memory::alloc_contiguous((WEB_MAX_PIXELS * 4).div_ceil(4096)) {
-                WEB_PIXELS = address;
-                WEB_STATE = 1;
-            }
-        }
-    }
-    WEB_STATE == 1
-}
-
-fn web_append(target: &mut [u8; 384], length: &mut usize, bytes: &[u8]) {
-    for &byte in bytes {
-        if *length < target.len() {
-            target[*length] = byte;
-            *length += 1;
-        }
-    }
-}
-
-/// Turns what was typed in the address bar into a URL: an address stays one, words become a search.
-unsafe fn web_navigate_input() {
-    let input = core::slice::from_raw_parts((&raw const URL) as *const u8, URL_LEN);
-    let mut target = [0u8; 384];
-    let mut length = 0usize;
-    if ci_starts(input, b"http://") || ci_starts(input, b"https://") {
-        web_append(&mut target, &mut length, input);
-    } else if input.contains(&b' ') || !input.contains(&b'.') {
-        web_append(&mut target, &mut length, b"https://www.google.com/search?q=");
-        for &byte in input {
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-                web_append(&mut target, &mut length, &[byte]);
-            } else if byte == b' ' {
-                web_append(&mut target, &mut length, b"+");
-            } else {
-                const HEX: &[u8; 16] = b"0123456789ABCDEF";
-                web_append(&mut target, &mut length, &[b'%', HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]]);
-            }
-        }
-    } else {
-        web_append(&mut target, &mut length, b"https://");
-        web_append(&mut target, &mut length, input);
-    }
-    pv::web_navigate(&target[..length]);
-    WEB_LOADING = true;
-    DIRTY = true;
-}
-
-/// Fetches the newest picture a few times a second and keeps the page viewport the size of the window.
-unsafe fn web_poll(now: u64) {
-    if !web_active() || now.wrapping_sub(WEB_LAST_POLL) < 16 * CYCLES_PER_MS {
-        return;
-    }
-    WEB_LAST_POLL = now;
-    let Some(index) = find_open(App::Browser).filter(|&i| !WINS[i].min) else { return };
-    let (_, _, cw, ch) = content(&WINS[index]);
-    let view = (cw.clamp(320, 1272), (ch - WEB_TOP).clamp(200, 728));
-    if view != WEB_VIEW {
-        WEB_VIEW = view;
-        pv::web_input(7, view.0, view.1, 0);
-    }
-    let result = pv::web_frame(WEB_PIXELS as *mut u32, WEB_MAX_PIXELS, WEB_SEQ);
-    if result < 0 {
-        WEB_STATE = 2;
-        browse_status(format_args!("No Chrome or Edge on this PC: text only"));
-        browser_load();
-    } else if result > 0 {
-        WEB_SEQ = (result >> 25) as u64;
-        WEB_LOADING = (result >> 24) & 1 != 0;
-        WEB_W = ((result >> 12) & 0xFFF) as i32;
-        WEB_H = (result & 0xFFF) as i32;
-        if WEB_FOCUS_PAGE {
-            // The address bar follows the page unless the user is editing it.
-            let mut address = [0u8; 200];
-            let length = pv::web_url(address.as_mut_ptr(), address.len()).clamp(0, 95) as usize;
-            if length > 0 {
-                (&raw mut URL as *mut u8).copy_from_nonoverlapping(address.as_ptr(), length);
-                URL_LEN = length;
-                URL_FRESH = true;
-                WEB_URL_FROM_HOST = true;
-            }
-        }
-        DIRTY = true;
-    }
-}
-
-unsafe fn draw_web(cx: i32, cy: i32, cw: i32, ch: i32) {
-    let top = cy + WEB_TOP;
-    if WEB_SEQ == 0 {
-        say(cx + 16, top + 16, MUTED, format_args!("Starting the browser on this PC..."));
-        return;
-    }
-    if WEB_LOADING {
-        say(cx + cw - 270, cy + 14, GREEN, format_args!("Loading..."));
-    }
-    let width = WEB_W.min(cw);
-    let pixels = WEB_PIXELS as *const u32;
-    for row in 0..WEB_H.min(ch - WEB_TOP) {
-        let y = top + row;
-        let x0 = cx.max(0);
-        let count = (width - (x0 - cx)).min(SW - x0);
-        if y < 0 || y >= SH || count <= 0 {
-            continue;
-        }
-        core::ptr::copy_nonoverlapping(pixels.add((row * WEB_W + (x0 - cx)) as usize), back().add((y * SW + x0) as usize), count as usize);
-    }
-}
-
-/// Forwards pointer movement, clicks and the wheel over the page to the host browser.
-unsafe fn web_pointer(buttons: u8, wheel: i8) {
-    let pressed = buttons & !WEB_PREVIOUS & 1;
-    WEB_PREVIOUS = buttons & 1;
-    let Some(index) = find_open(App::Browser).filter(|_| web_active() && WEB_SEQ > 0) else {
-        WEB_DOWN = false;
-        return;
-    };
-    let window = WINS[index];
-    let (cx, cy, _, _) = content(&window);
-    let (x, y) = (MX - cx, MY - (cy + WEB_TOP));
-    let over = !window.min && x >= 0 && y >= 0 && x < WEB_W && y < WEB_H && window_at(MX, MY) == Some(index);
-    let (x, y) = (x.clamp(0, WEB_W - 1), y.clamp(0, WEB_H - 1));
-    if (over || WEB_DOWN) && (MX, MY) != WEB_LAST_MOVE {
-        WEB_LAST_MOVE = (MX, MY);
-        pv::web_input(0, x, y, 0);
-    }
-    if pressed != 0 && over {
-        WEB_DOWN = true;
-        WEB_FOCUS_PAGE = true;
-        pv::web_input(1, x, y, 0);
-    } else if buttons & 1 == 0 && WEB_DOWN {
-        WEB_DOWN = false;
-        pv::web_input(2, x, y, 0);
-    }
-    if wheel != 0 && over {
-        pv::web_input(3, x, y, wheel as i32);
-    }
-}
-
-unsafe fn draw_browser(cx: i32, cy: i32, cw: i32, ch: i32, focused: bool) {
-    rect(cx, cy, cw, ch, 0x000D_121B);
-    rect(cx + 8, cy + 8, cw - 16, 24, 0x0018_2233);
-    frame(cx + 8, cy + 8, cw - 16, 24, 0x0030_3A4D);
-    let url = core::slice::from_raw_parts((&raw const URL) as *const u8, URL_LEN);
-    // Only the part of the address that fits left of the buttons: the start of a page's own
-    // address, the end of what is being typed.
-    let room = ((cw - 172 - 22) / 8).max(8) as usize;
-    let url = if url.len() > room && !URL_FRESH { &url[url.len() - room..] } else { &url[..url.len().min(room)] };
-    text(cx + 14, cy + 12, url, TEXT);
-    if focused && (uptime_ms() / 500) % 2 == 0 {
-        rect(cx + 14 + url.len() as i32 * 8, cy + 12, 2, 16, TEXT);
-    }
-    button(cx + cw - 172, cy + 8, 72, 24, "Back", 0x0040_4D66);
-    button(cx + cw - 92, cy + 8, 76, 24, "Reload", ACCENT);
-    if web_active() {
-        rect(cx, cy + 38, cw, 1, 0x0030_3A4D);
-        draw_web(cx, cy, cw, ch);
-        return;
-    }
-    let status = core::slice::from_raw_parts((&raw const BROWSE_STATUS) as *const u8, BROWSE_STATUS_LEN);
-    say(cx + cw - 176, cy + ch - 18, GREEN, format_args!("{}", core::str::from_utf8_unchecked(status)));
-    rect(cx, cy + 38, cw, 1, 0x0030_3A4D);
-
-    let cols = ((cw - 16) / 8).max(8) as usize;
-    let rows = ((ch - 52) / 16).max(1) as usize;
-    let page = core::slice::from_raw_parts((&raw const PAGE) as *const u8, PAGE_LEN);
-    (&raw mut LINK_GRID as *mut u8).write_bytes(0, GRID_COLS * GRID_ROWS);
-    // Link extraction happens during this scan, so rebuild the table every frame - the
-    // click path only ever consumes the last completed frame's table.
-    LINK_COUNT = 0;
-    CURRENT_LINK = 16;
-    let mut line_no = 0usize;
-    let mut col = 0usize;
-    let mut in_tag = false;
-    let mut last_space = true;
-    let mut index = 0usize;
-    'scan: while index < page.len() {
-        let mut byte = page[index];
-        index += 1;
-        if in_tag {
-            if byte == b'>' {
-                in_tag = false;
-            }
-            continue;
-        }
-        if byte == b'<' {
-            // script and style elements are skipped whole - their content is not text.
-            // Comments too. Everything has random access here, so look ahead directly.
-            let rest = &page[index..];
-            let close: Option<&[u8]> = if ci_starts(rest, b"script") {
-                Some(b"</script")
-            } else if ci_starts(rest, b"style") {
-                Some(b"</style")
-            } else if rest.starts_with(b"!--") {
-                Some(b"-->")
-            } else {
-                None
-            };
-            if let Some(close) = close {
-                match find_ci(rest, close) {
-                    Some(pos) => {
-                        index += pos + close.len();
-                        if close != b"-->" {
-                            while index < page.len() && page[index] != b'>' {
-                                index += 1;
-                            }
-                            index = (index + 1).min(page.len());
-                        }
-                    }
-                    None => index = page.len(),
-                }
-                continue 'scan;
-            }
-            // Anchors: <a href="..."> opens a link, </a> closes it. The href is recorded so
-            // the text can be coloured, hit-tested for clicks and cycled with Tab.
-            if rest.len() > 1 && (rest[0] == b'a' || rest[0] == b'A') && matches!(rest[1], b' ' | b'\t' | b'\n' | b'\r' | b'>') {
-                if let Some(gt) = rest.iter().position(|b| *b == b'>') {
-                    if LINK_COUNT < 16 {
-                        if let Some(href_len) = extract_href(&rest[..gt], LINK_COUNT) {
-                            let _ = href_len;
-                            CURRENT_LINK = LINK_COUNT;
-                            LINK_COUNT += 1;
-                        }
-                    }
-                }
-            } else if rest.len() > 2 && rest[0] == b'/' && (rest[1] == b'a' || rest[1] == b'A') && (rest[2] == b'>' || rest[2] == b' ') {
-                CURRENT_LINK = 16;
-            }
-            in_tag = true;
-            // Only block-level tags force a line break; inline tags like <a> or <b> flow
-            // with the text instead of splitting every phrase onto its own line.
-            let mut skip = 0usize;
-            if skip < rest.len() && rest[skip] == b'/' {
-                skip = 1;
-            }
-            let name_start = skip;
-            while skip < rest.len() && rest[skip].is_ascii_alphanumeric() {
-                skip += 1;
-            }
-            let name = &rest[name_start..skip];
-            let inline: &[&[u8]] = &[b"a", b"b", b"i", b"em", b"span", b"strong", b"u", b"s", b"small", b"big", b"code", b"font", b"sub", b"sup", b"tt", b"q", b"abbr", b"cite", b"kbd", b"mark", b"time", b"var", b"ins", b"del", b"img", b"input", b"button", b"label"];
-            let inline = inline.iter().any(|tag| name.eq_ignore_ascii_case(tag));
-            if !inline && line_no >= BROWSE_SCROLL && line_no < BROWSE_SCROLL + rows && col > 0 {
-                col = cols;
-            }
-            continue;
-        }
-        if byte == b'&' {
-            // a small entity set: the common named references plus nbsp
-            let rest = &page[index..];
-            let (rep, len) = if rest.starts_with(b"amp;") {
-                (b'&', 4)
-            } else if rest.starts_with(b"lt;") {
-                (b'<', 3)
-            } else if rest.starts_with(b"gt;") {
-                (b'>', 3)
-            } else if rest.starts_with(b"quot;") {
-                (b'"', 5)
-            } else if rest.starts_with(b"#39;") {
-                (b'\'', 4)
-            } else if rest.starts_with(b"nbsp;") {
-                (b' ', 5)
-            } else {
-                (0, 0)
-            };
-            if len > 0 {
-                byte = rep;
-                index += len;
-            }
-        }
-        if byte == b'\n' || byte == b'\r' {
-            if col > 0 {
-                line_no += 1;
-                col = 0;
-            }
-            last_space = true;
-            continue;
-        }
-        if byte == b' ' || byte == b'\t' {
-            if last_space {
-                continue;
-            }
-            last_space = true;
-        } else {
-            last_space = false;
-        }
-        if col >= cols {
-            line_no += 1;
-            col = 0;
-        }
-        if line_no >= BROWSE_SCROLL && line_no < BROWSE_SCROLL + rows && byte >= 32 && byte < 127 {
-            let colour = if CURRENT_LINK < 16 {
-                if CURRENT_LINK == LINK_SELECTED { 0x00FF_D166 } else { 0x0058_A6FF }
-            } else {
-                0x00C8_D8E8
-            };
-            let (sx, sy) = (col, line_no - BROWSE_SCROLL);
-            glyph(cx + 8 + sx as i32 * 8, cy + 44 + sy as i32 * 16, byte, colour);
-            if CURRENT_LINK < 16 && sx < GRID_COLS && sy < GRID_ROWS {
-                (&raw mut LINK_GRID as *mut u8).add(sy * GRID_COLS + sx).write((CURRENT_LINK + 1) as u8);
-            }
-        }
-        col += 1;
-    }
-    BROWSE_LINES = line_no + 1;
-    if LINK_COUNT > 0 {
-        let link_bytes = core::slice::from_raw_parts((&raw const LINKS) as *const u8, 16 * 96);
-        let chosen = LINK_SELECTED.min(LINK_COUNT - 1);
-        let selected = &link_bytes[chosen * 96..chosen * 96 + LINK_LENGTHS[chosen]];
-        let length = LINK_LENGTHS[chosen];
-        say(cx + 8, cy + ch - 18, MUTED, format_args!("Tab: next link   Enter: open   "));
-        text(cx + 8 + 36 * 8, cy + ch - 18, &selected[..length], ACCENT);
-    } else if PAGE_LEN > 0 {
-        say(cx + 8, cy + ch - 18, MUTED, format_args!("Text only (no JavaScript)"));
-    }
-    if PAGE_LEN == 0 {
-        say(cx + 16, cy + 60, MUTED, format_args!("Type a URL and press Enter, or click Reload."));
-    }
-}
-
-/// Resolves a link target against the current URL and loads it: absolute http(s), protocol
-/// relative, root relative and plain relative links are all handled.
-unsafe fn navigate_link(selected: usize) {
-    if selected >= LINK_COUNT {
-        return;
-    }
-    let length = LINK_LENGTHS[selected];
-    if length == 0 {
-        return;
-    }
-    let link_bytes = core::slice::from_raw_parts((&raw const LINKS) as *const u8, 16 * 96);
-    let target = &link_bytes[selected * 96..selected * 96 + length];
-    let url_bytes = core::slice::from_raw_parts((&raw const URL) as *const u8, URL_LEN);
-    let scheme_len = if ci_starts(url_bytes, b"https://") {
-        8
-    } else if ci_starts(url_bytes, b"http://") {
-        7
-    } else {
-        0
-    };
-    let base = url_bytes.split(|&b| matches!(b, b'?' | b'#')).next().unwrap_or(url_bytes);
-    let host_end = base[scheme_len..].iter().position(|&b| b == b'/').map_or(base.len(), |p| p + scheme_len);
-    let (prefix, add_slash) = if ci_starts(target, b"http://") || ci_starts(target, b"https://") {
-        (&b""[..], false)
-    } else if target.starts_with(b"//") {
-        (if scheme_len == 8 { &b"https:"[..] } else { &b"http:"[..] }, false)
-    } else if target[0] == b'/' {
-        (&base[..host_end], false)
-    } else if target[0] == b'?' {
-        (base, base.len() == host_end)
-    } else {
-        let dir_end = base[host_end..].iter().rposition(|&b| b == b'/').map_or(host_end, |p| host_end + p + 1);
-        (&base[..dir_end], dir_end == host_end)
-    };
-    let mut resolved = [0u8; 96];
-    let start = prefix.len() + usize::from(add_slash);
-    let used = start + target.len();
-    if used >= resolved.len() {
-        browse_status(format_args!("Link URL too long"));
-        DIRTY = true;
-        return;
-    }
-    resolved[..prefix.len()].copy_from_slice(prefix);
-    if add_slash {
-        resolved[prefix.len()] = b'/';
-    }
-    resolved[start..used].copy_from_slice(target);
-    (&raw mut URL as *mut u8).copy_from_nonoverlapping(resolved.as_ptr(), used);
-    URL_LEN = used;
-    browser_load();
-}
-
-unsafe fn key_browser(byte: u8) {
-    if web_active() {
-        if byte == 0x0C {
-            // Ctrl+L: back to the address bar
-            WEB_FOCUS_PAGE = false;
-            URL_FRESH = true;
-            DIRTY = true;
-            return;
-        }
-        if WEB_FOCUS_PAGE {
-            pv::web_input(4, byte as i32, 0, 0);
-            return;
-        }
-        if byte == b'\n' || byte == b'\r' {
-            if URL_FRESH && WEB_URL_FROM_HOST {
-                // The bar still holds the page's own (possibly shortened) address: just reload it.
-                pv::web_input(6, 0, 0, 0);
-            } else {
-                web_navigate_input();
-            }
-            WEB_FOCUS_PAGE = true;
-            return;
-        }
-        if (32..=126).contains(&byte) || byte == 8 || byte == 0x7F || byte == 0x16 {
-            WEB_URL_FROM_HOST = false;
-        }
-    }
-    match byte {
-        b'\n' | b'\r' => {
-            if LINK_COUNT > 0 && URL_FRESH {
-                navigate_link(LINK_SELECTED.min(LINK_COUNT - 1));
-            } else {
-                browser_load();
-            }
-        }
-        0x09 => {
-            if LINK_COUNT > 0 {
-                LINK_SELECTED = (LINK_SELECTED + 1) % LINK_COUNT;
-            }
-        }
-        8 | 0x7F => {
-            if URL_LEN > 0 {
-                URL_LEN -= 1;
-            }
-        }
-        0x82 => BROWSE_SCROLL = (BROWSE_SCROLL + 1).min(BROWSE_LINES.saturating_sub(1)),
-        0x81 => BROWSE_SCROLL = BROWSE_SCROLL.saturating_sub(1),
-        0x03 => {
-            // Ctrl+C: copy the URL
-            let n = URL_LEN.min(CLIPBOARD.len());
-            (&raw mut CLIPBOARD as *mut u8).copy_from_nonoverlapping((&raw const URL) as *const u8, n);
-            CLIP_LEN = n;
-            clip_push_host();
-            browse_status(format_args!("Copied URL"));
-        }
-        0x18 => {
-            // Ctrl+X: copy the URL and clear the bar
-            let n = URL_LEN.min(CLIPBOARD.len());
-            (&raw mut CLIPBOARD as *mut u8).copy_from_nonoverlapping((&raw const URL) as *const u8, n);
-            CLIP_LEN = n;
-            clip_push_host();
-            URL_LEN = 0;
-            URL_FRESH = false;
-        }
-        0x16 => {
-            // Ctrl+V: paste into the URL bar (printable characters only)
-            clip_pull_host();
-            if URL_FRESH {
-                URL_LEN = 0;
-                URL_FRESH = false;
-            }
-            let clip = core::slice::from_raw_parts((&raw const CLIPBOARD) as *const u8, CLIP_LEN);
-            for byte in clip {
-                if *byte >= 32 && *byte < 127 && URL_LEN < 95 {
-                    core::ptr::write((&raw mut URL as *mut u8).add(URL_LEN), *byte);
-                    URL_LEN += 1;
-                }
-            }
-        }
-        32..=126 => {
-            if URL_FRESH {
-                URL_LEN = 0;
-                URL_FRESH = false;
-            }
-            if URL_LEN < 95 {
-                core::ptr::write((&raw mut URL as *mut u8).add(URL_LEN), byte);
-                URL_LEN += 1;
-            }
-        }
-        _ => return,
-    }
-    DIRTY = true;
-}
-
-unsafe fn click_browser(cx: i32, cy: i32, cw: i32, ch: i32) {
-    let _ = (ch,);
-    if web_active() {
-        if hover(cx + cw - 172, cy + 8, 72, 24) {
-            pv::web_input(5, 0, 0, 0);
-        } else if hover(cx + cw - 92, cy + 8, 76, 24) {
-            pv::web_input(6, 0, 0, 0);
-            WEB_LOADING = true;
-        } else if hover(cx + 8, cy + 8, cw - 16, 24) {
-            WEB_FOCUS_PAGE = false;
-        }
-        DIRTY = true;
-        return;
-    }
-    if hover(cx + cw - 172, cy + 8, 72, 24) && PAGE_HISTORY_COUNT > 0 {
-        PAGE_HISTORY_COUNT -= 1;
-        let slot = PAGE_HISTORY_COUNT;
-        let length = PAGE_HISTORY_LENGTHS[slot];
-        core::ptr::copy_nonoverlapping((&raw const PAGE_HISTORY as *const u8).add(slot * 96), (&raw mut URL) as *mut u8, length);
-        URL_LEN = length;
-        URL_FRESH = true;
-        browser_load();
-    }
-    if hover(cx + cw - 92, cy + 8, 76, 24) {
-        browser_load();
-        return;
-    }
-    // Link hit test: the render pass records which link owns each screen cell.
-    let (gx, gy) = ((MX - (cx + 8)) / 8, (MY - (cy + 44)) / 16);
-    if gx >= 0 && gy >= 0 && (gx as usize) < GRID_COLS && (gy as usize) < GRID_ROWS {
-        let cell = (&raw const LINK_GRID as *const u8).add(gy as usize * GRID_COLS + gx as usize).read();
-        if cell > 0 {
-            navigate_link((cell - 1) as usize);
-        }
-    }
-    let _ = (cx, cy);
-}
 // ---------------------------------------------------------------- software
 
 struct Hit {
@@ -2174,11 +1481,9 @@ unsafe fn key_software(byte: u8) {
 // ---------------------------------------------------------------- monitor, tasks, network
 
 unsafe fn memory_numbers() -> (u64, u64, u64) {
-    BOOT_FRAMES = BOOT_FRAMES.max(memory::free_frames());
-    let image = memory::image_bytes() / 1_048_576;
+    let total = (memory::total_pages() * 4 / 1024).max(1);
     let free = memory::free_frames() * 4 / 1024;
-    let total = BOOT_FRAMES * 4 / 1024 + image;
-    (total, total - free, free)
+    (total, total.saturating_sub(free), free)
 }
 
 unsafe fn meter(x: i32, y: i32, w: i32, fraction: u32, color: u32) {
@@ -2203,7 +1508,7 @@ unsafe fn draw_monitor(cx: i32, cy: i32, cw: i32, ch: i32) {
     meter(cx + 16, cy + 116, cw - 32, store_used * 100 / store_cap.max(1), GREEN);
 
     let up = uptime_ms() / 1000;
-    say(cx + 16, cy + 148, MUTED, format_args!("Uptime {}:{:02}:{:02}   Index {} packages", up / 3600, up / 60 % 60, up % 60, apk::package_count()));
+    say(cx + 16, cy + 148, MUTED, format_args!("Uptime {}:{:02}:{:02}   Index {} packages, idle {}%", up / 3600, up / 60 % 60, up % 60, apk::package_count(), crate::proc::idle_percent()));
     say(cx + 16, cy + 168, MUTED, format_args!("System calls {}", SYSCALLS));
 
     let mut devices = 0u32;
@@ -2215,8 +1520,19 @@ unsafe fn draw_monitor(cx: i32, cy: i32, cw: i32, ch: i32) {
             listed += 1;
         }
     });
-    say(cx + 16, cy + 190, ACCENT, format_args!("{} PCI DEVICES", devices));
-    say(cx + 16, cy + 254, TEXT, format_args!("Memory use, last minute"));
+    say(cx + 16, cy + 190, ACCENT, format_args!("PROCESSES"));
+    say(cx + 220, cy + 190, MUTED, format_args!("CPU"));
+    say_right(cx + cw - 16, cy + 190, MUTED, format_args!("Memory"));
+    let mut row = 0;
+    for proc in crate::proc::snapshot().into_iter().flatten() {
+        let y = cy + 210 + row as i32 * 18;
+        say(cx + 16, y, TEXT, format_args!("{} {}", proc.pid, proc.name));
+        say(cx + 220, y, MUTED, format_args!("{}%", proc.cpu));
+        say_right(cx + cw - 16, y, MUTED, format_args!("{} KB", proc.pages * 4));
+        row += 1;
+    }
+    say(cx + 16, cy + 278, MUTED, format_args!("{} PCI devices", devices));
+    say(cx + 16, cy + 304, TEXT, format_args!("Memory use, last minute"));
     let base = cy + ch - 20;
     let mut i = 0;
     while i < 60 {
@@ -2230,23 +1546,23 @@ unsafe fn draw_tasks(cx: i32, cy: i32, cw: i32, ch: i32) {
     rect(cx, cy, cw, ch, PANEL);
     rect(cx, cy, cw, 28, 0x001B_2332);
     say(cx + 14, cy + 6, MUTED, format_args!("PID"));
-    say(cx + 70, cy + 6, MUTED, format_args!("Name"));
-    say(cx + 250, cy + 6, MUTED, format_args!("State"));
-    let mut rows: [(&str, &str); 4] = [("kernel", "running"), ("desktop", "running"), ("sh", "waiting"), ("", "")];
-    let mut count = 3;
-    let child = exec::name();
-    if !child.is_empty() {
-        rows[3] = (core::str::from_utf8_unchecked(child), "running");
-        rows[2].1 = "blocked";
-        count = 4;
+    say(cx + 62, cy + 6, MUTED, format_args!("Name"));
+    say(cx + 176, cy + 6, MUTED, format_args!("State"));
+    say(cx + 252, cy + 6, MUTED, format_args!("CPU"));
+    say_right(cx + cw - 14, cy + 6, MUTED, format_args!("Memory"));
+    let rows = crate::proc::snapshot();
+    let mut count = 0;
+    for row in rows.into_iter().flatten() {
+        let y = cy + 40 + count as i32 * 26;
+        say(cx + 14, y, TEXT, format_args!("{}", row.pid));
+        say(cx + 62, y, TEXT, format_args!("{}", row.name));
+        say(cx + 176, y, if row.state == "run" || row.state == "window" { GREEN } else { MUTED }, format_args!("{}", row.state));
+        say(cx + 252, y, TEXT, format_args!("{}%", row.cpu));
+        say_right(cx + cw - 14, y, TEXT, format_args!("{} KB", row.pages * 4));
+        count += 1;
     }
-    for (i, (name, state)) in rows.iter().take(count).enumerate() {
-        let y = cy + 40 + i as i32 * 26;
-        say(cx + 14, y, TEXT, format_args!("{}", i));
-        say(cx + 70, y, TEXT, format_args!("{}", name));
-        say(cx + 250, y, if *state == "running" { GREEN } else { MUTED }, format_args!("{}", state));
-    }
-    say(cx + 14, cy + ch - 28, MUTED, format_args!("{} tasks, {} system calls", count, SYSCALLS));
+    say(cx + 14, cy + ch - 40, MUTED, format_args!("{} tasks, {} system calls, idle {}%", count, SYSCALLS, crate::proc::idle_percent()));
+    say(cx + 14, cy + ch - 22, MUTED, format_args!("TinyOS runs one app at a time; CPU is sampled at 100 Hz"));
 }
 
 unsafe fn draw_network(cx: i32, cy: i32, cw: i32, ch: i32) {
@@ -2309,12 +1625,27 @@ unsafe fn raise(index: usize) {
     }
 }
 
+/// Launches the Browser: the tinyweb engine as a program window (apps/tinyweb). A second
+/// click focuses the window when it is already open; while another program owns the single
+/// program slot there is nothing to do.
+unsafe fn launch_browser() {
+    if exec::active() {
+        if gfx::is_open() && exec::name() == b"tinyweb" {
+            if let Some(index) = find_open(App::Gfx) {
+                WINS[index].min = false;
+                raise(index);
+                DIRTY = true;
+            }
+        }
+        return;
+    }
+    run_package("tinyweb");
+}
+
 unsafe fn open_app(app: App) {
-    if app == App::Browser && URL_LEN == 0 {
-        let url: &[u8] = if web_start() { b"https://www.google.com/" } else { b"info.cern.ch/hypertext/WWW/TheProject.html" };
-        (&raw mut URL as *mut u8).copy_from_nonoverlapping(url.as_ptr(), url.len());
-        URL_LEN = url.len();
-        browser_load();
+    if app == App::Browser {
+        launch_browser();
+        return;
     }
     if app == App::Editor && EDIT_PATH_LEN == 0 {
         let path = b"/notes.txt";
@@ -2424,7 +1755,7 @@ unsafe fn draw_window(index: usize, top: bool) {
         App::Tasks => draw_tasks(cx, cy, cw, ch),
         App::Network => draw_network(cx, cy, cw, ch),
         App::Editor => draw_editor(cx, cy, cw, ch, top),
-        App::Browser => draw_browser(cx, cy, cw, ch, top),
+        App::Browser => {}
         App::Gfx => draw_gfx(cx, cy, cw, ch),
     }
     if !w.max {
@@ -2543,7 +1874,11 @@ unsafe fn draw_scene() {
         if active {
             rect(x, SH - BAR + 33, 140, 2, ACCENT);
         }
-        say(x + 10, SH - BAR + 12, TEXT, format_args!("{}", app_name(WINS[index].app)));
+        if WINS[index].app == App::Gfx {
+            text(x + 10, SH - BAR + 12, exec::name(), TEXT);
+        } else {
+            say(x + 10, SH - BAR + 12, TEXT, format_args!("{}", app_name(WINS[index].app)));
+        }
         x += 146;
         z += 1;
     }
@@ -2668,7 +2003,6 @@ unsafe fn on_press(double: bool) {
                 }
                 App::Software => click_software(cx, cy, cw, ch),
                 App::Network => click_network(cx, cy),
-                App::Browser => click_browser(cx, cy, cw, ch),
                 App::Editor => {
                     if hover(cx + cw - 88, cy + ch - 26, 80, 22) {
                         editor_save();
@@ -2751,14 +2085,12 @@ unsafe fn poll_mouse() {
             match WINS[index].app {
                 App::Files => FILE_SCROLL = (FILE_SCROLL - wheel as i32).clamp(0, (ROW_COUNT as i32 - 4).max(0)),
                 App::Software => SOFT_SCROLL = (SOFT_SCROLL - wheel as i32).max(0),
-                App::Browser => BROWSE_SCROLL = (BROWSE_SCROLL as i32 - wheel as i32 * 3).clamp(0, BROWSE_LINES.saturating_sub(1) as i32) as usize,
                 _ => {}
             }
             DIRTY = true;
         }
     }
     gfx_pointer(buttons, wheel);
-    web_pointer(buttons, wheel);
     IN_POLL = false;
 }
 
@@ -2928,10 +2260,6 @@ pub unsafe fn key(byte: u8) -> bool {
             key_editor(byte);
             true
         }
-        App::Browser => {
-            key_browser(byte);
-            true
-        }
         App::Gfx => false,
         App::Files => {
             if byte == 8 && FILE_DIR_LEN > 1 {
@@ -2991,7 +2319,6 @@ pub unsafe fn tick(force: bool) {
     }
     LAST_TICK = now;
     poll_mouse();
-    web_poll(now);
     if now.wrapping_sub(LAST_HOVER) > 100 * CYCLES_PER_MS {
         LAST_HOVER = now;
         // Hover feedback only needs a redraw when the pointer actually moved; a stationary
@@ -3005,6 +2332,7 @@ pub unsafe fn tick(force: bool) {
     }
     if now.wrapping_sub(LAST_SECOND) > 1000 * CYCLES_PER_MS {
         LAST_SECOND = now;
+        crate::proc::sample(uptime_ms());
         let (total, used, _) = memory_numbers();
         let mut i = 0;
         while i < 59 {
@@ -3012,7 +2340,7 @@ pub unsafe fn tick(force: bool) {
             i += 1;
         }
         HISTORY[59] = (used * 100 / total.max(1)) as u8;
-        if (0..ZN).any(|i| WINS[Z[i] as usize].app == App::Monitor && WINS[Z[i] as usize].open && !WINS[Z[i] as usize].min) {
+        if (0..ZN).any(|i| matches!(WINS[Z[i] as usize].app, App::Monitor | App::Tasks) && WINS[Z[i] as usize].open && !WINS[Z[i] as usize].min) {
             DIRTY = true;
         }
     }
@@ -3020,7 +2348,7 @@ pub unsafe fn tick(force: bool) {
     // focused. This replaces the redraws the old unconditional hover dirty used to provide.
     if ZN > 0 {
         let focused = WINS[Z[ZN - 1] as usize];
-        if matches!(focused.app, App::Terminal | App::Editor | App::Browser) && focused.open && !focused.min {
+        if matches!(focused.app, App::Terminal | App::Editor) && focused.open && !focused.min {
             let phase = (uptime_ms() / 500) % 2 == 0;
             if phase != BLINK_PHASE {
                 BLINK_PHASE = phase;
@@ -3040,9 +2368,5 @@ pub unsafe fn tick(force: bool) {
         draw_cursor();
         SHOWN_X = MX;
         SHOWN_Y = MY;
-    }
-    if LOAD_PENDING && !DIRTY {
-        LOAD_PENDING = false;
-        browser_fetch();
     }
 }

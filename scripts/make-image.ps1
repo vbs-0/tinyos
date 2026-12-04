@@ -15,13 +15,13 @@ New-Item -ItemType Directory -Force -Path $release | Out-Null
 
 Copy-Item 'target\x86_64-unknown-uefi\release\kernel.efi' (Join-Path $release 'kernel.efi') -Force
 Copy-Item 'target\release\emu.exe' (Join-Path $release 'emu.exe') -Force
+Copy-Item 'target\release\TinyOS.exe' (Join-Path $release 'TinyOS.exe') -Force
 Copy-Item 'disk.img' (Join-Path $release 'disk.img') -Force
 Copy-Item 'README.md' (Join-Path $release 'README.md') -Force
 Copy-Item 'release\install-dualboot.ps1' (Join-Path $release 'install-dualboot.ps1') -Force
 
-# Default launcher: the TinyOS emulator. Needs only Windows Hypervisor Platform.
-$runCmd = '@echo off' + "`r`n" + '"%~dp0emu.exe" --boot "%~dp0kernel.efi" --disk "%~dp0disk.img"' + "`r`n"
-[IO.File]::WriteAllText((Join-Path $release 'run.cmd'), $runCmd, (New-Object Text.ASCIIEncoding))
+# The icon launcher replaces the old run.cmd. Double-click TinyOS.exe.
+Remove-Item (Join-Path $release 'run.cmd') -Force -ErrorAction SilentlyContinue
 
 # Optional launcher: QEMU + OVMF.
 $qemuScript = @'
@@ -44,7 +44,7 @@ Set-Content -Path (Join-Path $release 'run-qemu.ps1') -Value $qemuScript -Encodi
 
 $zip = Join-Path $release 'tinyos.zip'
 if (Test-Path $zip) { Remove-Item $zip -Force }
-$files = 'kernel.efi', 'emu.exe', 'disk.img', 'run.cmd', 'run-qemu.ps1', 'README.md' | ForEach-Object { Join-Path $release $_ }
+$files = 'kernel.efi', 'emu.exe', 'TinyOS.exe', 'disk.img', 'run-qemu.ps1', 'README.md' | ForEach-Object { Join-Path $release $_ }
 Compress-Archive -Path $files -DestinationPath $zip
 
 Get-Item $zip | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize

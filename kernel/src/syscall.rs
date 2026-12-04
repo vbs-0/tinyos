@@ -29,14 +29,14 @@ pub fn stack_b_top() -> u64 {
     unsafe { (&raw const STACK_B) as u64 + STACK_BYTES as u64 }
 }
 
-static mut PATH_BUFFER: [u8; 128] = [0; 128];
+static mut PATH_BUFFER: [u8; 2048] = [0; 2048];
 
 unsafe fn read_path(pointer: *const u8) -> Option<&'static str> {
     if pointer.is_null() {
         return None;
     }
     let mut length = 0usize;
-    while length < 127 {
+    while length < 2047 {
         let byte = core::ptr::read_volatile(pointer.add(length));
         PATH_BUFFER[length] = byte;
         if byte == 0 {
@@ -718,6 +718,11 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
         284 => crate::sock::eventfd(arg1, 0) as u64,
         324 => 0, // membarrier: nothing to flush on one core
         290 => crate::sock::eventfd(arg1, arg2) as u64,
+        530 => crate::net::fetch_start(arg1 as *const u8, arg2 as usize) as u64,
+        531 => crate::net::fetch_poll(arg1) as u64,
+        532 => crate::net::fetch_read(arg1, arg2 as *mut u8, arg3 as usize) as u64,
+        533 => crate::net::fetch_close(arg1) as u64,
+        534 => crate::net::fetch_info(arg1, arg2) as u64,
         520 => crate::gfx::open(arg1, arg2) as u64,
         521 => {
             crate::desktop::gfx_update();
