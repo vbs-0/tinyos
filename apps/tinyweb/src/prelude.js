@@ -337,6 +337,16 @@ g.btoa = s => { const c = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0
 g.atob = s => { const c = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'; s = String(s).replace(/[^A-Za-z0-9+/]/g, ''); let o = '', b = 0, n = 0; for (const ch of s) { b = (b << 6) | c.indexOf(ch); n += 6; if (n >= 8) { n -= 8; o += String.fromCharCode((b >> n) & 255); } } return o; };
 g.TextEncoder = class { encode(s) { const b = unescape(encodeURIComponent(String(s))); const a = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) a[i] = b.charCodeAt(i); return a; } };
 g.TextDecoder = class { decode(a) { let s = ''; for (const x of a || []) s += String.fromCharCode(x); try { return decodeURIComponent(escape(s)); } catch (e) { return s; } } };
+// A WebSocket that never connects yet: it constructs honestly, then fails asynchronously the
+// way a unreachable server would. Apps that probe or tolerate failure keep booting; apps that
+// truly need the wire are no worse off than before it existed.
+g.WebSocket = class extends EventTarget {
+  constructor(url, protocols) { super(); const id = timerId++; this.__key = () => 's' + id; this.url = String(url); this.protocol = ''; this.readyState = 0; this.bufferedAmount = 0; this.extensions = ''; this.binaryType = 'blob'; this.onopen = null; this.onclose = null; this.onerror = null; this.onmessage = null; addTimer(() => { if (this.readyState !== 0) return; this.readyState = 3; this._firews('error'); const ev = new Event('close'); ev.code = 1006; ev.wasClean = false; this._firews('close', ev); }, 1, [], -1); }
+  _firews(t, ev) { ev = ev || new Event(t); ev.target = this; const h = this['on' + t]; if (h) try { h.call(this, ev); } catch (e) { report(e); } for (const x of (listeners.get(this.__key()) || []).filter(x => x.type === t)) try { x.fn.call(this, ev); } catch (e) { report(e); } }
+  send() { throw new Error('WebSocket is not open'); }
+  close() { if (this.readyState === 0) { this.readyState = 2; addTimer(() => { this.readyState = 3; this._firews('close'); }, 0, [], -1); } }
+};
+g.WebSocket.CONNECTING = 0; g.WebSocket.OPEN = 1; g.WebSocket.CLOSING = 2; g.WebSocket.CLOSED = 3;
 g.AbortController = class { constructor() { this.signal = { aborted: false, addEventListener() {}, removeEventListener() {} }; } abort() { this.signal.aborted = true; } };
 
 // ---- URL, location, history, storage ----------------------------------------------------
