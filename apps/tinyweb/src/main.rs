@@ -425,6 +425,7 @@ fn http(method: &str, address: &str, body: Option<Vec<u8>>) -> Option<(u16, Vec<
 /// response. `done` is set once the final response (or failure) is in.
 struct JsJob {
     host: usize,
+    started: Instant,
     method: String,
     url: String,
     headers: Vec<(String, String)>,
@@ -474,7 +475,7 @@ fn jsjob_start(method: &str, address: &str, headers: &str, body: Option<Vec<u8>>
             Ok(b) => Ok((200u16, b, String::new(), address.to_string())),
             Err(_) => Err(()),
         });
-        return jsjob_alloc(JsJob { host: usize::MAX, method: method.to_string(), url: address.to_string(), headers: Vec::new(), body: Vec::new(), hops: 0, done });
+        return jsjob_alloc(JsJob { host: usize::MAX, started: Instant::now(), method: method.to_string(), url: address.to_string(), headers: Vec::new(), body: Vec::new(), hops: 0, done });
     }
     if !address.starts_with("http") || HOST_OFF.with(|h| h.get()) {
         return -1;
@@ -483,7 +484,7 @@ fn jsjob_start(method: &str, address: &str, headers: &str, body: Option<Vec<u8>>
     if !bytes.is_empty() && !hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
         hdrs.push(("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string()));
     }
-    let mut job = JsJob { host: usize::MAX, method: method.to_string(), url: address.to_string(), headers: hdrs, body: bytes, hops: 0, done: None };
+    let mut job = JsJob { host: usize::MAX, started: Instant::now(), method: method.to_string(), url: address.to_string(), headers: hdrs, body: bytes, hops: 0, done: None };
     match jsjob_send(&mut job) {
         Ok(()) => jsjob_alloc(job),
         Err(()) => -1,
@@ -502,6 +503,11 @@ fn jsjob_poll(id: i64) -> i64 {
         let Some(job) = slot.as_mut() else { return -1 };
         if let Some(done) = &job.done {
             return if done.is_ok() { 1 } else { -1 };
+        }
+        if job.started.elapsed() > Duration::from_secs(20) {
+            unsafe { syscall(533, job.host, 0, 0) };
+            job.done = Some(Err(()));
+            return -1;
         }
         let got = host_poll(job.host);
         if got == -11 {
