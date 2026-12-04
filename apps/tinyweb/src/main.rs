@@ -869,6 +869,19 @@ impl Browser {
         self.page.is_stale()
     }
 
+    fn stats_beat(&mut self) {
+        static mut BEAT: usize = 0;
+        static mut LAYOUTS: usize = 0;
+        unsafe {
+            BEAT += 1;
+            if BEAT % 200 == 0 {
+                let jobs = JS_JOBS.with(|t| t.borrow().iter().filter(|j| j.is_some()).count());
+                println!("tinyweb-stats: jobs={jobs} beats={BEAT}");
+            }
+            let _ = LAYOUTS;
+        }
+    }
+
     fn settle(&mut self) {
         self.page.refresh(&mut self.net);
         for _ in 0..3 {
@@ -1100,6 +1113,7 @@ impl Browser {
     }
 
     fn next_timeout(&mut self) -> usize {
+        self.stats_beat();
         if let Some(due) = self.js_due {
             let now = Instant::now();
             if now < due {
