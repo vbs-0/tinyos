@@ -243,10 +243,20 @@ pub(crate) fn fade(color: u32, alpha: u8) -> u32 {
     (a << 24) | (color & 0x00ff_ffff)
 }
 
+pub use block::TRACE_HEIGHTS;
+
 pub fn layout(input: &Input, res: &mut dyn Resources) -> Layout {
     let tree = boxes::build(input);
     let mut cx = block::Cx::new(input, &tree, res);
     cx.run()
+}
+
+/// Layout plus a per-block height trace (`content_top`/`content_h`), for diagnostics.
+pub fn layout_traced(input: &Input, res: &mut dyn Resources) -> (Layout, Vec<String>) {
+    let tree = boxes::build(input);
+    let mut cx = block::Cx::new(input, &tree, res);
+    let out = cx.run();
+    (out, core::mem::take(&mut cx.trace))
 }
 
 pub(crate) struct Finished {

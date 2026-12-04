@@ -226,3 +226,35 @@ fn a_focus_rule_does_not_make_every_element_a_hover_restyle_candidate() {
     p.set_hover(Some(text));
     assert!(!p.is_stale(), "plain content is no hover candidate even with a bare :focus rule");
 }
+#[test]
+fn a_column_flex_item_does_not_shrink_below_its_content() {
+    // CSS Flexbox 4.5: the automatic minimum size of a non-clipped item is its content-based
+    // minimum size, so content taller than the container overflows instead of collapsing.
+    let p = page(
+        "<body style='margin:0'><div style='display:flex;flex-direction:column;height:100px'>         <div id=item><div style='height:180px'></div></div><div id=sib>x</div></div>",
+        400,
+    );
+    assert_eq!(rect(&p, "item").3, 180, "the item keeps its content height");
+    assert!(rect(&p, "sib").1 >= 180, "the sibling starts after the overflowing content, at {:?}", rect(&p, "sib"));
+}
+
+#[test]
+fn a_growing_column_item_with_zero_basis_still_holds_its_content() {
+    // `flex: 1` means `flex-basis: 0`, but the basis does not cap the automatic minimum size:
+    // the `main { flex: 1 }` sticky-footer pattern must not crush the page's main content.
+    let p = page(
+        "<body style='margin:0'><div style='display:flex;flex-direction:column;height:100px'>         <div id=grower style='flex:1'><div style='height:180px'></div></div><div id=foot>f</div></div>",
+        400,
+    );
+    assert_eq!(rect(&p, "grower").3, 180, "base size zero still floors at content height");
+}
+
+#[test]
+fn a_clipped_column_flex_item_may_shrink() {
+    // Items with non-visible overflow are allowed to shrink below their content.
+    let p = page(
+        "<body style='margin:0'><div style='display:flex;flex-direction:column;height:100px'>         <div id=item style='overflow:hidden'><div style='height:180px'></div></div><div id=sib style='height:40px'>x</div></div>",
+        400,
+    );
+    assert!(rect(&p, "item").3 < 180, "a clipped item shrinks, got {:?}", rect(&p, "item"));
+}

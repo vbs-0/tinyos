@@ -406,6 +406,16 @@ impl Page {
         self.stale = false;
     }
 
+    /// Diagnostic: re-runs layout with height tracing on and returns one `node/ctop/ch/cbh`
+    /// line per block, for bisecting height-propagation bugs.
+    pub fn height_trace(&mut self, res: &mut dyn Resources) -> Vec<String> {
+        layout::TRACE_HEIGHTS.store(true, core::sync::atomic::Ordering::Relaxed);
+        let input = layout::Input { dom: &self.dom, styles: &self.engine, fonts: &self.fonts, width: self.width, viewport_height: self.viewport_height, interaction: &self.interaction, base: &self.base };
+        let (_, trace) = layout::layout_traced(&input, res);
+        layout::TRACE_HEIGHTS.store(false, core::sync::atomic::Ordering::Relaxed);
+        trace
+    }
+
     /// Styles and lays the page out for a viewport `width` pixels wide.
     pub fn layout(&mut self, width: i32, res: &mut dyn Resources) {
         self.width = width;

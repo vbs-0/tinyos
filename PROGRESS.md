@@ -61,7 +61,7 @@ including every failure and its fix, lives in `docs/case-study.md`.
   counted separately.
 - **NetSurf**: Alpine's netsurf-framebuffer runs in a TinyOS window through a 17 KB SDL 1.2 shim;
   CSS, tables and HTTPS pages render (`docs/evidence/netsurf-https.png`). No JavaScript.
-- **tinyweb**: our own browser engine (`tinyweb/`, safe `no_std` Rust, 51 tests) and its TinyOS
+- **tinyweb**: our own browser engine (`tinyweb/`, safe `no_std` Rust, 75 tests) and its TinyOS
   window (`apps/tinyweb`, launched by the Browser app): HTML parser (full entity table, table
   foster parenting, `<template>`, fragments, charset sniffing), DOM with mutation, queries and form
   state, CSS cascade (rule index, shared styles, `var()`, `calc()`, `:not`/`:is`/`:nth-*`,
@@ -71,7 +71,10 @@ including every failure and its fix, lives in `docs/case-study.md`.
   layer), forms (focus, caret, typing, checkboxes, radios, select, submit), and a no-`unsafe`
   HTTP/1.1 client (keep-alive, chunked, gzip/deflate, redirects, cookies). Text display items
   reference DOM byte ranges, and visible pages rasterize into content-hashed tiles.
-  Hacker News and modern flex/grid pages render (`docs/evidence/tinyweb-hn.png`).
+  Hacker News and modern flex/grid pages render (`docs/evidence/tinyweb-hn.png`). rust-lang.org
+  renders section by section with its real sticky-footer column-flex layout
+  (`docs/evidence/tinyweb-rustlang.png`): flex items follow CSS Flexbox 4.5 and never shrink
+  below their content height, so tall content overflows instead of overlapping the next section.
 - **JavaScript**: Boa (pure Rust) runs page scripts in the Browser app through a small native DOM
   bridge plus a JS prelude (events, timers, `fetch`, `XMLHttpRequest`, storage, `URL`). Verified in
   the guest with `tinyweb/pages/jstest.html` (11 checks, a click handler, `fetch` over TCP). No

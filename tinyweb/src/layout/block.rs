@@ -109,6 +109,7 @@ pub(super) struct Cx<'a, 'b> {
     pub fixed: Layer,
     pub generated: Vec<String>,
     pub images: Vec<String>,
+    pub trace: Vec<String>,
     pub caret: Option<(i32, i32, i32)>,
     pub dry: u32,
     pub alpha: u8,
@@ -133,6 +134,10 @@ pub(super) struct Cx<'a, 'b> {
 
 const MAX_DEPTH: u32 = 400;
 
+/// Diagnostic switch: when the embedder sets this, every laid-out block records how its content
+/// height was computed. Off in normal operation.
+pub static TRACE_HEIGHTS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 pub(super) fn fits(w: i32, min: i32, max: i32) -> i32 {
     w.max(min).min(max.max(min))
 }
@@ -151,6 +156,7 @@ impl<'a, 'b> Cx<'a, 'b> {
             fixed: Layer::default(),
             generated: Vec::new(),
             images: Vec::new(),
+            trace: Vec::new(),
             caret: None,
             dry: 0,
             alpha: 255,
@@ -655,6 +661,11 @@ impl<'a, 'b> Cx<'a, 'b> {
         let my_first = self.first_baseline;
         self.first_baseline = saved_first.or(my_first);
         let h = self.used_height(s, content_h, avail, cb_h, ev);
+        if TRACE_HEIGHTS.load(core::sync::atomic::Ordering::Relaxed) && self.dry == 0 {
+            if let Some(n) = self.tree.boxes[id].node {
+                self.trace.push(alloc::format!("node={} <{}> #{} .{} ctop={} ch={} cbh={:?}", n, self.dom.tag(n).unwrap_or("?"), self.dom.attr(n, "id").unwrap_or(""), self.dom.attr(n, "class").unwrap_or(""), content_top, content_h, cb_h));
+            }
+        }
         let box_h = bt + pt + h + pb + bb;
         let rect = Rect { x: bx + dx, y: top + dy, w: border_w, h: box_h };
         if positioned {
@@ -680,6 +691,12 @@ impl<'a, 'b> Cx<'a, 'b> {
         let tree = self.tree;
         let kids = &tree.boxes[id].children;
         if kids.iter().any(|&k| tree.is_inline_in_flow(k)) {
+            if TRACE_HEIGHTS.load(core::sync::atomic::Ordering::Relaxed) && self.dry == 0 {
+                if let Some(n) = tree.boxes[id].node {
+                    let kinds: Vec<String> = kids.iter().map(|&k| alloc::format!("{:?}{}", tree.boxes[k].kind, if tree.is_inline_in_flow(k) { "/inl" } else { "" })).collect();
+                    self.trace.push(alloc::format!("INLINEPATH container node={} <{}> kids=[{}]", n, self.dom.tag(n).unwrap_or("?"), kinds.join(" ")));
+                }
+            }
             self.layout_inline(id, kids, x, y, w, flow);
             return;
         }
@@ -1141,6 +1158,11 @@ impl<'a, 'b> Cx<'a, 'b> {
             Some(h) => (h - ev).max(0),
             None => self.used_height(s, content_h, border_w, cb_h, ev),
         };
+        if TRACE_HEIGHTS.load(core::sync::atomic::Ordering::Relaxed) && self.dry == 0 {
+            if let Some(n) = self.tree.boxes[id].node {
+                self.trace.push(alloc::format!("INDEP node={} <{}> #{} .{} kind={:?} content_h={} forced={:?} used={}", n, self.dom.tag(n).unwrap_or("?"), self.dom.attr(n, "id").unwrap_or(""), self.dom.attr(n, "class").unwrap_or(""), self.kind(id), content_h, forced_h, used));
+            }
+        }
         let box_h = used + ev;
         let rect = Rect { x, y, w: border_w, h: box_h };
         if positioned {
@@ -1198,6 +1220,11 @@ impl<'a, 'b> Cx<'a, 'b> {
         self.dry -= 1;
         self.depth -= 1;
         let result = (h, base);
+        if TRACE_HEIGHTS.load(core::sync::atomic::Ordering::Relaxed) {
+            if let Some(n) = self.tree.boxes[id].node {
+                self.trace.push(alloc::format!("MEASURE node={} <{}> #{} w={} h={}", n, self.dom.tag(n).unwrap_or("?"), self.dom.attr(n, "id").unwrap_or(""), content_w, h));
+            }
+        }
         self.measured.insert((id, content_w), result);
         result
     }

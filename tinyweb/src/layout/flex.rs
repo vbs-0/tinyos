@@ -83,7 +83,12 @@ impl<'a, 'b> Cx<'a, 'b> {
                 let basis = if !sk.flex_basis.is_auto() { self.spec(sk, sk.flex_basis, forced_h.unwrap_or(0), exv) } else { None };
                 let height = self.spec(sk, sk.height, forced_h.unwrap_or(0), exv);
                 let base = basis.or(height).unwrap_or(content_based);
-                (base, self.spec(sk, sk.min_height, forced_h.unwrap_or(0), exv).unwrap_or(0), self.spec(sk, sk.max_height, forced_h.unwrap_or(0), exv).unwrap_or(i32::MAX))
+                // CSS Flexbox 4.5: a non-clipped item's automatic minimum main size is its
+                // content-based minimum size, capped only by a definite preferred main size
+                // (flex-basis does not cap it, so `flex: 1` sticky-footer content overflows the
+                // container instead of collapsing onto whatever follows it).
+                let auto_min = if sk.is_clipped() { 0 } else { (ch + exv).min(height.unwrap_or(i32::MAX)) };
+                (base, self.spec(sk, sk.min_height, forced_h.unwrap_or(0), exv).unwrap_or(auto_min), self.spec(sk, sk.max_height, forced_h.unwrap_or(0), exv).unwrap_or(i32::MAX))
             };
             items.push(It { id: k, m, auto, ex: (exh, exv), base, min, max: max.max(min), grow: sk.flex_grow, shrink: sk.flex_shrink, main: 0, cross: 0 });
         }
