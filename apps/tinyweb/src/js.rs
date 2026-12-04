@@ -166,7 +166,8 @@ impl Js {
         COOKIES.with(|c| *c.borrow_mut() = Some(cookies));
         let mut context = Context::default();
         context.runtime_limits_mut().set_loop_iteration_limit(5_000_000);
-        context.runtime_limits_mut().set_recursion_limit(400);
+        context.runtime_limits_mut().set_recursion_limit(4096);
+    context.runtime_limits_mut().set_stack_size_limit(4 * 1024 * 1024);
         install(&mut context);
         Js { context }
     }
@@ -188,6 +189,9 @@ impl Js {
     pub fn run(&mut self, source: &str, what: &str) {
         if let Err(error) = self.context.eval(Source::from_bytes(source)) {
             println!("js: {what}: {error}");
+            if std::env::var("TINYWEB_JS_TRACE").is_ok() {
+                println!("js: debug: {error:?}");
+            }
         }
         let _ = self.context.run_jobs();
     }
@@ -242,7 +246,7 @@ impl Js {
                     )
                 };
                 let _ = deferred;
-                if !(kind.is_empty() || kind == "text/javascript" || kind == "application/javascript" || kind == "text/ecmascript" || kind == "module" && false) {
+                if !(kind.is_empty() || kind == "text/javascript" || kind == "application/javascript" || kind == "text/ecmascript" || kind == "module") {
                     continue;
                 }
                 let code = match src {
@@ -259,6 +263,7 @@ impl Js {
                     }
                     None => text,
                 };
+                let code = if kind == "module" { module_to_classic(&code) } else { code };
                 js.run(&format!("__currentScript = {script};"), "script");
                 js.run(&code, "script");
                 js.run("__currentScript = -1;", "script");
@@ -266,6 +271,49 @@ impl Js {
             js.run("__fireLoad()", "load");
         });
     }
+}
+
+/// Bundles shipped as `type="module"` are usually self-contained: no static imports, at most a
+/// trailing export list, plus `import.meta` references and dynamic `import()` calls. With no
+/// module loader here they run as classic scripts after rewriting the module-only syntax -
+/// imperfect for hand-written modules but right for the minified bundles sites actually ship.
+fn module_to_classic(code: &str) -> String {
+    let code = code.replace("import.meta", "__importmeta").replace("import(", "__dynimport(");
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code.as_str();
+    while let Some(i) = rest.find("export") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 6..];
+        let mut consumed = None;
+        if after.starts_with('{') {
+            // `export{names};` - a dead list in an entry chunk, dropped whole.
+            if let Some(end) = after.find('}') {
+                let mut skip = end + 1;
+                if after[skip..].starts_with(';') {
+                    skip += 1;
+                }
+                consumed = Some(skip);
+            }
+        } else {
+            for prefix in [" default ", " const ", " let ", " var ", " function ", " class ", " async "] {
+                if after.starts_with(prefix) {
+                    // Drop only the keyword; the declaration survives on its own.
+                    consumed = Some(1);
+                    break;
+                }
+            }
+        }
+        match consumed {
+            Some(n) => rest = &after[n..],
+            None => {
+                // Not an export at all - the word inside ordinary code.
+                out.push_str("export");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn install(ctx: &mut Context) {
