@@ -128,95 +128,160 @@ fn run(job: &Job, method: &str, url: &str, headers: &str, body: &[u8]) -> Option
         _ => (host_port, if secure { 443 } else { 80 }),
     };
     let host = host.trim_matches(['[', ']']);
-    unsafe {
-        let session = session();
-        if session.is_null() {
-            return None;
-        }
-        let connect = Handle(WinHttpConnect(session, wide(host).as_ptr(), port, 0));
-        if connect.0.is_null() {
-            return None;
-        }
-        let request = Handle(WinHttpOpenRequest(connect.0, wide(method).as_ptr(), wide(&path).as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), if secure { FLAG_SECURE } else { 0 }));
-        if request.0.is_null() {
-            return None;
-        }
-        // The page loader leaves redirects to the guest, because its address bar and history
-        // must follow every hop. Image requests send an internal header to let the host follow
-        // them: a signed CDN redirect is not a navigation.
-        let follow = headers.lines().any(|line| line.trim().eq_ignore_ascii_case("x-tinyweb-follow: 1"));
-        let features = if follow { DISABLE_COOKIES } else { DISABLE_COOKIES_AND_REDIRECTS };
-        WinHttpSetOption(request.0, OPTION_DISABLE_FEATURE, &features as *const u32 as *const c_void, 4);
-        let mut lines = headers
-            .lines()
-            .filter(|line| !line.trim().to_ascii_lowercase().starts_with("x-tinyweb-follow:"))
-            .collect::<Vec<_>>()
-            .join("
-");
-        if !lines.is_empty() {
-            lines.push_str("
-");
-            WinHttpAddRequestHeaders(request.0, wide(&lines).as_ptr(), u32::MAX, ADD_OR_REPLACE);
-        }
-        let optional = if body.is_empty() { std::ptr::null() } else { body.as_ptr() as *const c_void };
-        if WinHttpSendRequest(request.0, std::ptr::null(), 0, optional, body.len() as u32, body.len() as u32, 0) == 0 || WinHttpReceiveResponse(request.0, std::ptr::null_mut()) == 0 {
-            return None;
-        }
-        let mut code = [0u8; 4];
-        let (mut length, mut index) = (4u32, 0u32);
-        if WinHttpQueryHeaders(request.0, QUERY_STATUS_CODE_NUMBER, std::ptr::null(), code.as_mut_ptr() as *mut c_void, &mut length, &mut index) == 0 {
-            return None;
-        }
-        let status = u32::from_le_bytes(code) as u16;
-        // The first call only learns how big the header block is.
-        let (mut needed, mut index) = (0u32, 0u32);
-        WinHttpQueryHeaders(request.0, QUERY_RAW_HEADERS_CRLF, std::ptr::null(), std::ptr::null_mut(), &mut needed, &mut index);
-        let mut raw = vec![0u16; needed as usize / 2 + 1];
-        let (mut size, mut index) = ((raw.len() * 2) as u32, 0u32);
-        let block = if WinHttpQueryHeaders(request.0, QUERY_RAW_HEADERS_CRLF, std::ptr::null(), raw.as_mut_ptr() as *mut c_void, &mut size, &mut index) != 0 {
-            String::from_utf16_lossy(&raw[..(size as usize / 2).min(raw.len())])
-        } else {
-            String::new()
-        };
-        let lines = block.split_once("\r\n").map_or("", |(_, rest)| rest).trim_end_matches(['\r', '\n', '\0']).replace("\r\n", "\n");
-        let mut total = [0u8; 4];
-        let (mut length, mut index) = (4u32, 0u32);
-        if WinHttpQueryHeaders(request.0, QUERY_CONTENT_LENGTH_NUMBER, std::ptr::null(), total.as_mut_ptr() as *mut c_void, &mut length, &mut index) != 0 {
-            job.total.store(u64::from(u32::from_le_bytes(total)), Ordering::SeqCst);
-        }
-        // The head lands as soon as it is known and every chunk is appended to the shared reply
-        // the moment it arrives, so a guest reading the job sees the response as a stream rather
-        // than only once it has finished.
-        {
-            let mut reply = job.result.lock().ok()?;
-            reply.status = status;
-            reply.headers = lines.into_bytes();
-        }
-        // Query-then-read: WinHttpReadData blocks until it can fill the whole requested amount,
-        // which would hide a streaming transfer until its end. QueryDataAvailable blocks until
-        // some data is present and says how much, so every chunk lands the moment it arrives
-        // without costing fast downloads anything.
-        let mut received_len = 0usize;
-        loop {
-            if job.cancel.load(Ordering::SeqCst) {
-                return None;
-            }
-            let mut available = 0u32;
-            if WinHttpQueryDataAvailable(request.0, &mut available) == 0 || available == 0 {
-                break;
-            }
-            let mut chunk = vec![0u8; available as usize];
-            let mut read = 0u32;
-            if WinHttpReadData(request.0, chunk.as_mut_ptr() as *mut c_void, available, &mut read) == 0 || read == 0 {
-                break;
-            }
-            job.result.lock().ok()?.body.extend_from_slice(&chunk[..read as usize]);
-            received_len += read as usize;
-            job.received.store(received_len as u64, Ordering::SeqCst);
-            if received_len > MAX_BODY {
-                break;
+
+    // Edges (cloudflare in particular) sometimes close a connection mid-body, and winhttp
+    // reports that as a clean end of stream - indistinguishable from a finished transfer.
+    // The only reliable detector is the content length, so a truncated transfer is resumed
+    // with a Range request rather than delivered incomplete. Chunked replies carry no length;
+    // for them end of stream has to be trusted, exactly as before.
+    let mut expected: u64 = 0;
+    let mut received_len: usize = 0;
+    let mut resumes = 0;
+    loop {
+        let outcome = unsafe { attempt(job, method, host, port, secure, &path, headers, body, received_len, &mut expected, &mut received_len) };
+        match outcome {
+            Attempt::Done => return Some(()),
+            Attempt::Failed => return None,
+            Attempt::Truncated => {
+                if expected == 0 || !body.is_empty() || resumes >= 8 {
+                    // Unknown length, a method with a payload, or too many restarts: deliver
+                    // what arrived rather than spinning on a server that will never comply.
+                    return Some(());
+                }
+                resumes += 1;
+                eprintln!("fetch: truncated at {received_len}/{expected}, resuming (try {resumes})");
             }
         }
     }
-    Some(())
+}
+
+enum Attempt {
+    Done,
+    Failed,
+    Truncated,
+}
+
+/// One connection's worth of the transfer. When `skip` is nonzero the request asks for
+/// `Range: bytes=skip-` and the response must be a 206 for the bytes to be appended.
+#[allow(clippy::too_many_arguments)]
+unsafe fn attempt(job: &Job, method: &str, host: &str, port: u16, secure: bool, path: &str, headers: &str, body: &[u8], skip: usize, expected: &mut u64, received_len: &mut usize) -> Attempt {
+    let session = session();
+    if session.is_null() {
+        return Attempt::Failed;
+    }
+    let connect = Handle(WinHttpConnect(session, wide(host).as_ptr(), port, 0));
+    if connect.0.is_null() {
+        return Attempt::Failed;
+    }
+    let request = Handle(WinHttpOpenRequest(connect.0, wide(method).as_ptr(), wide(path).as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), if secure { FLAG_SECURE } else { 0 }));
+    if request.0.is_null() {
+        return Attempt::Failed;
+    }
+    // The page loader leaves redirects to the guest, because its address bar and history
+    // must follow every hop. Image requests send an internal header to let the host follow
+    // them: a signed CDN redirect is not a navigation.
+    let follow = headers.lines().any(|line| line.trim().eq_ignore_ascii_case("x-tinyweb-follow: 1"));
+    let features = if follow { DISABLE_COOKIES } else { DISABLE_COOKIES_AND_REDIRECTS };
+    WinHttpSetOption(request.0, OPTION_DISABLE_FEATURE, &features as *const u32 as *const c_void, 4);
+    let mut lines = headers
+        .lines()
+        .filter(|line| !line.trim().to_ascii_lowercase().starts_with("x-tinyweb-follow:"))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    if skip > 0 {
+        if !lines.is_empty() {
+            lines.push_str("\r\n");
+        }
+        lines.push_str(&format!("Range: bytes={skip}-"));
+    }
+    if !lines.is_empty() {
+        lines.push_str("\r\n");
+        WinHttpAddRequestHeaders(request.0, wide(&lines).as_ptr(), u32::MAX, ADD_OR_REPLACE);
+    }
+    let optional = if body.is_empty() { std::ptr::null() } else { body.as_ptr() as *const c_void };
+    if WinHttpSendRequest(request.0, std::ptr::null(), 0, optional, body.len() as u32, body.len() as u32, 0) == 0 || WinHttpReceiveResponse(request.0, std::ptr::null_mut()) == 0 {
+        return Attempt::Failed;
+    }
+    let mut code = [0u8; 4];
+    let (mut length, mut index) = (4u32, 0u32);
+    if WinHttpQueryHeaders(request.0, QUERY_STATUS_CODE_NUMBER, std::ptr::null(), code.as_mut_ptr() as *mut c_void, &mut length, &mut index) == 0 {
+        return Attempt::Failed;
+    }
+    let status = u32::from_le_bytes(code) as u16;
+    // The first call only learns how big the header block is.
+    let (mut needed, mut index) = (0u32, 0u32);
+    WinHttpQueryHeaders(request.0, QUERY_RAW_HEADERS_CRLF, std::ptr::null(), std::ptr::null_mut(), &mut needed, &mut index);
+    let mut raw = vec![0u16; needed as usize / 2 + 1];
+    let (mut size, mut index) = ((raw.len() * 2) as u32, 0u32);
+    let block = if WinHttpQueryHeaders(request.0, QUERY_RAW_HEADERS_CRLF, std::ptr::null(), raw.as_mut_ptr() as *mut c_void, &mut size, &mut index) != 0 {
+        String::from_utf16_lossy(&raw[..(size as usize / 2).min(raw.len())])
+    } else {
+        String::new()
+    };
+    if skip > 0 && status != 206 {
+        // The server will not resume: appending a fresh 200 body would corrupt the stream.
+        eprintln!("fetch: range request answered {status}, cannot resume");
+        return Attempt::Truncated;
+    }
+    // The content length is parsed from the raw headers because the numeric query proves
+    // unreliable on some edges. Only the first (non-range) reply carries the full length.
+    if skip == 0 {
+        for line in block.lines() {
+            if line.to_ascii_lowercase().starts_with("content-length:") {
+                if let Ok(value) = line[15..].trim().parse::<u64>() {
+                    *expected = value;
+                    job.total.store(value, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+    let lines = block.split_once("\r\n").map_or("", |(_, rest)| rest).trim_end_matches(['\r', '\n', '\0']).replace("\r\n", "\n");
+    // The head lands as soon as it is known and every chunk is appended to the shared reply
+    // the moment it arrives, so a guest reading the job sees the response as a stream rather
+    // than only once it has finished.
+    if skip == 0 {
+        let mut reply = match job.result.lock() {
+            Ok(reply) => reply,
+            Err(_) => return Attempt::Failed,
+        };
+        reply.status = status;
+        reply.headers = lines.into_bytes();
+    }
+    // Query-then-read: WinHttpReadData blocks until it can fill the whole requested amount,
+    // which would hide a streaming transfer until its end. QueryDataAvailable blocks until
+    // some data is present and says how much, so every chunk lands the moment it arrives
+    // without costing fast downloads anything.
+    loop {
+        if job.cancel.load(Ordering::SeqCst) {
+            return Attempt::Failed;
+        }
+        let mut available = 0u32;
+        if WinHttpQueryDataAvailable(request.0, &mut available) == 0 {
+            eprintln!("fetch: query error at {received_len}");
+            return if *expected > 0 && (*received_len as u64) < *expected { Attempt::Truncated } else { Attempt::Failed };
+        }
+        if available == 0 {
+            break;
+        }
+        let mut chunk = vec![0u8; available as usize];
+        let mut read = 0u32;
+        if WinHttpReadData(request.0, chunk.as_mut_ptr() as *mut c_void, available, &mut read) == 0 || read == 0 {
+            eprintln!("fetch: read error at {received_len}");
+            return if *expected > 0 && (*received_len as u64) < *expected { Attempt::Truncated } else { Attempt::Failed };
+        }
+        if let Ok(mut reply) = job.result.lock() {
+            reply.body.extend_from_slice(&chunk[..read as usize]);
+        }
+        *received_len += read as usize;
+        job.received.store(*received_len as u64, Ordering::SeqCst);
+        if *received_len > MAX_BODY {
+            break;
+        }
+    }
+    if *expected > 0 && (*received_len as u64) < *expected {
+        eprintln!("fetch: premature eof at {received_len}/{expected}");
+        return Attempt::Truncated;
+    }
+    eprintln!("fetch: done received={received_len} clean");
+    Attempt::Done
 }
