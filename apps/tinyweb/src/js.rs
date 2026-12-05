@@ -1,9 +1,9 @@
-//! JavaScript for pages: Boa runs the scripts, a small set of native functions (all named `__x`)
-//! reaches into the tinyweb DOM by node id, and `prelude.js` builds `window`, `document`, events,
-//! timers, `fetch` and friends on top of them. The engine crate stays free of `unsafe` and of any
-//! JavaScript knowledge: the page is lent to the natives for the duration of each call.
+//! JavaScript for pages: quickjs runs the scripts, a small set of native functions (all named
+//! `__x`) reaches into the tinyweb DOM by node id, and `prelude.js` builds `window`, `document`,
+//! events, timers, `fetch` and friends on top of them. The engine crate stays free of `unsafe`
+//! and of any JavaScript knowledge: the page is lent to the natives for the duration of each call.
 
-use boa_engine::{Context, JsArgs, JsResult, JsString, JsValue, NativeFunction, Source};
+use rquickjs::{Ctx, Function, Value};
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
 use tinyweb::dom::{NodeId, NodeKind};
@@ -112,24 +112,71 @@ fn valid(id: i32) -> Option<NodeId> {
     (id >= 0 && (id as usize) < page().dom().nodes.len()).then_some(id as usize)
 }
 
-fn arg_id(args: &[JsValue], i: usize, ctx: &mut Context) -> JsResult<i32> {
-    Ok(args.get_or_undefined(i).to_i32(ctx)?)
+/// quickjs values arrive as `Rest<Value>`; these helpers mimic the lenient coercions scripts
+/// relied on with the previous engine, so the prelude never has to care what it was handed.
+fn num(v: &Value) -> f64 {
+    if let Some(i) = v.as_int() {
+        return i as f64;
+    }
+    if let Some(f) = v.as_float() {
+        return f;
+    }
+    if let Some(b) = v.as_bool() {
+        return if b { 1.0 } else { 0.0 };
+    }
+    if let Some(s) = v.as_string() {
+        return s.to_string().ok().and_then(|t| t.trim().parse::<f64>().ok()).unwrap_or(0.0);
+    }
+    0.0
 }
 
-fn arg_str(args: &[JsValue], i: usize, ctx: &mut Context) -> JsResult<String> {
-    Ok(args.get_or_undefined(i).to_string(ctx)?.to_std_string_escaped())
+fn vstr(v: &Value) -> String {
+    if let Some(s) = v.as_string() {
+        return s.to_string().unwrap_or_default();
+    }
+    if let Some(i) = v.as_int() {
+        return i.to_string();
+    }
+    if let Some(f) = v.as_float() {
+        return if f == f.trunc() && f.abs() < 1e15 { format!("{}", f as i64) } else { format!("{f}") };
+    }
+    if let Some(b) = v.as_bool() {
+        return if b { "true" } else { "false" }.to_string();
+    }
+    if v.is_null() {
+        return "null".to_string();
+    }
+    String::new()
 }
 
-fn string(text: &str) -> JsValue {
-    JsValue::from(JsString::from(text))
+fn aid(a: &[Value], i: usize) -> i32 {
+    a.get(i).map(num).unwrap_or(0.0) as i32
 }
 
-fn ids(list: impl Iterator<Item = NodeId>) -> JsValue {
-    string(&list.map(|n| n.to_string()).collect::<Vec<_>>().join(","))
+fn astr(a: &[Value], i: usize) -> String {
+    a.get(i).map(vstr).unwrap_or_default()
 }
 
-fn maybe(id: Option<NodeId>) -> JsValue {
-    JsValue::from(id.map_or(-1, |n| n as i32))
+fn abool(a: &[Value], i: usize) -> bool {
+    match a.get(i) {
+        Some(v) => v.as_bool().unwrap_or_else(|| num(v) != 0.0),
+        None => false,
+    }
+}
+
+/// Identity shim kept so the native bodies read uniformly: quickjs closures must return
+/// plain rust types (a returned `Value` would borrow the callback context, which rust
+/// closures cannot express), and the conversions happen inside rquickjs instead.
+fn jval<T>(_c: &Ctx, v: T) -> T {
+    v
+}
+
+fn ids(list: impl Iterator<Item = NodeId>) -> String {
+    list.map(|n| n.to_string()).collect::<Vec<_>>().join(",")
+}
+
+fn maybe(id: Option<NodeId>) -> i32 {
+    id.map_or(-1, |n| n as i32)
 }
 
 fn json_escape(text: &str) -> String {
@@ -151,16 +198,33 @@ fn json_escape(text: &str) -> String {
 }
 
 macro_rules! native {
-    ($ctx:expr, $name:literal, $len:expr, |$args:ident, $c:ident| $body:expr) => {{
-        fn f(_this: &JsValue, $args: &[JsValue], $c: &mut Context) -> JsResult<JsValue> {
+    ($ctx:expr, $name:literal, $len:expr, |$a:ident, $c:ident| $body:expr) => {{
+        let f = Function::new($ctx.clone(), move |$c: Ctx, rest: rquickjs::function::Rest<Value>| {
+            let $a: &[Value] = &rest.0;
             $body
-        }
-        $ctx.register_global_callable(JsString::from($name), $len, NativeFunction::from_fn_ptr(f)).expect("register native");
+        })
+        .expect("register native");
+        $ctx.globals().set($name, f).expect("register native");
+        let _ = $len;
     }};
 }
 
 pub struct Js {
-    context: Context,
+    runtime: rquickjs::Runtime,
+    context: rquickjs::Context,
+}
+
+fn pump(ctx: &Ctx) {
+    while ctx.execute_pending_job() {}
+}
+
+/// quickjs exceptions carry the interesting part in the caught value, not the error kind.
+fn error_text(ctx: &Ctx, error: &rquickjs::Error) -> String {
+    if matches!(error, rquickjs::Error::Exception) {
+        let caught = ctx.catch();
+        return vstr(&caught);
+    }
+    format!("{error}")
 }
 
 impl Js {
@@ -168,12 +232,11 @@ impl Js {
         FETCH.with(|f| *f.borrow_mut() = Some(fetch));
         GLUE.with(|g| *g.borrow_mut() = Some(jobs));
         COOKIES.with(|c| *c.borrow_mut() = Some(cookies));
-        let mut context = Context::default();
-        context.runtime_limits_mut().set_loop_iteration_limit(5_000_000);
-        context.runtime_limits_mut().set_recursion_limit(4096);
-    context.runtime_limits_mut().set_stack_size_limit(4 * 1024 * 1024);
-        install(&mut context);
-        Js { context }
+        let runtime = rquickjs::Runtime::new().expect("quickjs runtime");
+        runtime.set_max_stack_size(4 * 1024 * 1024);
+        let context = rquickjs::Context::full(&runtime).expect("quickjs context");
+        context.with(|ctx| install(&ctx));
+        Js { runtime, context }
     }
 
     /// Lends `page` to the natives while `body` runs.
@@ -191,20 +254,21 @@ impl Js {
 
     /// Runs script text; errors go to the console.
     pub fn run(&mut self, source: &str, what: &str) {
-        if let Err(error) = self.context.eval(Source::from_bytes(source)) {
-            println!("js: {what}: {error}");
-            if std::env::var("TINYWEB_JS_TRACE").is_ok() {
-                println!("js: debug: {error:?}");
+        self.context.with(|ctx| {
+            if let Err(error) = ctx.eval::<Value, Vec<u8>>(source.as_bytes().to_vec()) {
+                println!("js: {what}: {}", error_text(&ctx, &error));
             }
-        }
-        let _ = self.context.run_jobs();
+            pump(&ctx);
+        });
     }
 
     /// Evaluates an expression and returns its value as text.
     pub fn eval_text(&mut self, source: &str) -> Option<String> {
-        let value = self.context.eval(Source::from_bytes(source)).ok()?;
-        let _ = self.context.run_jobs();
-        Some(value.to_string(&mut self.context).ok()?.to_std_string_escaped())
+        self.context.with(|ctx| {
+            let value = ctx.eval::<Value, Vec<u8>>(source.as_bytes().to_vec()).ok()?;
+            pump(&ctx);
+            Some(vstr(&value))
+        })
     }
 
     /// Dispatches a DOM event; returns false if a listener called `preventDefault`.
@@ -234,9 +298,12 @@ impl Js {
     pub fn run_page(&mut self, page: &mut Page) {
         let scripts: Vec<NodeId> = page.dom().descendants(tinyweb::dom::ROOT).into_iter().filter(|&n| page.dom().tag(n) == Some("script")).collect();
         self.with_page(page, |js| {
-            if let Err(error) = js.context.eval(Source::from_bytes(include_str!("prelude.js"))) {
-                println!("js: prelude failed: {error}");
-            }
+            js.context.with(|ctx| {
+                if let Err(error) = ctx.eval::<Value, Vec<u8>>(include_str!("prelude.js").as_bytes().to_vec()) {
+                    println!("js: prelude failed: {}", error_text(&ctx, &error));
+                }
+                pump(&ctx);
+            });
             js.run("__resetDocument()", "init");
             for script in scripts {
                 let (kind, src, text, deferred) = {
@@ -320,10 +387,10 @@ fn module_to_classic(code: &str) -> String {
     out
 }
 
-fn install(ctx: &mut Context) {
+fn install(ctx: &Ctx) {
     native!(ctx, "__type", 1, |a, c| {
-        let id = arg_id(a, 0, c)?;
-        Ok(JsValue::from(match valid(id).map(|n| &page().dom().nodes[n].kind) {
+        let id = aid(a, 0);
+        Ok::<_, rquickjs::Error>(jval(&c, match valid(id).map(|n| &page().dom().nodes[n].kind) {
             Some(NodeKind::Element { .. }) => 1,
             Some(NodeKind::Text(_)) => 3,
             Some(NodeKind::Comment(_)) => 8,
@@ -333,241 +400,238 @@ fn install(ctx: &mut Context) {
         }))
     });
     native!(ctx, "__tag", 1, |a, c| {
-        let id = arg_id(a, 0, c)?;
-        Ok(string(valid(id).and_then(|n| page().dom().tag(n)).unwrap_or("")))
+        let id = aid(a, 0);
+        Ok::<_, rquickjs::Error>(jval(&c, valid(id).and_then(|n| page().dom().tag(n)).unwrap_or("")))
     });
     native!(ctx, "__parent", 1, |a, c| {
-        let id = arg_id(a, 0, c)?;
-        Ok(maybe(valid(id).and_then(|n| page().dom().nodes[n].parent)))
+        let id = aid(a, 0);
+        Ok::<_, rquickjs::Error>(maybe(valid(id).and_then(|n| page().dom().nodes[n].parent)))
     });
     native!(ctx, "__children", 1, |a, c| {
-        let id = arg_id(a, 0, c)?;
-        Ok(match valid(id) {
+        let id = aid(a, 0);
+        Ok::<_, rquickjs::Error>(match valid(id) {
             Some(n) => ids(page().dom().nodes[n].children.iter().copied()),
-            None => string(""),
+            None => String::new(),
         })
     });
     native!(ctx, "__attr", 2, |a, c| {
-        let (id, name) = (arg_id(a, 0, c)?, arg_str(a, 1, c)?);
-        Ok(match valid(id).and_then(|n| page().dom().attr(n, &name.to_ascii_lowercase())) {
-            Some(v) => string(v),
-            None => JsValue::null(),
-        })
+        let (id, name) = (aid(a, 0), astr(a, 1));
+        Ok::<_, rquickjs::Error>(valid(id).and_then(|n| page().dom().attr(n, &name.to_ascii_lowercase())).map(|v| v.to_string()))
     });
     native!(ctx, "__setattr", 3, |a, c| {
-        let (id, name, value) = (arg_id(a, 0, c)?, arg_str(a, 1, c)?, arg_str(a, 2, c)?);
+        let (id, name, value) = (aid(a, 0), astr(a, 1), astr(a, 2));
         if let Some(n) = valid(id) {
             page().dom_mut().set_attr(n, &name, &value);
         }
-        Ok(JsValue::undefined())
+        Ok::<_, rquickjs::Error>(())
     });
     native!(ctx, "__rmattr", 2, |a, c| {
-        let (id, name) = (arg_id(a, 0, c)?, arg_str(a, 1, c)?);
+        let (id, name) = (aid(a, 0), astr(a, 1));
         if let Some(n) = valid(id) {
             page().dom_mut().remove_attr(n, &name);
         }
-        Ok(JsValue::undefined())
+        Ok::<_, rquickjs::Error>(())
     });
     native!(ctx, "__attrs", 1, |a, c| {
-        let id = arg_id(a, 0, c)?;
+        let id = aid(a, 0);
         let text = valid(id).map(|n| page().dom().attrs(n).iter().map(|(k, v)| format!("{k}\u{1}{v}")).collect::<Vec<_>>().join("\u{2}")).unwrap_or_default();
-        Ok(string(&text))
+        Ok::<_, rquickjs::Error>(jval(&c, text))
     });
     native!(ctx, "__data", 1, |a, c| {
-        let id = arg_id(a, 0, c)?;
-        Ok(string(&match valid(id).map(|n| &page().dom().nodes[n].kind) {
+        let id = aid(a, 0);
+        Ok::<_, rquickjs::Error>(jval(&c, match valid(id).map(|n| &page().dom().nodes[n].kind) {
             Some(NodeKind::Text(t)) | Some(NodeKind::Comment(t)) => t.clone(),
             _ => String::new(),
         }))
     });
     native!(ctx, "__text", 1, |a, c| {
-        let id = arg_id(a, 0, c)?;
-        Ok(string(&valid(id).map(|n| page().dom().text_content(n)).unwrap_or_default()))
+        let id = aid(a, 0);
+        Ok::<_, rquickjs::Error>(jval(&c, valid(id).map(|n| page().dom().text_content(n)).unwrap_or_default()))
     });
     native!(ctx, "__settext", 2, |a, c| {
-        let (id, text) = (arg_id(a, 0, c)?, arg_str(a, 1, c)?);
+        let (id, text) = (aid(a, 0), astr(a, 1));
         if let Some(n) = valid(id) {
             page().dom_mut().set_text_content(n, &text);
         }
-        Ok(JsValue::undefined())
+        Ok::<_, rquickjs::Error>(())
     });
     native!(ctx, "__create", 1, |a, c| {
-        let tag = arg_str(a, 0, c)?;
-        Ok(JsValue::from(page().dom_mut().create_element(&tag) as i32))
+        let tag = astr(a, 0);
+        Ok::<_, rquickjs::Error>(jval(&c, page().dom_mut().create_element(&tag) as i32))
     });
     native!(ctx, "__createtext", 1, |a, c| {
-        let text = arg_str(a, 0, c)?;
-        Ok(JsValue::from(page().dom_mut().create_text(&text) as i32))
+        let text = astr(a, 0);
+        Ok::<_, rquickjs::Error>(jval(&c, page().dom_mut().create_text(&text) as i32))
     });
     native!(ctx, "__createcomment", 1, |a, c| {
-        let text = arg_str(a, 0, c)?;
-        Ok(JsValue::from(page().dom_mut().create(NodeKind::Comment(text)) as i32))
+        let text = astr(a, 0);
+        Ok::<_, rquickjs::Error>(jval(&c, page().dom_mut().create(NodeKind::Comment(text)) as i32))
     });
-    native!(ctx, "__createfrag", 0, |_a, _c| Ok(JsValue::from(page().dom_mut().create(NodeKind::Fragment) as i32)));
+    native!(ctx, "__createfrag", 0, |_a, c| Ok::<_, rquickjs::Error>(jval(&c, page().dom_mut().create(NodeKind::Fragment) as i32)));
     native!(ctx, "__append", 2, |a, c| {
-        let (p, ch) = (arg_id(a, 0, c)?, arg_id(a, 1, c)?);
-        Ok(JsValue::from(match (valid(p), valid(ch)) {
+        let (p, ch) = (aid(a, 0), aid(a, 1));
+        Ok::<_, rquickjs::Error>(jval(&c, match (valid(p), valid(ch)) {
             (Some(p), Some(ch)) => page().dom_mut().append_child(p, ch).is_ok(),
             _ => false,
         }))
     });
     native!(ctx, "__insert", 3, |a, c| {
-        let (p, ch, r) = (arg_id(a, 0, c)?, arg_id(a, 1, c)?, arg_id(a, 2, c)?);
-        Ok(JsValue::from(match (valid(p), valid(ch)) {
+        let (p, ch, r) = (aid(a, 0), aid(a, 1), aid(a, 2));
+        Ok::<_, rquickjs::Error>(jval(&c, match (valid(p), valid(ch)) {
             (Some(p), Some(ch)) => page().dom_mut().insert_before(p, ch, valid(r)).is_ok(),
             _ => false,
         }))
     });
     native!(ctx, "__remove", 1, |a, c| {
-        let id = arg_id(a, 0, c)?;
+        let id = aid(a, 0);
         if let Some(n) = valid(id) {
             page().dom_mut().remove_child(n);
         }
-        Ok(JsValue::undefined())
+        Ok::<_, rquickjs::Error>(())
     });
     native!(ctx, "__replace", 3, |a, c| {
-        let (p, n, o) = (arg_id(a, 0, c)?, arg_id(a, 1, c)?, arg_id(a, 2, c)?);
-        Ok(JsValue::from(match (valid(p), valid(n), valid(o)) {
+        let (p, n, o) = (aid(a, 0), aid(a, 1), aid(a, 2));
+        Ok::<_, rquickjs::Error>(jval(&c, match (valid(p), valid(n), valid(o)) {
             (Some(p), Some(n), Some(o)) => page().dom_mut().replace_child(p, n, o).is_ok(),
             _ => false,
         }))
     });
     native!(ctx, "__clone", 2, |a, c| {
-        let (id, deep) = (arg_id(a, 0, c)?, a.get_or_undefined(1).to_boolean());
-        Ok(maybe(valid(id).map(|n| page().dom_mut().clone_node(n, deep))))
+        let (id, deep) = (aid(a, 0), abool(a, 1));
+        Ok::<_, rquickjs::Error>(maybe(valid(id).map(|n| page().dom_mut().clone_node(n, deep))))
     });
     native!(ctx, "__html", 1, |a, c| {
-        let id = arg_id(a, 0, c)?;
-        Ok(string(&valid(id).map(|n| page().dom().inner_html(n)).unwrap_or_default()))
+        let id = aid(a, 0);
+        Ok::<_, rquickjs::Error>(jval(&c, valid(id).map(|n| page().dom().inner_html(n)).unwrap_or_default()))
     });
     native!(ctx, "__outer", 1, |a, c| {
-        let id = arg_id(a, 0, c)?;
-        Ok(string(&valid(id).map(|n| page().dom().outer_html(n)).unwrap_or_default()))
+        let id = aid(a, 0);
+        Ok::<_, rquickjs::Error>(jval(&c, valid(id).map(|n| page().dom().outer_html(n)).unwrap_or_default()))
     });
     native!(ctx, "__sethtml", 2, |a, c| {
-        let (id, html) = (arg_id(a, 0, c)?, arg_str(a, 1, c)?);
+        let (id, html) = (aid(a, 0), astr(a, 1));
         if let Some(n) = valid(id) {
             let options = page().parse_options();
             page().dom_mut().set_inner_html(n, &html, &options);
         }
-        Ok(JsValue::undefined())
+        Ok::<_, rquickjs::Error>(())
     });
     native!(ctx, "__adjacent", 3, |a, c| {
-        let (id, position, html) = (arg_id(a, 0, c)?, arg_str(a, 1, c)?, arg_str(a, 2, c)?);
+        let (id, position, html) = (aid(a, 0), astr(a, 1), astr(a, 2));
         if let Some(n) = valid(id) {
             let options: ParseOptions = page().parse_options();
             let _ = page().dom_mut().insert_adjacent_html(n, &position, &html, &options);
         }
-        Ok(JsValue::undefined())
+        Ok::<_, rquickjs::Error>(())
     });
     native!(ctx, "__qs", 3, |a, c| {
-        let (root, sel, all) = (arg_id(a, 0, c)?, arg_str(a, 1, c)?, a.get_or_undefined(2).to_boolean());
-        let Some(root) = valid(root) else { return Ok(string("")) };
+        let (root, sel, all) = (aid(a, 0), astr(a, 1), abool(a, 2));
+        let Some(root) = valid(root) else { return Ok::<_, rquickjs::Error>(String::new()) };
         let cx = tinyweb::css::MatchCx::default();
         let found = if all {
             tinyweb::css::query_selector_all(page().dom(), root, &sel, &cx)
         } else {
             tinyweb::css::query_selector(page().dom(), root, &sel, &cx).into_iter().collect()
         };
-        Ok(ids(found.into_iter()))
+        Ok::<_, rquickjs::Error>(ids(found.into_iter()))
     });
     native!(ctx, "__matches", 2, |a, c| {
-        let (id, sel) = (arg_id(a, 0, c)?, arg_str(a, 1, c)?);
+        let (id, sel) = (aid(a, 0), astr(a, 1));
         let cx = tinyweb::css::MatchCx::default();
-        Ok(JsValue::from(valid(id).is_some_and(|n| tinyweb::css::closest(page().dom(), n, &sel, &cx) == Some(n))))
+        Ok::<_, rquickjs::Error>(jval(&c, valid(id).is_some_and(|n| tinyweb::css::closest(page().dom(), n, &sel, &cx) == Some(n))))
     });
     native!(ctx, "__closest", 2, |a, c| {
-        let (id, sel) = (arg_id(a, 0, c)?, arg_str(a, 1, c)?);
+        let (id, sel) = (aid(a, 0), astr(a, 1));
         let cx = tinyweb::css::MatchCx::default();
-        Ok(maybe(valid(id).and_then(|n| tinyweb::css::closest(page().dom(), n, &sel, &cx))))
+        Ok::<_, rquickjs::Error>(maybe(valid(id).and_then(|n| tinyweb::css::closest(page().dom(), n, &sel, &cx))))
     });
     native!(ctx, "__byid", 1, |a, c| {
-        let id = arg_str(a, 0, c)?;
-        Ok(maybe(page().dom().get_element_by_id(&id)))
+        let id = astr(a, 0);
+        Ok::<_, rquickjs::Error>(maybe(page().dom().get_element_by_id(&id)))
     });
     native!(ctx, "__bytag", 2, |a, c| {
-        let (root, tag) = (arg_id(a, 0, c)?, arg_str(a, 1, c)?);
-        Ok(match valid(root) {
+        let (root, tag) = (aid(a, 0), astr(a, 1));
+        Ok::<_, rquickjs::Error>(match valid(root) {
             Some(r) => ids(page().dom().elements_by_tag(r, &tag).into_iter()),
-            None => string(""),
+            None => String::new(),
         })
     });
     native!(ctx, "__byclass", 2, |a, c| {
-        let (root, classes) = (arg_id(a, 0, c)?, arg_str(a, 1, c)?);
-        Ok(match valid(root) {
+        let (root, classes) = (aid(a, 0), astr(a, 1));
+        Ok::<_, rquickjs::Error>(match valid(root) {
             Some(r) => ids(page().dom().elements_by_class(r, &classes).into_iter()),
-            None => string(""),
+            None => String::new(),
         })
     });
     native!(ctx, "__find", 1, |a, c| {
-        let tag = arg_str(a, 0, c)?;
-        Ok(maybe(page().dom().find(&tag)))
+        let tag = astr(a, 0);
+        Ok::<_, rquickjs::Error>(maybe(page().dom().find(&tag)))
     });
     native!(ctx, "__value", 1, |a, c| {
-        let id = arg_id(a, 0, c)?;
-        Ok(string(&valid(id).map(|n| page().dom().value(n)).unwrap_or_default()))
+        let id = aid(a, 0);
+        Ok::<_, rquickjs::Error>(jval(&c, valid(id).map(|n| page().dom().value(n)).unwrap_or_default()))
     });
     native!(ctx, "__setvalue", 2, |a, c| {
-        let (id, value) = (arg_id(a, 0, c)?, arg_str(a, 1, c)?);
+        let (id, value) = (aid(a, 0), astr(a, 1));
         if let Some(n) = valid(id) {
             page().dom_mut().set_value(n, &value);
         }
-        Ok(JsValue::undefined())
+        Ok::<_, rquickjs::Error>(())
     });
     native!(ctx, "__checked", 1, |a, c| {
-        let id = arg_id(a, 0, c)?;
-        Ok(JsValue::from(valid(id).is_some_and(|n| page().dom().checked(n))))
+        let id = aid(a, 0);
+        Ok::<_, rquickjs::Error>(jval(&c, valid(id).is_some_and(|n| page().dom().checked(n))))
     });
     native!(ctx, "__setchecked", 2, |a, c| {
-        let (id, on) = (arg_id(a, 0, c)?, a.get_or_undefined(1).to_boolean());
+        let (id, on) = (aid(a, 0), abool(a, 1));
         if let Some(n) = valid(id) {
             page().dom_mut().set_checked(n, on);
         }
-        Ok(JsValue::undefined())
+        Ok::<_, rquickjs::Error>(())
     });
     native!(ctx, "__rect", 1, |a, c| {
-        let id = arg_id(a, 0, c)?;
-        Ok(string(&valid(id).and_then(|n| page().rect_of(n)).map(|(x, y, w, h)| format!("{x},{y},{w},{h}")).unwrap_or_default()))
+        let id = aid(a, 0);
+        Ok::<_, rquickjs::Error>(jval(&c, valid(id).and_then(|n| page().rect_of(n)).map(|(x, y, w, h)| format!("{x},{y},{w},{h}")).unwrap_or_default()))
     });
     native!(ctx, "__computed", 2, |a, c| {
-        let (id, prop) = (arg_id(a, 0, c)?, arg_str(a, 1, c)?);
-        let Some(n) = valid(id) else { return Ok(string("")) };
+        let (id, prop) = (aid(a, 0), astr(a, 1));
+        let Some(n) = valid(id) else { return Ok::<_, rquickjs::Error>(String::new()) };
         let s = page().style(n);
         let color = |c: u32| format!("rgb({}, {}, {})", (c >> 16) & 255, (c >> 8) & 255, c & 255);
-        Ok(string(&match prop.as_str() {
+        Ok::<_, rquickjs::Error>(jval(&c, match prop.as_str() {
             "display" => format!("{:?}", s.display).to_ascii_lowercase().replace("inlineblock", "inline-block").replace("listitem", "list-item"),
-            "visibility" => if s.visible { "visible" } else { "hidden" }.to_string(),
+            "visibility" => (if s.visible { "visible" } else { "hidden" }).to_string(),
             "color" => color(s.color),
             "background-color" => color(s.background),
             "font-size" => format!("{}px", s.font_size),
             "position" => format!("{:?}", s.position).to_ascii_lowercase(),
             "opacity" => format!("{}", s.opacity as f32 / 255.0),
-            "font-weight" => if s.bold { "700" } else { "400" }.to_string(),
+            "font-weight" => (if s.bold { "700" } else { "400" }).to_string(),
             "width" | "height" => page().rect_of(n).map(|(_, _, w, h)| format!("{}px", if prop == "width" { w } else { h })).unwrap_or_else(|| "auto".to_string()),
             _ => String::new(),
         }))
     });
     native!(ctx, "__focus", 1, |a, c| {
-        let id = arg_id(a, 0, c)?;
+        let id = aid(a, 0);
         if let Some(n) = valid(id) {
             page().set_focus(Some(n));
             FOCUS_REQUEST.with(|f| f.set(Some(Some(n))));
         }
-        Ok(JsValue::undefined())
+        Ok::<_, rquickjs::Error>(())
     });
-    native!(ctx, "__blur", 0, |_a, _c| {
+    native!(ctx, "__blur", 0, |_a, c| {
         page().set_focus(None);
         FOCUS_REQUEST.with(|f| f.set(Some(None)));
-        Ok(JsValue::undefined())
+        Ok::<_, rquickjs::Error>(())
     });
-    native!(ctx, "__active", 0, |_a, _c| Ok(maybe(page().interaction().focus)));
+    native!(ctx, "__active", 0, |_a, c| Ok::<_, rquickjs::Error>(maybe(page().interaction().focus)));
     native!(ctx, "__template", 1, |a, c| {
-        let id = arg_id(a, 0, c)?;
-        Ok(maybe(valid(id).and_then(|n| page().dom().template_content(n))))
+        let id = aid(a, 0);
+        Ok::<_, rquickjs::Error>(maybe(valid(id).and_then(|n| page().dom().template_content(n))))
     });
-    native!(ctx, "__now", 0, |_a, _c| Ok(JsValue::from(START.with(|s| s.elapsed().as_secs_f64() * 1000.0))));
+    native!(ctx, "__now", 0, |_a, c| Ok::<_, rquickjs::Error>(jval(&c, START.with(|s| s.elapsed().as_secs_f64() * 1000.0))));
     native!(ctx, "__log", 2, |a, c| {
-        let (level, message) = (arg_str(a, 0, c)?, arg_str(a, 1, c)?);
+        let (level, message) = (astr(a, 0), astr(a, 1));
         // A page whose script throws on every animation frame would otherwise print thousands of
         // lines into the terminal behind the window. The first few are useful; the rest are noise.
         LOGGED.with(|count| {
@@ -579,43 +643,43 @@ fn install(ctx: &mut Context) {
                 println!("js: further messages from this page are suppressed");
             }
         });
-        Ok(JsValue::undefined())
+        Ok::<_, rquickjs::Error>(())
     });
     native!(ctx, "__cookie", 1, |a, c| {
-        let set = arg_str(a, 0, c)?;
+        let set = astr(a, 0);
         let hook = COOKIES.with(|h| *h.borrow()).expect("cookies installed");
-        Ok(string(&hook(page().base(), if set.is_empty() { None } else { Some(set.as_str()) })))
+        Ok::<_, rquickjs::Error>(jval(&c, hook(page().base(), if set.is_empty() { None } else { Some(set.as_str()) })))
     });
-    native!(ctx, "__base", 0, |_a, _c| Ok(string(page().base())));
-    native!(ctx, "__title", 0, |_a, _c| Ok(string(page().title())));
-    native!(ctx, "__viewport", 0, |_a, _c| {
+    native!(ctx, "__base", 0, |_a, c| Ok::<_, rquickjs::Error>(jval(&c, page().base())));
+    native!(ctx, "__title", 0, |_a, c| Ok::<_, rquickjs::Error>(jval(&c, page().title())));
+    native!(ctx, "__viewport", 0, |_a, c| {
         let (w, h) = VIEWPORT.with(|v| v.get());
-        Ok(string(&format!("{w},{h},{}", SCROLL_Y.with(|s| s.get()))))
+        Ok::<_, rquickjs::Error>(jval(&c, format!("{w},{h},{}", SCROLL_Y.with(|s| s.get()))))
     });
     native!(ctx, "__scrollto", 1, |a, c| {
-        SCROLL_REQUEST.with(|s| s.set(Some(arg_id(a, 0, c).unwrap_or(0))));
-        Ok(JsValue::undefined())
+        SCROLL_REQUEST.with(|s| s.set(Some(aid(a, 0))));
+        Ok::<_, rquickjs::Error>(())
     });
     native!(ctx, "__navigate", 1, |a, c| {
-        let url = arg_str(a, 0, c)?;
+        let url = astr(a, 0);
         let target = tinyweb::url::resolve(page().base(), &url);
         NAVIGATION.with(|n| *n.borrow_mut() = Some(Navigation { url: target, method: "GET".into(), body: None }));
-        Ok(JsValue::undefined())
+        Ok::<_, rquickjs::Error>(())
     });
     native!(ctx, "__submit", 1, |a, c| {
-        let id = arg_id(a, 0, c)?;
+        let id = aid(a, 0);
         if let Some(form) = valid(id) {
             let s = page().submission(form, None);
             NAVIGATION.with(|n| *n.borrow_mut() = Some(Navigation { url: s.url, method: s.method, body: s.body }));
         }
-        Ok(JsValue::undefined())
+        Ok::<_, rquickjs::Error>(())
     });
     native!(ctx, "__fetch", 4, |a, c| {
-        let (method, url, _headers, body) = (arg_str(a, 0, c)?, arg_str(a, 1, c)?, arg_str(a, 2, c)?, arg_str(a, 3, c)?);
+        let (method, url, _headers, body) = (astr(a, 0), astr(a, 1), astr(a, 2), astr(a, 3));
         let address = tinyweb::url::resolve(page().base(), &url);
         let fetch = FETCH.with(|f| *f.borrow()).expect("fetch installed");
         let payload = if body.is_empty() { None } else { Some(body.into_bytes()) };
-        Ok(string(&match fetch(&method, &address, payload) {
+        Ok::<_, rquickjs::Error>(jval(&c, match fetch(&method, &address, payload) {
             Some((status, bytes, content_type)) => format!(
                 "{{\"status\":{status},\"url\":{},\"type\":{},\"body\":{}}}",
                 json_escape(&address),
@@ -626,17 +690,17 @@ fn install(ctx: &mut Context) {
         }))
     });
     native!(ctx, "__fstart", 4, |a, c| {
-        let (method, url, headers, body64) = (arg_str(a, 0, c)?, arg_str(a, 1, c)?, arg_str(a, 2, c)?, arg_str(a, 3, c)?);
+        let (method, url, headers, body64) = (astr(a, 0), astr(a, 1), astr(a, 2), astr(a, 3));
         let address = tinyweb::url::resolve(page().base(), &url);
         let body = if body64.is_empty() { None } else { base64_decode(&body64) };
-        Ok(JsValue::from((glue().start)(&method, &address, &headers, body) as i32))
+        Ok::<_, rquickjs::Error>(jval(&c, (glue().start)(&method, &address, &headers, body) as i32))
     });
     native!(ctx, "__fpoll", 1, |a, c| {
-        Ok(JsValue::from((glue().poll)(arg_id(a, 0, c)? as i64) as i32))
+        Ok::<_, rquickjs::Error>(jval(&c, (glue().poll)(aid(a, 0) as i64) as i32))
     });
     native!(ctx, "__ffinish", 1, |a, c| {
-        let id = arg_id(a, 0, c)? as i64;
-        Ok(string(&match (glue().finish)(id) {
+        let id = aid(a, 0) as i64;
+        Ok::<_, rquickjs::Error>(jval(&c, match (glue().finish)(id) {
             Some((status, bytes, content_type, url)) => format!(
                 "{{\"status\":{status},\"url\":{},\"type\":{},\"body\":{}}}",
                 json_escape(&url),
@@ -647,47 +711,47 @@ fn install(ctx: &mut Context) {
         }))
     });
     native!(ctx, "__fabort", 1, |a, c| {
-        (glue().abort)(arg_id(a, 0, c)? as i64);
-        Ok(JsValue::undefined())
+        (glue().abort)(aid(a, 0) as i64);
+        Ok::<_, rquickjs::Error>(())
     });
     native!(ctx, "__fhead", 1, |a, c| {
-        let (status, kind) = (glue().head)(arg_id(a, 0, c)? as i64);
-        Ok(string(&format!("{{\"status\":{status},\"type\":{}}}", json_escape(&kind))))
+        let (status, kind) = (glue().head)(aid(a, 0) as i64);
+        Ok::<_, rquickjs::Error>(jval(&c, format!("{{\"status\":{status},\"type\":{}}}", json_escape(&kind))))
     });
     native!(ctx, "__fread", 2, |a, c| {
-        let (id, max) = (arg_id(a, 0, c)? as i64, arg_id(a, 1, c)?.max(0) as usize);
+        let (id, max) = (aid(a, 0) as i64, aid(a, 1).max(0) as usize);
         let (chunk, done) = (glue().read)(id, max.min(256 * 1024));
-        Ok(string(&format!("{{\"chunk\":{},\"done\":{done}}}", json_escape(&base64_encode(&chunk)))))
+        Ok::<_, rquickjs::Error>(jval(&c, format!("{{\"chunk\":{},\"done\":{done}}}", json_escape(&base64_encode(&chunk)))))
     });
     native!(ctx, "__wsopen", 2, |a, c| {
-        let (url, protocols) = (arg_str(a, 0, c)?, arg_str(a, 1, c)?);
-        Ok(JsValue::from((glue().ws_open)(&url, &protocols) as i32))
+        let (url, protocols) = (astr(a, 0), astr(a, 1));
+        Ok::<_, rquickjs::Error>(jval(&c, (glue().ws_open)(&url, &protocols) as i32))
     });
     native!(ctx, "__wssend", 3, |a, c| {
-        let id = arg_id(a, 0, c)? as i64;
-        let payload = base64_decode(&arg_str(a, 1, c)?).unwrap_or_default();
-        let text = arg_id(a, 2, c)? != 0;
-        Ok(JsValue::from((glue().ws_send)(id, &payload, text) as i32))
+        let id = aid(a, 0) as i64;
+        let payload = base64_decode(&astr(a, 1)).unwrap_or_default();
+        let text = aid(a, 2) != 0;
+        Ok::<_, rquickjs::Error>(jval(&c, (glue().ws_send)(id, &payload, text) as i32))
     });
     native!(ctx, "__wsrecv", 2, |a, c| {
-        let (id, max) = (arg_id(a, 0, c)? as i64, arg_id(a, 1, c)?.max(0) as usize);
+        let (id, max) = (aid(a, 0) as i64, aid(a, 1).max(0) as usize);
         let mut buf = vec![0u8; max.min(256 * 1024).max(4096)];
         let raw = (glue().ws_recv)(id, &mut buf);
         if raw < 0 {
-            return Ok(string(&format!("{{\"err\":{raw}}}")));
+            return Ok::<_, rquickjs::Error>(jval(&c, format!("{{\"err\":{raw}}}")));
         }
         let count = (raw & 0xFFFF_FFFF) as usize;
         let text = (raw >> 32) & 1;
         let fin = (raw >> 33) & 1;
         let state = (raw >> 34) & 3;
         buf.truncate(count);
-        Ok(string(&format!(
+        Ok::<_, rquickjs::Error>(jval(&c, format!(
             "{{\"n\":{count},\"text\":{text},\"fin\":{fin},\"state\":{state},\"chunk\":{}}}",
             json_escape(&base64_encode(&buf))
         )))
     });
     native!(ctx, "__wsclose", 1, |a, c| {
-        (glue().ws_close)(arg_id(a, 0, c)? as i64);
-        Ok(JsValue::undefined())
+        (glue().ws_close)(aid(a, 0) as i64);
+        Ok::<_, rquickjs::Error>(())
     });
 }

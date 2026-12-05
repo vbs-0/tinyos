@@ -898,7 +898,6 @@ impl Browser {
                 let jobs = JS_JOBS.with(|t| t.borrow().iter().filter(|j| j.is_some()).count());
                 let nodes = self.page.node_count();
                 eprintln!("tinyweb-stats: jobs={jobs} nodes={nodes}");
-                boa_gc::force_collect();
             }
         }
     }

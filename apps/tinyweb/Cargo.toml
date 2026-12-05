@@ -12,8 +12,7 @@ path = "src/main.rs"
 [workspace]
 
 [dependencies]
-boa_engine = { version = "0.22.0", default-features = false, features = ["annex-b"] }
-boa_gc = "0.22.0"
+rquickjs = { version = "0.9", features = ["futures"] }
 tinyweb = { path = "../../tinyweb" }
 
 [profile.release]
