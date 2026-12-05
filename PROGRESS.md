@@ -132,3 +132,28 @@ repeats the package, exec, pipeline, script and builtin checks. Everything must 
 - **Timer test**: `python scripts/timer-test.py release/disk.img` fails if the guest's 100 Hz timer
   runs slow; a slow timer made the pointer lag and swallowed short clicks.
 - **Browser chrome**: Back (eight-page history) and Reload buttons, status in the footer; verified with `docs/evidence/browser-back.png`.
+
+## 2026-12-05 quickjs landed; NEXT BUG: blank render on speedtest
+
+State: quickjs-ng 0.11 + pump cap committed (dd79cd0) and DEPLOYED in release/ — user-verified: memory flat ~110MB, no crash, event loop alive. HN renders perfectly.
+
+THE OPEN BUG — speedtest boots, DOM live (nodes=1896), APIs fire (api/users/me/session, onetrust geo), but page paints BLANK WHITE. Clues:
+- status bar perpetually "Loading r.cdnst.net" — index-Dq7EhfbH.css fetched 3x (re-render/refetch loop?)
+- terminal shows columns of repeated single-char output during the blank state
+- nodes count stable across heartbeats — DOM stops mutating yet nothing paints
+- zdconsent.js fetched 0 bytes — consent machinery half-dead, may gate render
+- first boot (pre-pump-cap) DID paint the GO UI — painting regression appeared after the app progressed further
+Investigation entry points: (1) what did api/users/me/session return — check fetch done sizes; (2) is a present()/layout pass even running after JS mutations — instrument settle/present; (3) does the app render into canvas/off-screen elements or use CSS (grid/transform/filter) the layout engine skips; (4) check for a JS error loop — repeated identical errors in serial.
+Harness: python target/tw_run.py target/x86_64-unknown-uefi/release/kernel.efi shot.png 100 "tinyweb https://www.speedtest.net/" — serial lands in target/tw_run.log.
+
+## blank-render hunt log (continued)
+- DISPROVEN: missing Web Animations API / framer-motion opacity-0-forever theory. An Element.prototype.animate end-state shim was added to prelude.js (UNCOMMITTED in working tree — correct infra regardless, but NOT the fix: page still blank with it, memory/heartbeats healthy).
+- KEY UNEXAMINED CLUES: (1) terminal shows columns of repeated 'a' chars during blank state — find what prints that; (2) status bar perpetually "Loading r.cdnst.net" — a fetch never finalizes or a refetch loop runs; (3) st11_shot.png (pre-pump-cap build) PAINTED the GO UI — that was likely server-rendered static HTML before SPA hydration replaced it — catch the transition: screenshot at 30/45/60s to see WHEN content vanishes; (4) what did api/users/me/session actually return (done sizes in log); (5) zdconsent.js = 0 bytes.
+- NEXT DISCRIMINATOR IDEAS: dump computed visibility — add a native to walk DOM and print how many nodes have nonzero layout rects + what root children are; check if body/root has zero height or display:none after hydration; check iframes/canvas usage at runtime.
+
+## CRACKED OPEN — user terminal screenshots (12/5 ~2pm)
+The blank page is a REACT RENDER CRASH, not paint: full error stack shows the throw inside AppLayout render (eval_script:296:218668) through RenderedRoute/Outlet/Routes/RootRouter/MUI ThemeProvider chain up to BrowserApp. React unmounts the tree -> blank. nodes=1896 frozen because React is dead. ALSO a repeating error: timer (prelude 479) -> app bundle fe(296:152279) -> abort() at eval_script:590 -> `at call (native)` — a NATIVE invoked inside AbortController/abort path throws; this repeats (the terminal spam). The actual error MESSAGE of the React render crash was scrolled off — it IS in serial logs — rerun harness and grep the first 'js error' after the bundle eval.
+NEXT: capture the exact render error message from serial; check what prelude line 590's abort calls natively (__fabort? XHR abort path?); fix the missing API the render needs. Bundle hints: MUI + framer-motion + react-router app; AppLayout render is the crash frame.
+
+## error-extraction gap found
+The React render crash IS in serial logs (ErrorBoundary frame eval_script:284:96167, DeferHeaderUserProvider 296:218441, div frames) but the MESSAGE PRINTS BLANK — same as the abort error ('js error:' with nothing after). error_text() in js.rs fails for whatever React/MUI throws (possibly non-Error objects, Symbols, or objects with lazy/non-enumerable message). NEXT SESSION FIRST MOVE: reproduce, dump the raw thrown value's type/keys/JSON in error_text (inspect typeof, Object.getOwnPropertyNames, prototype chain) — that reveals both the message AND the missing API. Also: DeferHeaderUserProvider is the innermost named component before divs — the crash is in header/user-fetching logic — check what browser APIs it touches (matchMedia? localStorage? location? ResizeObserver?).

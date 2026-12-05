@@ -603,6 +603,24 @@ g.fetch = (input, init) => new Promise((resolve, reject) => {
   if (!pollerId) pollerId = setInterval(pollFetches, 10);
   if (init.signal) init.signal.addEventListener('abort', () => { if (fetches.delete(id)) { try { __fabort(id); } catch (e) {} reject(init.signal.reason || abortError()); } }, { once: true });
 });
+// The Web Animations API finishes instantly: the final keyframe is applied as
+// inline style so entrance animations (framer-motion et al.) never leave content invisible.
+if (typeof Element !== 'undefined' && !Element.prototype.animate) Element.prototype.animate = function (frames, opts) {
+  try {
+    const list = Array.isArray(frames) ? frames : (frames && frames.length ? Array.from(frames) : []);
+    const last = list.length ? list[list.length - 1] : (frames && typeof frames === 'object' && !Array.isArray(frames) ? frames : null);
+    if (last && typeof last === 'object') for (const k of Object.keys(last)) {
+      if (k === 'offset' || k === 'easing' || k === 'composite') continue;
+      try { this.style[k] = typeof last[k] === 'string' || typeof last[k] === 'number' ? String(last[k]) : this.style[k]; } catch (e) {}
+    }
+  } catch (e) {}
+  const stub = { playState: 'finished', finished: Promise.resolve(), onfinish: null, oncancel: null,
+    cancel() {}, play() {}, pause() {}, finish() {}, reverse() {}, commitStyles() {}, persist() {}, updatePlaybackRate() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; } };
+  const self = this; addTimer(() => { if (typeof stub.onfinish === 'function') try { stub.onfinish({ target: stub }); } catch (e) {} }, 0, [], -1);
+  return stub;
+};
+if (typeof Element !== 'undefined' && !Element.prototype.getAnimations) Element.prototype.getAnimations = () => [];
+
 g.XMLHttpRequest = class extends EventTarget {
   constructor() { super(); this.readyState = 0; this.status = 0; this.responseText = ''; this.response = ''; this.responseURL = ''; this.statusText = ''; this.timeout = 0; this.withCredentials = false; this.responseType = ''; this.upload = new EventTarget(); this._h = {}; this._job = 0; }
   __key() { return 'x' + (this._id || (this._id = timerId++)); }
