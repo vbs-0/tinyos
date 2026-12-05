@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 mod boot;
 mod fetch;
+mod ws;
 mod shot;
 mod whpx;
 mod window;

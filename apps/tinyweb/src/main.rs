@@ -668,7 +668,27 @@ fn jsjob_abort(id: i64) {
     });
 }
 
-const JS_GLUE: js::JobGlue = js::JobGlue { start: jsjob_start, poll: jsjob_poll, finish: jsjob_finish, abort: jsjob_abort, head: jsjob_head, read: jsjob_read };
+fn jsws_open(url: &str, protocols: &str) -> i64 {
+    let mut blob = url.as_bytes().to_vec();
+    blob.push(0);
+    blob.extend_from_slice(protocols.as_bytes());
+    let r = unsafe { syscall(555, blob.as_ptr() as usize, blob.len(), 0) as i64 };
+    r
+}
+
+fn jsws_send(slot: i64, payload: &[u8], text: bool) -> i64 {
+    unsafe { syscall(556, (slot as usize) | ((text as usize) << 32), payload.as_ptr() as usize, payload.len()) as i64 }
+}
+
+fn jsws_recv(slot: i64, out: &mut [u8]) -> i64 {
+    unsafe { syscall(557, slot as usize, out.as_mut_ptr() as usize, out.len()) as i64 }
+}
+
+fn jsws_close(slot: i64) {
+    unsafe { syscall(558, slot.max(0) as usize, 0, 0) };
+}
+
+const JS_GLUE: js::JobGlue = js::JobGlue { start: jsjob_start, poll: jsjob_poll, finish: jsjob_finish, abort: jsjob_abort, head: jsjob_head, read: jsjob_read, ws_open: jsws_open, ws_send: jsws_send, ws_recv: jsws_recv, ws_close: jsws_close };
 
 struct Net {
     base: String,

@@ -723,6 +723,10 @@ unsafe fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5
         532 => crate::net::fetch_read(arg1, arg2 as *mut u8, arg3 as usize) as u64,
         533 => crate::net::fetch_close(arg1) as u64,
         534 => crate::net::fetch_info(arg1, arg2) as u64,
+        555 => crate::net::ws_open(arg1 as *const u8, arg2 as usize) as u64,
+        556 => crate::net::ws_send(arg1, arg2 as *const u8, arg3 as usize) as u64,
+        557 => crate::net::ws_recv(arg1, arg2 as *mut u8, arg3 as usize) as u64,
+        558 => crate::net::ws_close(arg1) as u64,
         520 => crate::gfx::open(arg1, arg2) as u64,
         521 => {
             crate::desktop::gfx_update();

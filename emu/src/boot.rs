@@ -389,6 +389,9 @@ struct Devices {
     jobs: Vec<Option<std::sync::Arc<crate::fetch::Job>>>,
     /// How much of each job's headers (0) and body (1) the guest has read so far.
     cursors: Vec<[usize; 2]>,
+    websockets: Vec<Option<std::sync::Arc<crate::ws::Ws>>>,
+    /// Per-websocket message being drained by the guest: (is_text, payload, bytes served).
+    ws_pending: Vec<Option<(bool, Vec<u8>, usize)>>,
     poweroff: bool,
     out: std::io::Stdout,
 }
@@ -602,6 +605,72 @@ impl Devices {
                     4 => job.result.lock().unwrap().body.len() as i64,
                     _ => -22,
                 }
+            }
+            55 => {
+                // Open a websocket: blob is `url NUL protocols`. Returns a slot, negative on error.
+                let Some(blob) = self.slice(a, b as usize) else { return -14 };
+                let Some(ws) = crate::ws::start(blob) else { return -22 };
+                let slot = match self.websockets.iter().position(|w| w.is_none()) {
+                    Some(slot) => slot,
+                    None => {
+                        self.websockets.push(None);
+                        self.ws_pending.push(None);
+                        self.websockets.len() - 1
+                    }
+                };
+                self.websockets[slot] = Some(ws);
+                self.ws_pending[slot] = None;
+                slot as i64
+            }
+            56 => {
+                // Send a frame: a = slot | is_text << 32, b = payload, c = length.
+                let (index, text) = ((a & 0xFFFF_FFFF) as usize, (a >> 32) & 1 == 1);
+                let Some(ws) = self.websockets.get(index).and_then(|w| w.clone()) else { return -9 };
+                let Some(payload) = self.slice(b, c as usize) else { return -14 };
+                let payload = payload.to_vec();
+                ws.send(&payload, text)
+            }
+            57 => {
+                // Read into the oldest pending message: bits 0..31 bytes copied, 32 is_text,
+                // 33 message finished, 34..35 connection state (0 connecting, 1 open, 2 closed,
+                // 3 failed). Zero length means no message is waiting right now.
+                let index = a as usize;
+                let Some(ws) = self.websockets.get(index).and_then(|w| w.clone()) else { return -9 };
+                let state = ws.state.load(Ordering::SeqCst) as i64;
+                let Some(out) = self.slice(b, c as usize) else { return -14 };
+                let out_len = out.len();
+                let out_ptr = out.as_mut_ptr();
+                let pending = self.ws_pending.get_mut(index).unwrap();
+                if pending.is_none() {
+                    if let Some((text, payload)) = ws.queue.lock().unwrap().pop_front() {
+                        *pending = Some((text, payload, 0));
+                    }
+                }
+                let (copied, text, fin) = match pending {
+                    Some((text, payload, offset)) => {
+                        let remain = payload.len() - *offset;
+                        let count = remain.min(out_len);
+                        unsafe { std::ptr::copy_nonoverlapping(payload.as_ptr().add(*offset), out_ptr, count) };
+                        *offset += count;
+                        let done = *offset >= payload.len();
+                        (count, *text, done)
+                    }
+                    None => (0, false, false),
+                };
+                if fin {
+                    *pending = None;
+                }
+                copied as i64 | (text as i64) << 32 | (fin as i64) << 33 | state << 34
+            }
+            58 => {
+                // Close a websocket and drop the slot.
+                if let Some(ws) = self.websockets.get_mut(a as usize).and_then(|slot| slot.take()) {
+                    ws.close();
+                }
+                if let Some(p) = self.ws_pending.get_mut(a as usize) {
+                    *p = None;
+                }
+                0
             }
             14 => {
                 let Some(buffer) = self.slice(a, b as usize) else { return -14 };
@@ -819,7 +888,7 @@ fn run_vm(pe: Vec<u8>, disk: Option<std::fs::File>) -> Result<(), String> {
         // Return address for efi_main: zero.
         guest[(STACK_TOP - 8) as usize..STACK_TOP as usize].fill(0);
 
-        let mut devices = Devices { ram, disk, sockets: Vec::new(), jobs: Vec::new(), cursors: Vec::new(), poweroff: false, out: std::io::stdout() };
+        let mut devices = Devices { ram, disk, sockets: Vec::new(), jobs: Vec::new(), cursors: Vec::new(), websockets: Vec::new(), ws_pending: Vec::new(), poweroff: false, out: std::io::stdout() };
         let mut exit = [0u8; 512];
         let mut result = Ok(());
         let mut halts = 0u32;

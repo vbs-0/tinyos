@@ -37,6 +37,10 @@ pub struct JobGlue {
     pub abort: fn(i64),
     pub head: fn(i64) -> (u16, String),
     pub read: fn(i64, usize) -> (Vec<u8>, bool),
+    pub ws_open: fn(&str, &str) -> i64,
+    pub ws_send: fn(i64, &[u8], bool) -> i64,
+    pub ws_recv: fn(i64, &mut [u8]) -> i64,
+    pub ws_close: fn(i64),
 }
 
 fn glue() -> JobGlue {
@@ -654,5 +658,36 @@ fn install(ctx: &mut Context) {
         let (id, max) = (arg_id(a, 0, c)? as i64, arg_id(a, 1, c)?.max(0) as usize);
         let (chunk, done) = (glue().read)(id, max.min(256 * 1024));
         Ok(string(&format!("{{\"chunk\":{},\"done\":{done}}}", json_escape(&base64_encode(&chunk)))))
+    });
+    native!(ctx, "__wsopen", 2, |a, c| {
+        let (url, protocols) = (arg_str(a, 0, c)?, arg_str(a, 1, c)?);
+        Ok(JsValue::from((glue().ws_open)(&url, &protocols) as i32))
+    });
+    native!(ctx, "__wssend", 3, |a, c| {
+        let id = arg_id(a, 0, c)? as i64;
+        let payload = base64_decode(&arg_str(a, 1, c)?).unwrap_or_default();
+        let text = arg_id(a, 2, c)? != 0;
+        Ok(JsValue::from((glue().ws_send)(id, &payload, text) as i32))
+    });
+    native!(ctx, "__wsrecv", 2, |a, c| {
+        let (id, max) = (arg_id(a, 0, c)? as i64, arg_id(a, 1, c)?.max(0) as usize);
+        let mut buf = vec![0u8; max.min(256 * 1024).max(4096)];
+        let raw = (glue().ws_recv)(id, &mut buf);
+        if raw < 0 {
+            return Ok(string(&format!("{{\"err\":{raw}}}")));
+        }
+        let count = (raw & 0xFFFF_FFFF) as usize;
+        let text = (raw >> 32) & 1;
+        let fin = (raw >> 33) & 1;
+        let state = (raw >> 34) & 3;
+        buf.truncate(count);
+        Ok(string(&format!(
+            "{{\"n\":{count},\"text\":{text},\"fin\":{fin},\"state\":{state},\"chunk\":{}}}",
+            json_escape(&base64_encode(&buf))
+        )))
+    });
+    native!(ctx, "__wsclose", 1, |a, c| {
+        (glue().ws_close)(arg_id(a, 0, c)? as i64);
+        Ok(JsValue::undefined())
     });
 }

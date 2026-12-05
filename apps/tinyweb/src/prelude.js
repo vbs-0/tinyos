@@ -4,7 +4,7 @@
 'use strict';
 const ids = s => (s === '' ? [] : s.split(',').map(Number));
 const nodes = new Map();
-const listeners = new Map();
+const listeners = typeof WeakMap === "function" ? new WeakMap() : new Map();
 const elementProtos = {};
 let currentScript = -1;
 g.__currentScript = -1;
@@ -47,12 +47,12 @@ class EventTarget {
   addEventListener(type, fn, opts) {
     if (!fn) return;
     const capture = opts === true || !!(opts && opts.capture);
-    const key = this.__key(); let l = listeners.get(key); if (!l) listeners.set(key, (l = []));
+    let l = listeners.get(this); if (!l) listeners.set(this, (l = []));
     if (l.some(x => x.fn === fn && x.type === type && x.capture === capture)) return;
     l.push({ type: String(type), fn, capture, once: !!(opts && opts.once) });
   }
   removeEventListener(type, fn, opts) {
-    const capture = opts === true || !!(opts && opts.capture); const l = listeners.get(this.__key()); if (!l) return;
+    const capture = opts === true || !!(opts && opts.capture); const l = listeners.get(this); if (!l) return;
     const i = l.findIndex(x => x.fn === fn && x.type === type && x.capture === capture); if (i >= 0) l.splice(i, 1);
   }
   dispatchEvent(ev) { return dispatch(this, ev); }
@@ -66,7 +66,7 @@ function dispatch(target, ev) {
   if (target !== g && target !== win) path.push(win);
   const run = (t, phase) => {
     ev.currentTarget = t === win ? g : t; ev.eventPhase = phase;
-    const l = (listeners.get(t.__key()) || []).filter(x => x.type === ev.type && (phase === 2 || x.capture === (phase === 1)));
+    const l = (listeners.get(t) || []).filter(x => x.type === ev.type && (phase === 2 || x.capture === (phase === 1)));
     for (const x of l.slice()) {
       if (x.once) t === win ? EventTarget.prototype.removeEventListener.call(win, x.type, x.fn, x.capture) : t.removeEventListener(x.type, x.fn, x.capture);
       try { typeof x.fn === 'function' ? x.fn.call(ev.currentTarget, ev) : x.fn.handleEvent(ev); } catch (e) { report(e); }
@@ -337,17 +337,103 @@ g.btoa = s => { const c = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0
 g.atob = s => { const c = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'; s = String(s).replace(/[^A-Za-z0-9+/]/g, ''); let o = '', b = 0, n = 0; for (const ch of s) { b = (b << 6) | c.indexOf(ch); n += 6; if (n >= 8) { n -= 8; o += String.fromCharCode((b >> n) & 255); } } return o; };
 g.TextEncoder = class { encode(s) { const b = unescape(encodeURIComponent(String(s))); const a = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) a[i] = b.charCodeAt(i); return a; } };
 g.TextDecoder = class { decode(a) { let s = ''; for (const x of a || []) s += String.fromCharCode(x); try { return decodeURIComponent(escape(s)); } catch (e) { return s; } } };
-// A WebSocket that never connects yet: it constructs honestly, then fails asynchronously the
-// way a unreachable server would. Apps that probe or tolerate failure keep booting; apps that
-// truly need the wire are no worse off than before it existed.
+// Real websockets: the emulator owns the connection (TLS, framing, ping/pong) and the guest
+// pumps complete messages through a syscall queue. The 10 ms poller shared with fetch drives
+// state transitions and message delivery.
+const wss = new Map();
+function pumpWss() {
+  for (const [id, w] of [...wss]) {
+    let r = null;
+    try { r = JSON.parse(__wsrecv(id, 65536)); } catch (e) { r = { err: -1 }; }
+    if (!r) continue;
+    const sock = w.sock;
+    if (r.err) {
+      wss.delete(id);
+      if (sock.readyState < 2) { sock.readyState = 3; sock._firews('error'); const ev = new Event('close'); ev.code = 1006; ev.wasClean = false; sock._firews('close', ev); }
+      else if (sock.readyState === 2) { sock.readyState = 3; const ev = new Event('close'); ev.code = 1000; ev.wasClean = true; sock._firews('close', ev); }
+      continue;
+    }
+    if (w.state !== 1 && r.state === 1) {
+      sock.readyState = 1;
+      sock._firews('open');
+    }
+    w.state = r.state;
+    if (r.n) {
+      w.parts.push(b64ToBytes(r.chunk));
+      if (r.fin) {
+        const len = w.parts.reduce((n, p) => n + p.length, 0);
+        const whole = new Uint8Array(len);
+        let o = 0;
+        for (const p of w.parts) { whole.set(p, o); o += p.length; }
+        w.parts = [];
+        const ev = new Event('message');
+        ev.data = r.text ? new TextDecoder().decode(whole) : (sock.binaryType === 'arraybuffer' ? whole.buffer : { size: whole.length, type: '', text: () => Promise.resolve(new TextDecoder().decode(whole)), arrayBuffer: () => Promise.resolve(whole.buffer) });
+        sock._firews('message', ev);
+      }
+    }
+    if (r.state >= 2) {
+      wss.delete(id);
+      if (sock.readyState < 3) {
+        sock.readyState = 3;
+        if (r.state === 3) sock._firews('error');
+        const ev = new Event('close');
+        ev.code = r.state === 2 ? 1000 : 1006;
+        ev.wasClean = r.state === 2;
+        sock._firews('close', ev);
+      }
+    }
+  }
+}
 g.WebSocket = class extends EventTarget {
-  constructor(url, protocols) { super(); const id = timerId++; this.__key = () => 's' + id; this.url = String(url); this.protocol = ''; this.readyState = 0; this.bufferedAmount = 0; this.extensions = ''; this.binaryType = 'blob'; this.onopen = null; this.onclose = null; this.onerror = null; this.onmessage = null; addTimer(() => { if (this.readyState !== 0) return; this.readyState = 3; this._firews('error'); const ev = new Event('close'); ev.code = 1006; ev.wasClean = false; this._firews('close', ev); }, 3000, [], -1); }
-  _firews(t, ev) { ev = ev || new Event(t); ev.target = this; const h = this['on' + t]; if (h) try { h.call(this, ev); } catch (e) { report(e); } for (const x of (listeners.get(this.__key()) || []).filter(x => x.type === t)) try { x.fn.call(this, ev); } catch (e) { report(e); } }
-  send() { throw new Error('WebSocket is not open'); }
-  close() { if (this.readyState === 0) { this.readyState = 2; addTimer(() => { this.readyState = 3; this._firews('close'); }, 0, [], -1); } }
+  constructor(url, protocols) {
+    super();
+    this.url = String(url);
+    if (!/^(wss?):\/\//.test(this.url)) throw new SyntaxError('WebSocket URL must be ws: or wss:');
+    this.protocol = Array.isArray(protocols) ? String(protocols[0] || '') : String(protocols || '');
+    this.readyState = 0;
+    this.bufferedAmount = 0;
+    this.extensions = '';
+    this.binaryType = 'blob';
+    this.onopen = null; this.onclose = null; this.onerror = null; this.onmessage = null;
+    const protos = Array.isArray(protocols) ? protocols.join(', ') : (typeof protocols === 'string' ? protocols : '');
+    let id = -1;
+    try { id = __wsopen(this.url, protos); } catch (e) { id = -1; }
+    if (id < 0) {
+      this.readyState = 3;
+      addTimer(() => { this._firews('error'); const ev = new Event('close'); ev.code = 1006; ev.wasClean = false; this._firews('close', ev); }, 0, [], -1);
+      return;
+    }
+    this._ws = id;
+    wss.set(id, { sock: this, parts: [], state: 0 });
+    if (!pollerId) pollerId = setInterval(pollFetches, 10);
+  }
+  _firews(t, ev) { ev = ev || new Event(t); ev.target = this; const h = this['on' + t]; if (h) try { h.call(this, ev); } catch (e) { report(e); } for (const x of (listeners.get(this) || []).filter(x => x.type === t)) try { x.fn.call(this, ev); } catch (e) { report(e); } }
+  send(data) {
+    if (this.readyState === 0) throw new Error('WebSocket is not open (still connecting)');
+    if (this.readyState !== 1) throw new Error('WebSocket is not open');
+    let bytes, text;
+    if (typeof data === 'string') { bytes = new TextEncoder().encode(data); text = 1; }
+    else if (data instanceof ArrayBuffer) { bytes = new Uint8Array(data); text = 0; }
+    else if (data && data.buffer instanceof ArrayBuffer) { bytes = new Uint8Array(data.buffer, data.byteOffset || 0, data.byteLength === undefined ? data.length : data.byteLength); text = 0; }
+    else { bytes = new TextEncoder().encode(String(data)); text = 1; }
+    const r = __wssend(this._ws, bytesToB64(bytes), text);
+    if (r < 0) throw new Error('WebSocket send failed');
+  }
+  close() {
+    if (this.readyState >= 2) return;
+    this.readyState = 2;
+    try { __wsclose(this._ws); } catch (e) {}
+    addTimer(() => {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      if (this._ws !== undefined) wss.delete(this._ws);
+      const ev = new Event('close');
+      ev.code = 1000; ev.wasClean = true;
+      this._firews('close', ev);
+    }, 500, [], -1);
+  }
 };
 g.WebSocket.CONNECTING = 0; g.WebSocket.OPEN = 1; g.WebSocket.CLOSING = 2; g.WebSocket.CLOSED = 3;
-g.AbortController = class { constructor() { this.signal = { aborted: false, addEventListener() {}, removeEventListener() {} }; } abort() { this.signal.aborted = true; } };
 
 // ---- URL, location, history, storage ----------------------------------------------------
 class URLSearchParams {
@@ -432,7 +518,8 @@ function pollFetches() {
     h.done(r);
   }
   pumpStreams();
-  if (!fetches.size && !streams.size && pollerId) { clearInterval(pollerId); pollerId = 0; }
+  pumpWss();
+  if (!fetches.size && !streams.size && !wss.size && pollerId) { clearInterval(pollerId); pollerId = 0; }
 }
 function track(id, handlers) { fetches.set(id, handlers); if (!pollerId) pollerId = setInterval(pollFetches, 10); }
 
@@ -500,7 +587,7 @@ g.Headers = Headers; g.Response = Response; g.Request = class { constructor(u, i
 
 g.AbortController = class {
   constructor() { const id = timerId++; this.signal = new EventTarget(); this.signal.aborted = false; this.signal.__key = () => 'a' + id; this.signal.reason = undefined; }
-  abort(reason) { if (this.signal.aborted) return; this.signal.aborted = true; this.signal.reason = reason === undefined ? abortError() : reason; const ev = new Event('abort'); ev.target = this.signal; const l = listeners.get(this.signal.__key()) || []; for (const x of l.filter(x => x.type === 'abort')) try { x.fn.call(this.signal, ev); } catch (e) { report(e); } if (this.signal.onabort) try { this.signal.onabort(ev); } catch (e) { report(e); } }
+  abort(reason) { if (this.signal.aborted) return; this.signal.aborted = true; this.signal.reason = reason === undefined ? abortError() : reason; const ev = new Event('abort'); ev.target = this.signal; const l = listeners.get(this.signal) || []; for (const x of l.filter(x => x.type === 'abort')) try { x.fn.call(this.signal, ev); } catch (e) { report(e); } if (this.signal.onabort) try { this.signal.onabort(ev); } catch (e) { report(e); } }
 };
 
 g.fetch = (input, init) => new Promise((resolve, reject) => {
@@ -522,7 +609,7 @@ g.XMLHttpRequest = class extends EventTarget {
   open(m, u) { this._m = m; this._u = u; this.readyState = 1; this._fire('readystatechange'); }
   setRequestHeader(k, v) { this._h[k] = v; } getResponseHeader(k) { return k.toLowerCase() === 'content-type' ? this._type || null : null; } getAllResponseHeaders() { return this._type ? 'content-type: ' + this._type + '\r\n' : ''; } overrideMimeType() {}
   abort() { this._aborted = true; if (this._job && fetches.delete(this._job)) try { __fabort(this._job); } catch (e) {} this.readyState = 0; this._fire('abort'); this._fire('loadend'); }
-  _fire(t) { const ev = new Event(t); ev.target = this; const h = this['on' + t]; if (h) try { h.call(this, ev); } catch (e) { report(e); } for (const x of (listeners.get(this.__key()) || []).filter(x => x.type === t)) try { x.fn.call(this, ev); } catch (e) { report(e); } }
+  _fire(t) { const ev = new Event(t); ev.target = this; const h = this['on' + t]; if (h) try { h.call(this, ev); } catch (e) { report(e); } for (const x of (listeners.get(this) || []).filter(x => x.type === t)) try { x.fn.call(this, ev); } catch (e) { report(e); } }
   _complete(r) {
     const bytes = b64ToBytes(r.body);
     this._type = r.type; this.status = r.status; this.statusText = r.status === 200 ? 'OK' : ''; this.responseURL = r.url;

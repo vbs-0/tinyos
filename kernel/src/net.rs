@@ -213,6 +213,46 @@ pub unsafe fn fetch_close(job: u64) -> i64 {
     crate::pv::call(crate::pv::OP_FETCH_CLOSE, job, 0, 0, 0)
 }
 
+/// Websocket open: the blob in user memory is `url NUL protocols`. Returns a slot or negative.
+pub unsafe fn ws_open(user: *const u8, length: usize) -> i64 {
+    if !crate::pv::present() {
+        return -38;
+    }
+    if user.is_null() || length > (*(&raw const FETCH_BLOB)).len() {
+        return -7;
+    }
+    let blob = (&raw mut FETCH_BLOB) as *mut u8;
+    core::ptr::copy_nonoverlapping(user, blob, length);
+    crate::pv::call(crate::pv::OP_WS_OPEN, blob as u64, length as u64, 0, 0)
+}
+
+/// Sends one frame: `slot_text` is the slot plus `1 << 32` for a text frame (binary otherwise).
+pub unsafe fn ws_send(slot_text: u64, user: *const u8, length: usize) -> i64 {
+    if user.is_null() || length > (*(&raw const FETCH_BOUNCE)).len() {
+        return -7;
+    }
+    let bounce = (&raw mut FETCH_BOUNCE) as *mut u8;
+    core::ptr::copy_nonoverlapping(user, bounce, length);
+    crate::pv::call(crate::pv::OP_WS_SEND, slot_text, bounce as u64, length as u64, 0)
+}
+
+/// Reads into the oldest pending message. Same bit layout as the host service: bits 0..31 count,
+/// 32 is_text, 33 message finished, 34..35 connection state.
+pub unsafe fn ws_recv(slot: u64, out: *mut u8, capacity: usize) -> i64 {
+    let bounce = (&raw mut FETCH_BOUNCE) as *mut u8;
+    let wanted = capacity.min((*(&raw const FETCH_BOUNCE)).len());
+    let got = crate::pv::call(crate::pv::OP_WS_RECV, slot, bounce as u64, wanted as u64, 0);
+    let count = (got & 0xFFFF_FFFF) as usize;
+    if got > 0 && count > 0 {
+        core::ptr::copy_nonoverlapping(bounce, out, count);
+    }
+    got
+}
+
+pub unsafe fn ws_close(slot: u64) -> i64 {
+    crate::pv::call(crate::pv::OP_WS_CLOSE, slot, 0, 0, 0)
+}
+
 /// HTTPS GET through the emulator's host TLS offload (WinHTTP). On real hardware there is
 /// no TLS yet, so it fails honestly.
 pub unsafe fn get_https(host: &str, path: &str, out: &mut [u8]) -> Result<(u16, usize), &'static str> {
