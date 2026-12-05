@@ -534,6 +534,10 @@ impl Page {
         &self.title
     }
 
+    pub fn node_count(&self) -> usize {
+        self.dom.len()
+    }
+
     pub fn dom(&self) -> &dom::Dom {
         &self.dom
     }
