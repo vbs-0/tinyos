@@ -210,8 +210,10 @@ macro_rules! native {
 }
 
 pub struct Js {
-    runtime: rquickjs::Runtime,
+    // The context borrows the runtime, so it must be dropped first: rust drops fields in
+    // declaration order, making the reversed order here a use-after-free at page teardown.
     context: rquickjs::Context,
+    runtime: rquickjs::Runtime,
 }
 
 fn pump(ctx: &Ctx) {
@@ -236,7 +238,7 @@ impl Js {
         runtime.set_max_stack_size(4 * 1024 * 1024);
         let context = rquickjs::Context::full(&runtime).expect("quickjs context");
         context.with(|ctx| install(&ctx));
-        Js { runtime, context }
+        Js { context, runtime }
     }
 
     /// Lends `page` to the natives while `body` runs.
