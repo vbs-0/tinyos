@@ -12,7 +12,7 @@ path = "src/main.rs"
 [workspace]
 
 [dependencies]
-rquickjs = { version = "0.9", features = ["futures"] }
+rquickjs = { version = "0.11", features = ["futures"] }
 tinyweb = { path = "../../tinyweb" }
 
 [profile.release]

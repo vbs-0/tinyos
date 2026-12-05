@@ -93,6 +93,7 @@ pub fn start(blob: &[u8]) -> Option<Arc<Job>> {
     let mut parts = blob.splitn(4, |b| *b == 0);
     let method = text(parts.next()?);
     let url = text(parts.next()?);
+    eprintln!("fetch: start {} {}", method, url);
     let headers = text(parts.next()?);
     let rest = parts.next()?;
     let length = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;

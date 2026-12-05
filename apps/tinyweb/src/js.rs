@@ -217,13 +217,29 @@ pub struct Js {
 }
 
 fn pump(ctx: &Ctx) {
-    while ctx.execute_pending_job() {}
+    // The queue is never allowed to starve the event loop: microtasks that re-enqueue
+    // themselves (or spin awaiting a timer) would otherwise block timers, fetches and
+    // input forever. Browsers interleave microtasks with event-loop turns; so do we.
+    for _ in 0..512 {
+        if !ctx.execute_pending_job() {
+            return;
+        }
+    }
 }
 
 /// quickjs exceptions carry the interesting part in the caught value, not the error kind.
+/// Error objects read as blank strings, so their message and stack are extracted directly.
 fn error_text(ctx: &Ctx, error: &rquickjs::Error) -> String {
     if matches!(error, rquickjs::Error::Exception) {
         let caught = ctx.catch();
+        if let Some(obj) = caught.as_object() {
+            let message = obj.get::<_, String>("message").unwrap_or_default();
+            let stack = obj.get::<_, String>("stack").unwrap_or_default();
+            if !message.is_empty() || !stack.is_empty() {
+                return if stack.contains(&message) { stack } else { format!("{message}
+{stack}") };
+            }
+        }
         return vstr(&caught);
     }
     format!("{error}")
