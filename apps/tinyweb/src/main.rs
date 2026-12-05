@@ -890,15 +890,16 @@ impl Browser {
     }
 
     fn stats_beat(&mut self) {
-        static mut BEAT: usize = 0;
-        static mut LAYOUTS: usize = 0;
+        static mut LAST: Option<Instant> = None;
         unsafe {
-            BEAT += 1;
-            if BEAT % 200 == 0 {
+            let due = LAST.map_or(true, |t: Instant| t.elapsed() > Duration::from_secs(15));
+            if due {
+                LAST = Some(Instant::now());
                 let jobs = JS_JOBS.with(|t| t.borrow().iter().filter(|j| j.is_some()).count());
-                println!("tinyweb-stats: jobs={jobs} beats={BEAT}");
+                let nodes = self.page.node_count();
+                eprintln!("tinyweb-stats: jobs={jobs} nodes={nodes}");
+                boa_gc::force_collect();
             }
-            let _ = LAYOUTS;
         }
     }
 

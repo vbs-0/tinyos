@@ -58,6 +58,11 @@ pub enum DomError {
 
 pub struct Dom {
     pub nodes: Vec<Node>,
+    /// Slots whose nodes were removed and recycled, oldest first. Reuse prefers these over
+    /// growing the arena: a page that churns elements would otherwise leak a slot per removal
+    /// until the process died. Reuse means a stale `NodeId` can alias a newer node - accepted,
+    /// because death by memory exhaustion is worse; fifo ordering maximises the aliasing window.
+    free: alloc::collections::VecDeque<usize>,
     /// Bumped by every mutation; anything cached against the DOM compares this.
     pub generation: u64,
     /// Mutations since the page last refreshed. Cleared by `take_touched`.
@@ -82,6 +87,7 @@ impl Dom {
     pub fn new() -> Dom {
         Dom {
             nodes: alloc::vec![Node { kind: NodeKind::Document, parent: None, children: Vec::new() }],
+            free: alloc::collections::VecDeque::new(),
             generation: 0,
             touched: Vec::new(),
             overflowed: false,
@@ -113,13 +119,44 @@ impl Dom {
         self.overflowed || !self.touched.is_empty()
     }
 
+    /// Arena slots in use, including detached tombstones: the number that never shrinks today.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
     // ---- creation --------------------------------------------------------------------------
 
     /// Creates a node that is not in the tree.
     pub fn create(&mut self, kind: NodeKind) -> NodeId {
+        if let Some(id) = self.free.pop_front() {
+            self.nodes[id] = Node { kind, parent: None, children: Vec::new() };
+            return id;
+        }
         let id = self.nodes.len();
         self.nodes.push(Node { kind, parent: None, children: Vec::new() });
         id
+    }
+
+    /// Recycles a detached subtree: every descendant slot goes on the free list after its
+    /// listeners and form state are dropped, so a removed branch costs nothing permanent.
+    /// The caller must already have cut the subtree off its parent.
+    fn recycle_subtree(&mut self, id: NodeId) {
+        let mut stack = alloc::vec![id];
+        while let Some(n) = stack.pop() {
+            if n == ROOT {
+                continue;
+            }
+            for &child in &self.nodes[n].children {
+                stack.push(child);
+            }
+            self.nodes[n].children = Vec::new();
+            self.nodes[n].parent = None;
+            self.nodes[n].kind = NodeKind::Comment(String::new());
+            self.listeners.remove(&n);
+            self.values.remove(&n);
+            self.checks.remove(&n);
+            self.free.push_back(n);
+        }
     }
 
     pub fn create_element(&mut self, tag: &str) -> NodeId {
@@ -132,8 +169,14 @@ impl Dom {
 
     /// Creates a node and appends it to `parent` (the parser's fast path: no touch is logged).
     pub fn add(&mut self, parent: NodeId, kind: NodeKind) -> NodeId {
-        let id = self.nodes.len();
-        self.nodes.push(Node { kind, parent: Some(parent), children: Vec::new() });
+        let id = if let Some(id) = self.free.pop_front() {
+            self.nodes[id] = Node { kind, parent: Some(parent), children: Vec::new() };
+            id
+        } else {
+            let id = self.nodes.len();
+            self.nodes.push(Node { kind, parent: Some(parent), children: Vec::new() });
+            id
+        };
         self.nodes[parent].children.push(id);
         id
     }
@@ -370,9 +413,14 @@ impl Dom {
         Ok(())
     }
 
-    /// Removes the node from its parent. The node (and its subtree) stays valid but detached.
+    /// Removes the node from its parent. The subtree's slots are recycled: holding a `NodeId`
+    /// into it still reads a valid slot, but the slot may be reused by later creations.
     pub fn remove_child(&mut self, child: NodeId) {
+        if child == ROOT || self.nodes[child].parent.is_none() {
+            return;
+        }
         self.detach(child);
+        self.recycle_subtree(child);
     }
 
     pub fn replace_child(&mut self, parent: NodeId, new: NodeId, old: NodeId) -> Result<(), DomError> {
@@ -382,6 +430,7 @@ impl Dom {
         let next = self.next_sibling(old);
         self.insert_before(parent, new, next.filter(|&n| n != new))?;
         self.detach(old);
+        self.recycle_subtree(old);
         Ok(())
     }
 
@@ -440,6 +489,7 @@ impl Dom {
         let old = core::mem::take(&mut self.nodes[id].children);
         for child in old {
             self.nodes[child].parent = None;
+            self.recycle_subtree(child);
         }
         let incoming = self.import(&scratch, ROOT);
         let moving = core::mem::take(&mut self.nodes[incoming].children);
@@ -520,6 +570,7 @@ impl Dom {
         let old = core::mem::take(&mut self.nodes[id].children);
         for child in old {
             self.nodes[child].parent = None;
+            self.recycle_subtree(child);
         }
         if !text.is_empty() {
             let node = self.create_text(text);
